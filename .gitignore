@@ -8,6 +8,8 @@ data/ai_quota.json
 data/ranking_valuation.csv
 data/ai_cache/
 data/details/
+data/intel_cache/
+data/cvm_ipe_*.json
 data/*.log
 *.log
 

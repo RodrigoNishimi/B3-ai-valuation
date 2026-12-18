@@ -20,6 +20,7 @@ const state = {
     autoSyncMinutes: 30,
     webhookUrl: '',
     allowFallback: false,
+    useWebIntel: true,
     rpmLimit: 5,
     tpmLimit: 250000,
     rpdLimit: 20,
@@ -42,6 +43,8 @@ const state = {
   bazinMode: '12M',
   currentTicker: null,
   currentDetail: null,
+  currentIntel: null,
+  currentIntelTab: 'news',
   detailBazinBase: '12M',
   autoSyncTimer: null
 };
@@ -603,6 +606,8 @@ async function openStockDetail(ticker) {
 
   recalculateDetailView();
   renderLocalAiPanel(enriched);
+  state.currentIntel = null;
+  loadStockPublicIntel(ticker, false);
 
   // Fetch deep dive (Yahoo 5Y dividends + Fundamentus exact shares/profit)
   state.currentDetail = null;
@@ -795,6 +800,170 @@ function renderDividendsChart(yearlyDivs) {
   wrap.innerHTML = `<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}">${bars}</svg>`;
 }
 
+function fmtCompactMoney(v) {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '—';
+  const abs = Math.abs(v);
+  if (abs >= 1e9) return `R$ ${fmtNum(v / 1e9, 2)} bi`;
+  if (abs >= 1e6) return `R$ ${fmtNum(v / 1e6, 2)} mi`;
+  return fmtMoney(v);
+}
+
+async function loadStockPublicIntel(ticker, forceRefresh = false) {
+  const sumEl = document.getElementById('dIntelSummary');
+  const bodyEl = document.getElementById('dIntelBody');
+  const btn = document.getElementById('dBtnRefreshIntel');
+  if (!sumEl || !bodyEl) return;
+
+  sumEl.textContent = forceRefresh
+    ? `Atualizando fontes públicas gratuitas para ${ticker}...`
+    : `Coletando CVM, proventos, balanço 3M/12M e notícias gratuitas para ${ticker}...`;
+  bodyEl.innerHTML = '<div class="muted-note" style="padding:10px 0;">Carregando fontes públicas gratuitas...</div>';
+  if (btn) { btn.disabled = true; btn.textContent = 'Atualizando...'; }
+
+  try {
+    const url = `/api/intel?ticker=${encodeURIComponent(ticker)}${forceRefresh ? '&refresh=1' : ''}`;
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const intel = await resp.json();
+    if (state.currentTicker !== ticker) return;
+    state.currentIntel = intel;
+    renderPublicIntelPanel();
+  } catch (err) {
+    if (state.currentTicker !== ticker) return;
+    sumEl.textContent = `Não foi possível coletar fontes públicas agora (${err.message}).`;
+    bodyEl.innerHTML = '<div class="muted-note" style="padding:10px 0;">Tente novamente clicando em "Atualizar fontes".</div>';
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Atualizar fontes'; }
+  }
+}
+
+function renderPublicIntelPanel() {
+  const sumEl = document.getElementById('dIntelSummary');
+  const bodyEl = document.getElementById('dIntelBody');
+  const intel = state.currentIntel;
+  if (!sumEl || !bodyEl || !intel) return;
+
+  const news = Array.isArray(intel.news) ? intel.news : [];
+  const cvm = Array.isArray(intel.cvmFilings) ? intel.cvmFilings : [];
+  const prov = Array.isArray(intel.proventos) ? intel.proventos : [];
+  const fin = intel.financials || null;
+  const ultBal = (fin && fin.ultimoBalanco) ? ` • Balanço: ${fin.ultimoBalanco}` : '';
+
+  sumEl.textContent = `${news.length} notícias • ${cvm.length} docs CVM • ${prov.length} proventos${ultBal} • Atualizado: ${intel.fetchedAt || 'agora'}`;
+
+  document.querySelectorAll('.intel-tab').forEach(tab => {
+    const key = tab.dataset.intelTab;
+    tab.classList.toggle('active', key === state.currentIntelTab);
+    if (key === 'news') tab.textContent = `Notícias Recentes (${news.length})`;
+    if (key === 'cvm') tab.textContent = `Fatos Relevantes & CVM (${cvm.length})`;
+    if (key === 'proventos') tab.textContent = `Proventos & Balanço 3M (${prov.length})`;
+  });
+
+  if (state.currentIntelTab === 'news') {
+    if (news.length === 0) {
+      bodyEl.innerHTML = '<div class="muted-note" style="padding:10px 0;">Nenhuma notícia recente encontrada no Google News RSS para este ticker.</div>';
+      return;
+    }
+    bodyEl.innerHTML = `<div class="intel-list">${news.map(n => `
+      <div class="intel-item">
+        ${n.link
+          ? `<a class="intel-item-title" href="${escapeHtml(n.link)}" target="_blank" rel="noopener noreferrer">${escapeHtml(n.title)} ↗</a>`
+          : `<span class="intel-item-title">${escapeHtml(n.title)}</span>`}
+        <div class="intel-item-meta">
+          ${n.date ? `<span>${escapeHtml(n.date)}</span>` : ''}
+          ${n.source ? `<span>• ${escapeHtml(n.source)}</span>` : ''}
+        </div>
+      </div>
+    `).join('')}</div>`;
+    return;
+  }
+
+  if (state.currentIntelTab === 'cvm') {
+    if (cvm.length === 0) {
+      bodyEl.innerHTML = '<div class="muted-note" style="padding:10px 0;">Nenhum documento recente localizado na CVM Dados Abertos para esta razão social.</div>';
+      return;
+    }
+    bodyEl.innerHTML = `<div class="intel-list">${cvm.map(c => {
+      const cat = String(c.category || '');
+      const cls = /Fato Relevante/i.test(cat) ? 'fr' : (/Aviso/i.test(cat) ? 'aviso' : '');
+      const label = c.subject || c.type || cat;
+      return `
+        <div class="intel-item">
+          ${c.url
+            ? `<a class="intel-item-title" href="${escapeHtml(c.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)} ↗</a>`
+            : `<span class="intel-item-title">${escapeHtml(label)}</span>`}
+          <div class="intel-item-meta">
+            <span class="intel-cat-badge ${cls}">${escapeHtml(cat)}</span>
+            ${c.date ? `<span>${escapeHtml(c.date)}</span>` : ''}
+            ${c.type && c.type !== label ? `<span>• ${escapeHtml(c.type)}</span>` : ''}
+          </div>
+        </div>
+      `;
+    }).join('')}</div>`;
+    return;
+  }
+
+  // Tab: proventos & balanco 3M
+  let finHtml = '';
+  if (fin) {
+    finHtml = `
+      <div class="intel-fin-grid">
+        <div class="intel-fin-box">
+          <span>Receita Líquida (3M)</span>
+          <strong>${fmtCompactMoney(fin.receitaLiquida3m)}</strong>
+          <small>12M: ${fmtCompactMoney(fin.receitaLiquida12m)}</small>
+        </div>
+        <div class="intel-fin-box">
+          <span>EBIT (3M)</span>
+          <strong>${fmtCompactMoney(fin.ebit3m)}</strong>
+          <small>12M: ${fmtCompactMoney(fin.ebit12m)}</small>
+        </div>
+        <div class="intel-fin-box">
+          <span>Lucro Líquido (3M)</span>
+          <strong>${fmtCompactMoney(fin.lucroLiquido3m)}</strong>
+          <small>12M: ${fmtCompactMoney(fin.lucroLiquido12m)}</small>
+        </div>
+        <div class="intel-fin-box">
+          <span>Dívida Bruta / Líquida</span>
+          <strong>${fmtCompactMoney(fin.dividaLiquida)}</strong>
+          <small>Bruta: ${fmtCompactMoney(fin.dividaBruta)} • Caixa: ${fmtCompactMoney(fin.disponibilidades)}</small>
+        </div>
+      </div>
+    `;
+  }
+
+  const provHtml = prov.length === 0
+    ? '<div class="muted-note" style="padding:8px 0;">Nenhum provento recente retornado pelo Fundamentus para este ticker.</div>'
+    : `
+      <div class="table-scroll">
+        <table class="intel-table">
+          <thead>
+            <tr>
+              <th>Data-Com</th>
+              <th>Tipo</th>
+              <th>Valor (R$)</th>
+              <th>Data Pagamento</th>
+              <th>Por ações</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${prov.map(p => `
+              <tr>
+                <td>${escapeHtml(p.dataCom || '—')}</td>
+                <td>${escapeHtml(p.tipo || '—')}</td>
+                <td><strong>${p.valor !== null && p.valor !== undefined ? 'R$ ' + fmtNum(p.valor, 4) : escapeHtml(p.valorRaw || '—')}</strong></td>
+                <td>${escapeHtml(p.dataPagamento || '—')}</td>
+                <td>${escapeHtml(p.porAcoes || '—')}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+
+  bodyEl.innerHTML = finHtml + provHtml;
+}
+
 // ===== AI Integration =====
 function renderLocalAiPanel(enriched) {
   const q = enriched.quant;
@@ -839,6 +1008,14 @@ function buildAiMetaBar(res, onRefreshFnName) {
     state.config.quota = res.quota;
     parts.push(`Cota hoje: <strong>${res.quota.rpdUsed}/${res.quota.rpdLimit} RPD</strong>`);
   }
+  if (res.webIntelUsed) {
+    const st = res.webIntelStats;
+    const tipParts = [];
+    if (st && Array.isArray(st.sourcesUsed) && st.sourcesUsed.length > 0) tipParts.push(`Fontes: ${st.sourcesUsed.join(', ')}`);
+    if (st && st.cvmTotal !== undefined) tipParts.push(`CVM: ${st.cvmTotal} docs | Notícias: ${st.newsTotal || 0}`);
+    else if (st && st.cvmCount !== undefined) tipParts.push(`CVM: ${st.cvmCount} | Proventos: ${st.proventosCount || 0} | Notícias: ${st.newsCount || 0}${st.ultimoBalanco ? ' | Balanço: ' + st.ultimoBalanco : ''}`);
+    parts.push(`<span class="ai-intel-pill" title="${escapeHtml(tipParts.join(' • '))}">Contexto Web: CVM + Notícias</span>`);
+  }
   if (res.fallbackUsed) parts.push('<span class="txt-amber">Fallback automático aplicado</span>');
   return `
     <div class="ai-meta-bar">
@@ -852,13 +1029,16 @@ function getAiLoadingMessage(prefix, overrideModel = null) {
   const prov = (state.config.aiProvider || 'local').toUpperCase();
   const mdl = overrideModel || state.config.model || 'gemini-helium';
   const think = overrideModel ? '' : (state.config.thinkingLevel || 'XHIGH');
+  const intelNote = (state.config.aiProvider !== 'local' && state.config.useWebIntel !== false)
+    ? ' — coletando CVM/notícias gratuitas + análise IA'
+    : '';
   if (state.config.aiProvider === 'gemini' && /^gemini-(4-)?helium$/i.test(mdl) && (!think || think === 'XHIGH' || think === 'HIGH')) {
-    return `${prefix} via <strong>${escapeHtml(mdl)} (${escapeHtml(think || 'XHIGH')})</strong> (aguarde 20–60s; inclui raciocínio profundo e retentativa automática em picos 503)...`;
+    return `${prefix} via <strong>${escapeHtml(mdl)} (${escapeHtml(think || 'XHIGH')})</strong>${intelNote} (aguarde 20–70s; inclui raciocínio profundo e retentativa automática em picos 503)...`;
   }
   if (state.config.aiProvider === 'gemini' && /^gemini-4-hydrogen/i.test(mdl)) {
-    return `${prefix} via <strong>${escapeHtml(mdl)}</strong> (aguarde 30–110s; inclui retentativa automática em picos 503)...`;
+    return `${prefix} via <strong>${escapeHtml(mdl)}</strong>${intelNote} (aguarde 30–110s; inclui retentativa automática em picos 503)...`;
   }
-  return `${prefix} (${escapeHtml(prov)}${mdl ? ' • ' + escapeHtml(mdl) : ''})...`;
+  return `${prefix} (${escapeHtml(prov)}${mdl ? ' • ' + escapeHtml(mdl) : ''})${intelNote}...`;
 }
 
 function buildAiErrorRecoveryHtml(errMsg, mode) {
@@ -1361,6 +1541,15 @@ function bindEvents() {
 
   // Topbar & AI actions
   document.getElementById('btnSync').addEventListener('click', () => syncMarketData(false));
+  document.getElementById('dBtnRefreshIntel').addEventListener('click', () => {
+    if (state.currentTicker) loadStockPublicIntel(state.currentTicker, true);
+  });
+  document.querySelectorAll('.intel-tab').forEach(tab => {
+    tab.addEventListener('click', () => {
+      state.currentIntelTab = tab.dataset.intelTab;
+      renderPublicIntelPanel();
+    });
+  });
   document.getElementById('dBtnRunAi').addEventListener('click', () => runSingleStockAi(false));
   document.getElementById('btnAiRanking').addEventListener('click', () => runRankingAi(false));
   document.getElementById('closeAiRanking').addEventListener('click', () => document.getElementById('aiRankingModal').classList.add('hidden'));
@@ -1433,6 +1622,7 @@ function bindEvents() {
     document.getElementById('cfgModel').value = state.config.model || 'gemini-helium';
     document.getElementById('cfgThinkingLevel').value = state.config.thinkingLevel || 'XHIGH';
     document.getElementById('cfgAllowFallback').checked = Boolean(state.config.allowFallback);
+    document.getElementById('cfgUseWebIntel').checked = state.config.useWebIntel !== false;
     document.getElementById('cfgApiKey').value = '';
     document.getElementById('cfgKeyStatus').textContent = state.config.hasApiKey ? `(Chave salva: ${state.config.maskedApiKey})` : '(Nenhuma chave salva)';
     document.getElementById('cfgOllamaUrl').value = state.config.ollamaUrl || 'http://localhost:11434';
@@ -1474,6 +1664,7 @@ function bindEvents() {
         apiKey: document.getElementById('cfgApiKey').value.trim(),
         ollamaUrl: document.getElementById('cfgOllamaUrl').value.trim(),
         allowFallback: document.getElementById('cfgAllowFallback').checked,
+      useWebIntel: document.getElementById('cfgUseWebIntel').checked,
         rpmLimit: Number(document.getElementById('cfgRpmLimit').value) || 5,
         tpmLimit: Number(document.getElementById('cfgTpmLimit').value) || 250000,
         rpdLimit: Number(document.getElementById('cfgRpdLimit').value) || 20
@@ -1516,6 +1707,7 @@ function bindEvents() {
       model: document.getElementById('cfgModel').value.trim(),
       thinkingLevel: document.getElementById('cfgThinkingLevel').value,
       allowFallback: document.getElementById('cfgAllowFallback').checked,
+      useWebIntel: document.getElementById('cfgUseWebIntel').checked,
       apiKey: document.getElementById('cfgApiKey').value.trim(),
       ollamaUrl: document.getElementById('cfgOllamaUrl').value.trim(),
       autoSyncMinutes: Number(document.getElementById('cfgAutoMinutes').value) || 0,

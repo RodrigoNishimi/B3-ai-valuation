@@ -35,6 +35,7 @@ function Get-DefaultConfig {
         autoSyncMinutes   = 30
         webhookUrl        = ""
         allowFallback     = $false
+        useWebIntel       = $true
         rpmLimit          = 5
         tpmLimit          = 250000
         rpdLimit          = 20
@@ -219,6 +220,25 @@ try {
                 continue
             }
 
+            if ($path -eq "/api/intel" -and $method -eq "GET") {
+                $ticker = $req.QueryString["ticker"]
+                if ([string]::IsNullOrWhiteSpace($ticker)) {
+                    Send-Json -Context $ctx -StatusCode 400 -Data @{ error = "Parâmetro 'ticker' obrigatório." }
+                    continue
+                }
+                $tk = $ticker.Trim().ToUpperInvariant()
+                $refresh = ($req.QueryString["refresh"] -eq "1")
+                $companyName = ""
+                $cache = Read-JsonFile -Path $CachePath
+                if ($cache -and $cache.stocks) {
+                    $base = $cache.stocks | Where-Object { $_.ticker -eq $tk } | Select-Object -First 1
+                    if ($base -and $base.companyName) { $companyName = [string]$base.companyName }
+                }
+                $intel = Get-StockPublicIntel -RootDir $RootDir -Ticker $tk -CompanyName $companyName -IncludeProventos $true -NewsLimit 7 -CvmLimit 8 -ForceRefresh:$refresh
+                Send-Json -Context $ctx -Data $intel -Depth 6
+                continue
+            }
+
             if ($path -eq "/api/user-state") {
                 if ($method -eq "GET") {
                     $st = Read-JsonFile -Path $UserStatePath -Default (Get-DefaultUserState)
@@ -255,6 +275,7 @@ try {
                         autoSyncMinutes = [int](Get-ConfigField $cfg "autoSyncMinutes" 30)
                         webhookUrl      = [string](Get-ConfigField $cfg "webhookUrl" "")
                         allowFallback   = [bool](Get-ConfigField $cfg "allowFallback" $false)
+                        useWebIntel     = [bool](Get-ConfigField $cfg "useWebIntel" $true)
                         rpmLimit        = [int](Get-ConfigField $cfg "rpmLimit" 5)
                         tpmLimit        = [int](Get-ConfigField $cfg "tpmLimit" 250000)
                         rpdLimit        = [int](Get-ConfigField $cfg "rpdLimit" 20)
@@ -273,6 +294,7 @@ try {
                     if ($body.PSObject.Properties['autoSyncMinutes'] -and $null -ne $body.autoSyncMinutes) { Set-ConfigField $current "autoSyncMinutes" ([int]$body.autoSyncMinutes) }
                     if ($body.PSObject.Properties['webhookUrl'] -and $null -ne $body.webhookUrl) { Set-ConfigField $current "webhookUrl" ([string]$body.webhookUrl) }
                     if ($body.PSObject.Properties['allowFallback'] -and $null -ne $body.allowFallback) { Set-ConfigField $current "allowFallback" ([bool]$body.allowFallback) }
+                    if ($body.PSObject.Properties['useWebIntel'] -and $null -ne $body.useWebIntel) { Set-ConfigField $current "useWebIntel" ([bool]$body.useWebIntel) }
                     if ($body.PSObject.Properties['rpmLimit'] -and $null -ne $body.rpmLimit) { Set-ConfigField $current "rpmLimit" ([Math]::Max(1, [int]$body.rpmLimit)) }
                     if ($body.PSObject.Properties['tpmLimit'] -and $null -ne $body.tpmLimit) { Set-ConfigField $current "tpmLimit" ([Math]::Max(1000, [int]$body.tpmLimit)) }
                     if ($body.PSObject.Properties['rpdLimit'] -and $null -ne $body.rpdLimit) { Set-ConfigField $current "rpdLimit" ([Math]::Max(1, [int]$body.rpdLimit)) }

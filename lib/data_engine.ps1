@@ -445,7 +445,9 @@ function Get-StockDeepDive {
         $item = Get-Item -LiteralPath $cachePath
         if (((Get-Date) - $item.LastWriteTime).TotalHours -lt 6) {
             $cached = Read-JsonFile -Path $cachePath
-            if ($cached) { return $cached }
+            if ($cached -and $cached.PSObject.Properties['fundamentus'] -and $cached.fundamentus -and $cached.fundamentus.PSObject.Properties['lucroLiquido3m']) {
+                return $cached
+            }
         }
     }
 
@@ -541,8 +543,12 @@ function Get-StockDeepDive {
         numeroPapeisRaw   = $null
         unitFactor        = 1
         lucroLiquido12m   = $null
+        lucroLiquido3m    = $null
         ebit12m           = $null
+        ebit3m            = $null
         receitaLiquida12m = $null
+        receitaLiquida3m  = $null
+        dividaBruta       = $null
         dividaLiquida     = $null
         patrimonioLiq     = $null
         disponibilidades  = $null
@@ -555,7 +561,7 @@ function Get-StockDeepDive {
 
     try {
         $detHtml = Invoke-HttpText -Url "https://www.fundamentus.com.br/detalhes.php?papel=$tk" -EncodingName "ISO-8859-1" -TimeoutSec 12
-        $matches = [regex]::Matches($detHtml, '<td class="label[^"]*">(.*?)</td>\s*<td class="data[^"]*">(.*?)</td>', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+        $matches = [regex]::Matches($detHtml, '<td class="label[^"]*"\s*>(.*?)</td>\s*<td class="data[^"]*"\s*>(.*?)</td>', [System.Text.RegularExpressions.RegexOptions]::Singleline)
         $seenLucro = $false
         $seenEbit = $false
         $seenRec = $false
@@ -571,6 +577,7 @@ function Get-StockDeepDive {
                 '^LPA$' { $fundDetails.lpa = Parse-PtNumber $valRaw }
                 '^Data últ cot$' { $fundDetails.dataUltCot = $valRaw }
                 '^Últ balanço processado$' { $fundDetails.ultimoBalanco = $valRaw }
+                '^Dív\. Bruta$' { $fundDetails.dividaBruta = Parse-PtNumber $valRaw }
                 '^Dív\. Líquida$' { $fundDetails.dividaLiquida = Parse-PtNumber $valRaw }
                 '^Patrim\. Líq$' { $fundDetails.patrimonioLiq = Parse-PtNumber $valRaw }
                 '^Disponibilidades$' { $fundDetails.disponibilidades = Parse-PtNumber $valRaw }
@@ -578,18 +585,24 @@ function Get-StockDeepDive {
                     if (-not $seenLucro) {
                         $fundDetails.lucroLiquido12m = Parse-PtNumber $valRaw
                         $seenLucro = $true
+                    } elseif ($null -eq $fundDetails.lucroLiquido3m) {
+                        $fundDetails.lucroLiquido3m = Parse-PtNumber $valRaw
                     }
                 }
                 '^EBIT$' {
                     if (-not $seenEbit) {
                         $fundDetails.ebit12m = Parse-PtNumber $valRaw
                         $seenEbit = $true
+                    } elseif ($null -eq $fundDetails.ebit3m) {
+                        $fundDetails.ebit3m = Parse-PtNumber $valRaw
                     }
                 }
                 '^Receita Líquida$' {
                     if (-not $seenRec) {
                         $fundDetails.receitaLiquida12m = Parse-PtNumber $valRaw
                         $seenRec = $true
+                    } elseif ($null -eq $fundDetails.receitaLiquida3m) {
+                        $fundDetails.receitaLiquida3m = Parse-PtNumber $valRaw
                     }
                 }
             }
@@ -618,7 +631,7 @@ function Get-StockDeepDive {
         yahooLastDate = $yahooLastDate
         yearlyDivs    = $yearlyDivs
         priceHistory  = $priceHistory
-        fundamentus   = $fundDetails
+        fundamentus   = [PSCustomObject]$fundDetails
     }
 
     Write-JsonFile -Path $cachePath -Data $result -Depth 5
@@ -1397,6 +1410,527 @@ function Format-PtNum {
     return ([Math]::Round($n, $Decimals)).ToString("N$Decimals", $pt)
 }
 
+$script:CvmIndexMem = $null
+$script:CvmIndexMemAt = $null
+
+function Format-PtCompactMoney {
+    param($Value)
+    if ($null -eq $Value) { return "N/A" }
+    $n = Parse-PtNumber $Value
+    if ($null -eq $n) { return "N/A" }
+    $abs = [Math]::Abs($n)
+    $pt = [System.Globalization.CultureInfo]::GetCultureInfo("pt-BR")
+    if ($abs -ge 1e9) {
+        return "R$ " + ([Math]::Round($n / 1e9, 2)).ToString("N2", $pt) + " bi"
+    }
+    if ($abs -ge 1e6) {
+        return "R$ " + ([Math]::Round($n / 1e6, 2)).ToString("N2", $pt) + " mi"
+    }
+    return "R$ " + ([Math]::Round($n, 2)).ToString("N2", $pt)
+}
+
+function Normalize-CompanyMatchName {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) {
+        return [PSCustomObject]@{ full = ""; core = "" }
+    }
+    $d = $Name.Normalize([System.Text.NormalizationForm]::FormD)
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($ch in $d.ToCharArray()) {
+        if ([System.Globalization.CharUnicodeInfo]::GetUnicodeCategory($ch) -ne [System.Globalization.UnicodeCategory]::NonSpacingMark) {
+            [void]$sb.Append($ch)
+        }
+    }
+    $x = $sb.ToString().ToUpperInvariant()
+    $x = $x -replace '[^A-Z0-9 ]', ' '
+    $x = $x -replace '\bBCO\b', 'BANCO'
+    $x = $x -replace '\bCIA\b', 'COMPANHIA'
+    $x = $x -replace '\bENERG\b', 'ENERGETICA'
+    $x = ($x -replace '\s+', ' ').Trim()
+
+    $full = ($x -replace '\b(S A|SA)\b', ' ' -replace '\s+', ' ').Trim()
+    $core = ($full -replace '\b(COMPANHIA|DE|DA|DO|DOS|DAS|E|PARTICIPACOES|PARTICIPACAO|HOLDING|HOLDINGS|BRASIL|BRASILEIRA|BRASILEIRO|EMPREENDIMENTOS|ENERGIA|ELETRICA|TRANSMISSORA|SEGURIDADE|SEGUROS|BANCO|FINANCEIRA)\b', ' ' -replace '\s+', ' ').Trim()
+    return [PSCustomObject]@{
+        full = $full
+        core = $core
+    }
+}
+
+function Get-CvmRecentFilingsIndex {
+    param(
+        [string]$RootDir = "",
+        [switch]$ForceRefresh
+    )
+
+    if (-not $ForceRefresh -and $null -ne $script:CvmIndexMem -and $null -ne $script:CvmIndexMemAt) {
+        if (((Get-Date) - $script:CvmIndexMemAt).TotalHours -lt 12 -and @($script:CvmIndexMem).Count -gt 0) {
+            return $script:CvmIndexMem
+        }
+    }
+
+    $yr = (Get-Date).Year
+    $cachePath = if ($RootDir) { Join-Path $RootDir "data\cvm_ipe_$yr.json" } else { "" }
+
+    if (-not $ForceRefresh -and $cachePath -and (Test-Path -LiteralPath $cachePath)) {
+        try {
+            $fi = Get-Item -LiteralPath $cachePath
+            if (((Get-Date) - $fi.LastWriteTime).TotalHours -lt 12) {
+                $disk = Read-JsonFile -Path $cachePath
+                if ($disk -and @($disk).Count -gt 0) {
+                    $script:CvmIndexMem = @($disk)
+                    $script:CvmIndexMemAt = Get-Date
+                    return $script:CvmIndexMem
+                }
+            }
+        } catch {}
+    }
+
+    try {
+        Add-Type -AssemblyName System.IO.Compression -ErrorAction SilentlyContinue
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $bytes = $null
+        foreach ($tryYr in @($yr, ($yr - 1))) {
+            try {
+                $url = "https://dados.cvm.gov.br/dados/CIA_ABERTA/DOC/IPE/DADOS/ipe_cia_aberta_$tryYr.zip"
+                $wc = New-Object System.Net.WebClient
+                $wc.Headers.Add("User-Agent", "ValuationIA-B3/1.0")
+                $cand = $wc.DownloadData($url)
+                if ($cand -and $cand.Length -gt 1024) {
+                    $bytes = $cand
+                    break
+                }
+            } catch {}
+        }
+        if (-not $bytes) { return @() }
+
+        $ms = New-Object System.IO.MemoryStream(,$bytes)
+        $zip = New-Object System.IO.Compression.ZipArchive($ms, [System.IO.Compression.ZipArchiveMode]::Read)
+        $entry = $zip.Entries | Where-Object { $_.Name -like '*.csv' } | Select-Object -First 1
+        if (-not $entry) {
+            $zip.Dispose(); $ms.Dispose()
+            return @()
+        }
+
+        $sr = New-Object System.IO.StreamReader($entry.Open(), [System.Text.Encoding]::GetEncoding("ISO-8859-1"))
+        $null = $sr.ReadLine()
+        $byComp = @{}
+        $catRegex = 'Fato Relevante|Aviso aos Acionistas|Comunicado ao Mercado|Dados Econ|Relat.rio Proventos'
+
+        while (-not $sr.EndOfStream) {
+            $line = $sr.ReadLine()
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $cols = $line -split ';'
+            if ($cols.Count -lt 13) { continue }
+            $cat = $cols[4].Trim()
+            if ($cat -notmatch $catRegex) { continue }
+            $compName = $cols[1].Trim()
+            if ([string]::IsNullOrWhiteSpace($compName)) { continue }
+            $isoDate = $cols[8].Trim()
+            $dispDate = $isoDate
+            if ($isoDate -match '^(\d{4})-(\d{2})-(\d{2})') {
+                $dispDate = "$($Matches[3])/$($Matches[2])/$($Matches[1])"
+            }
+            $typeTxt = $cols[5].Trim()
+            $subjTxt = $cols[7].Trim()
+            if ([string]::IsNullOrWhiteSpace($subjTxt)) { $subjTxt = $cols[6].Trim() }
+            if ([string]::IsNullOrWhiteSpace($subjTxt)) { $subjTxt = $typeTxt }
+            $linkUrl = $cols[12].Trim()
+
+            if (-not $byComp.ContainsKey($compName)) {
+                $byComp[$compName] = New-Object System.Collections.Generic.List[object]
+            }
+            $byComp[$compName].Add([PSCustomObject]@{
+                isoDate  = $isoDate
+                date     = $dispDate
+                category = $cat
+                type     = $typeTxt
+                subject  = $subjTxt
+                url      = $linkUrl
+            })
+        }
+        $sr.Close()
+        $zip.Dispose()
+        $ms.Dispose()
+
+        $indexList = New-Object System.Collections.Generic.List[object]
+        foreach ($kv in $byComp.GetEnumerator()) {
+            $norm = Normalize-CompanyMatchName -Name $kv.Key
+            $top = @($kv.Value | Sort-Object isoDate -Descending | Select-Object -First 12)
+            $indexList.Add([PSCustomObject]@{
+                raw     = $kv.Key
+                full    = $norm.full
+                core    = $norm.core
+                filings = $top
+            })
+        }
+
+        $arr = $indexList.ToArray()
+        if ($cachePath -and $arr.Count -gt 0) {
+            Ensure-Directory -Path (Split-Path -Parent $cachePath)
+            Write-JsonFile -Path $cachePath -Data $arr -Depth 5
+        }
+        $script:CvmIndexMem = $arr
+        $script:CvmIndexMemAt = Get-Date
+        return $arr
+    } catch {
+        return @()
+    }
+}
+
+function Find-CvmCompanyFilings {
+    param(
+        $CvmIndex,
+        [string]$CompanyName,
+        [string]$Ticker = "",
+        [int]$Limit = 8
+    )
+
+    if (-not $CvmIndex -or @($CvmIndex).Count -eq 0) { return @() }
+    $st = Normalize-CompanyMatchName -Name $CompanyName
+    if ([string]::IsNullOrWhiteSpace($st.full)) { return @() }
+
+    $hit = $null
+    # 1. Exact normalized match
+    foreach ($c in $CvmIndex) {
+        if ($c.full -eq $st.full) { $hit = $c; break }
+    }
+    # 2. Prefix match (min 6 chars)
+    if (-not $hit -and $st.full.Length -ge 6) {
+        $prefMatches = New-Object System.Collections.Generic.List[object]
+        foreach ($c in $CvmIndex) {
+            if ($c.full -and $c.full.Length -ge 6 -and ($c.full.StartsWith($st.full) -or $st.full.StartsWith($c.full))) {
+                $prefMatches.Add($c)
+            }
+        }
+        if ($prefMatches.Count -gt 0) {
+            $hit = $prefMatches | Sort-Object { $_.full.Length } | Select-Object -First 1
+        }
+    }
+    # 3. Word-overlap match against full normalized name
+    if (-not $hit) {
+        $words = @($st.core -split ' ' | Where-Object { $_.Length -ge 3 })
+        if ($words.Count -eq 0) {
+            $words = @($st.full -split ' ' | Where-Object { $_.Length -ge 3 })
+        }
+        if ($words.Count -gt 0) {
+            $bestScore = 0
+            $bestLen = [int]::MaxValue
+            foreach ($c in $CvmIndex) {
+                $sc = 0
+                foreach ($w in $words) {
+                    if ($c.full -match "\b$([regex]::Escape($w))\b") { $sc++ }
+                }
+                if ($sc -gt $bestScore -or ($sc -eq $bestScore -and $sc -gt 0 -and $c.full.Length -lt $bestLen)) {
+                    $bestScore = $sc
+                    $bestLen = $c.full.Length
+                    $hit = $c
+                }
+            }
+            $minReq = [Math]::Min(2, $words.Count)
+            if ($bestScore -lt $minReq) { $hit = $null }
+        }
+    }
+
+    if (-not $hit -or -not $hit.PSObject.Properties['filings']) { return @() }
+    return @($hit.filings | Select-Object -First $Limit)
+}
+
+function Get-FundamentusProventos {
+    param(
+        [Parameter(Mandatory)][string]$Ticker,
+        [int]$Limit = 8
+    )
+    $tk = $Ticker.Trim().ToUpperInvariant()
+    try {
+        $pUrl = "https://www.fundamentus.com.br/proventos.php?papel=$tk&tipo=2"
+        $html = Invoke-HttpText -Url $pUrl -EncodingName "ISO-8859-1" -TimeoutSec 10
+        $rows = [regex]::Matches($html, '<tr[^>]*>\s*<td[^>]*>(\d{2}/\d{2}/\d{4})</td>\s*<td[^>]*>([^<]+)</td>\s*<td[^>]*>([^<]+)</td>\s*<td[^>]*>([^<]+)</td>\s*<td[^>]*>([^<]+)</td>', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        $list = New-Object System.Collections.Generic.List[object]
+        foreach ($m in $rows) {
+            if ($list.Count -ge $Limit) { break }
+            $valTxt = [System.Net.WebUtility]::HtmlDecode($m.Groups[2].Value).Trim()
+            $tipoTxt = [System.Net.WebUtility]::HtmlDecode($m.Groups[3].Value).Trim()
+            $pgtoTxt = [System.Net.WebUtility]::HtmlDecode($m.Groups[4].Value).Trim()
+            $porAcoesTxt = [System.Net.WebUtility]::HtmlDecode($m.Groups[5].Value).Trim()
+            $list.Add([PSCustomObject]@{
+                dataCom       = $m.Groups[1].Value.Trim()
+                valor         = Parse-PtNumber $valTxt
+                valorRaw      = $valTxt
+                tipo          = $tipoTxt
+                dataPagamento = $pgtoTxt
+                porAcoes      = $porAcoesTxt
+            })
+        }
+        return $list.ToArray()
+    } catch {
+        return @()
+    }
+}
+
+function Get-GoogleNewsRss {
+    param(
+        [Parameter(Mandatory)][string]$Ticker,
+        [string]$CompanyName = "",
+        [int]$Limit = 7
+    )
+    $tk = $Ticker.Trim().ToUpperInvariant()
+    try {
+        $compTerm = ""
+        if (-not [string]::IsNullOrWhiteSpace($CompanyName)) {
+            $norm = Normalize-CompanyMatchName -Name $CompanyName
+            $cWords = @($norm.core -split ' ' | Where-Object { $_.Length -ge 3 } | Select-Object -First 2)
+            if ($cWords.Count -gt 0) {
+                $compTerm = ($cWords -join " ")
+            }
+        }
+        $qRaw = if ($compTerm) {
+            "$tk $compTerm (resultado OR balanco OR dividendo OR ""fato relevante"" OR lucro)"
+        } else {
+            "$tk B3 (resultado OR dividendo OR ""fato relevante"" OR lucro)"
+        }
+        $qEnc = [System.Uri]::EscapeDataString($qRaw)
+        $url = "https://news.google.com/rss/search?q=$qEnc&hl=pt-BR&gl=BR&ceid=BR:pt-419"
+        $xmlTxt = Invoke-HttpText -Url $url -EncodingName "UTF-8" -TimeoutSec 10
+        [xml]$xml = $xmlTxt
+        if (-not $xml -or -not $xml.rss -or -not $xml.rss.channel -or -not $xml.rss.channel.item) {
+            return @()
+        }
+
+        $parsed = New-Object System.Collections.Generic.List[object]
+        $cutoff = (Get-Date).AddDays(-180)
+        $seenTitles = New-Object 'System.Collections.Generic.HashSet[string]'
+
+        foreach ($it in @($xml.rss.channel.item)) {
+            $rawTitle = [System.Net.WebUtility]::HtmlDecode(([string]$it.title).Trim())
+            $srcTxt = ""
+            if ($it.source) {
+                if ($it.source -is [string]) { $srcTxt = $it.source.Trim() }
+                elseif ($it.source.PSObject.Properties['#text']) { $srcTxt = ([string]$it.source.'#text').Trim() }
+            }
+            $cleanTitle = $rawTitle
+            if ($srcTxt) {
+                $suf = " - $srcTxt"
+                if ($cleanTitle.EndsWith($suf)) {
+                    $cleanTitle = $cleanTitle.Substring(0, $cleanTitle.Length - $suf.Length).Trim()
+                }
+            }
+            $dedupeKey = ($cleanTitle.ToLowerInvariant() -replace '[^a-z0-9]', '')
+            if ($dedupeKey.Length -gt 48) { $dedupeKey = $dedupeKey.Substring(0, 48) }
+            if ([string]::IsNullOrWhiteSpace($dedupeKey) -or $seenTitles.Contains($dedupeKey)) { continue }
+            [void]$seenTitles.Add($dedupeKey)
+
+            $dtObj = $null
+            $dispDate = ""
+            $isoDate = ""
+            try {
+                $dtObj = [DateTimeOffset]::Parse([string]$it.pubDate).ToOffset([TimeSpan]::FromHours(-3))
+                $dispDate = $dtObj.ToString("dd/MM/yyyy")
+                $isoDate = $dtObj.ToString("yyyy-MM-ddTHH:mm:ss")
+            } catch {}
+
+            $linkTxt = if ($it.link) { ([string]$it.link).Trim() } else { "" }
+            $parsed.Add([PSCustomObject]@{
+                title    = $cleanTitle
+                source   = $srcTxt
+                date     = $dispDate
+                isoDate  = $isoDate
+                isRecent = ($null -eq $dtObj -or $dtObj.LocalDateTime -ge $cutoff)
+                link     = $linkTxt
+            })
+        }
+
+        $recent = @($parsed | Where-Object { $_.isRecent } | Sort-Object isoDate -Descending)
+        $chosen = if ($recent.Count -ge 2) { $recent } else { @($parsed | Sort-Object isoDate -Descending) }
+        return @($chosen | Select-Object -First $Limit | ForEach-Object {
+            [PSCustomObject]@{
+                title   = $_.title
+                source  = $_.source
+                date    = $_.date
+                isoDate = $_.isoDate
+                link    = $_.link
+            }
+        })
+    } catch {
+        return @()
+    }
+}
+
+function Get-StockPublicIntel {
+    param(
+        [Parameter(Mandatory)][string]$RootDir,
+        [Parameter(Mandatory)][string]$Ticker,
+        [string]$CompanyName = "",
+        [bool]$IncludeProventos = $true,
+        [int]$NewsLimit = 7,
+        [int]$CvmLimit = 8,
+        [switch]$ForceRefresh
+    )
+
+    $tk = $Ticker.Trim().ToUpperInvariant()
+    $intelDir = Join-Path $RootDir "data\intel_cache"
+    Ensure-Directory -Path $intelDir
+    $cachePath = Join-Path $intelDir "$tk.json"
+
+    if (-not $ForceRefresh -and (Test-Path -LiteralPath $cachePath)) {
+        try {
+            $fi = Get-Item -LiteralPath $cachePath
+            if (((Get-Date) - $fi.LastWriteTime).TotalMinutes -lt 240) {
+                $cached = Read-JsonFile -Path $cachePath
+                if ($cached) {
+                    $hasProv = ($cached.PSObject.Properties['proventosLoaded'] -and $cached.proventosLoaded -eq $true)
+                    if (-not $IncludeProventos -or $hasProv) {
+                        return $cached
+                    }
+                }
+            }
+        } catch {}
+    }
+
+    if ([string]::IsNullOrWhiteSpace($CompanyName)) {
+        $stockCache = Read-JsonFile -Path (Join-Path $RootDir "data\stocks_cache.json")
+        if ($stockCache -and $stockCache.stocks) {
+            $found = $stockCache.stocks | Where-Object { $_.ticker -eq $tk } | Select-Object -First 1
+            if ($found -and $found.companyName) { $CompanyName = [string]$found.companyName }
+        }
+    }
+
+    $financials = $null
+    $proventos = @()
+    $proventosLoaded = $false
+    $sources = New-Object System.Collections.Generic.List[string]
+
+    if ($IncludeProventos) {
+        try {
+            $dd = Get-StockDeepDive -RootDir $RootDir -Ticker $tk
+            if ($dd -and $dd.PSObject.Properties['fundamentus'] -and $dd.fundamentus) {
+                $fd = $dd.fundamentus
+                $getFd = {
+                    param([string]$n)
+                    if ($fd -is [System.Collections.IDictionary]) {
+                        if ($fd.Contains($n)) { return $fd[$n] }
+                        return $null
+                    }
+                    if ($fd.PSObject.Properties[$n]) { return $fd.$n }
+                    return $null
+                }
+                $financials = [PSCustomObject]@{
+                    ultimoBalanco     = [string](& $getFd "ultimoBalanco")
+                    receitaLiquida12m = & $getFd "receitaLiquida12m"
+                    receitaLiquida3m  = & $getFd "receitaLiquida3m"
+                    ebit12m           = & $getFd "ebit12m"
+                    ebit3m            = & $getFd "ebit3m"
+                    lucroLiquido12m   = & $getFd "lucroLiquido12m"
+                    lucroLiquido3m    = & $getFd "lucroLiquido3m"
+                    dividaBruta       = & $getFd "dividaBruta"
+                    dividaLiquida     = & $getFd "dividaLiquida"
+                    disponibilidades  = & $getFd "disponibilidades"
+                    patrimonioLiq     = & $getFd "patrimonioLiq"
+                }
+                if ($financials.ultimoBalanco -or $null -ne $financials.lucroLiquido3m -or $null -ne $financials.lucroLiquido12m) {
+                    $sources.Add("Fundamentus Balanço 3M/12M")
+                }
+            }
+        } catch {}
+
+        $proventos = @(Get-FundamentusProventos -Ticker $tk -Limit 8)
+        $proventosLoaded = $true
+        if ($proventos.Count -gt 0) {
+            $sources.Add("Fundamentus Proventos")
+        }
+    }
+
+    $cvmIndex = Get-CvmRecentFilingsIndex -RootDir $RootDir -ForceRefresh:$ForceRefresh
+    $cvmFilings = @(Find-CvmCompanyFilings -CvmIndex $cvmIndex -CompanyName $CompanyName -Ticker $tk -Limit $CvmLimit)
+    if ($cvmFilings.Count -gt 0) {
+        $sources.Add("CVM Dados Abertos")
+    }
+
+    $news = @(Get-GoogleNewsRss -Ticker $tk -CompanyName $CompanyName -Limit $NewsLimit)
+    if ($news.Count -gt 0) {
+        $sources.Add("Google News RSS")
+    }
+
+    $result = [PSCustomObject]@{
+        ticker          = $tk
+        companyName     = $CompanyName
+        fetchedAt       = (Get-Date).ToString("dd/MM/yyyy HH:mm")
+        proventosLoaded = $proventosLoaded
+        financials      = $financials
+        proventos       = $proventos
+        cvmFilings      = $cvmFilings
+        news            = $news
+        sourcesUsed     = $sources.ToArray()
+    }
+
+    Write-JsonFile -Path $cachePath -Data $result -Depth 5
+    return $result
+}
+
+function Format-PublicIntelForPrompt {
+    param(
+        $Intel,
+        [bool]$Compact = $false
+    )
+    if ($null -eq $Intel) { return "" }
+    $tk = if ($Intel.PSObject.Properties['ticker']) { [string]$Intel.ticker } else { "" }
+    $cvmArr = @(if ($Intel.PSObject.Properties['cvmFilings'] -and $Intel.cvmFilings) { $Intel.cvmFilings })
+    $newsArr = @(if ($Intel.PSObject.Properties['news'] -and $Intel.news) { $Intel.news })
+    $provArr = @(if ($Intel.PSObject.Properties['proventos'] -and $Intel.proventos) { $Intel.proventos })
+    $fin = if ($Intel.PSObject.Properties['financials']) { $Intel.financials } else { $null }
+
+    if ($Compact) {
+        $segs = New-Object System.Collections.Generic.List[string]
+        if ($cvmArr.Count -gt 0) {
+            $cItems = @($cvmArr | Select-Object -First 2 | ForEach-Object {
+                $subj = ([string]$_.subject)
+                if ($subj.Length -gt 55) { $subj = $subj.Substring(0, 52) + "..." }
+                "$($_.date) $($_.category): $subj"
+            })
+            $segs.Add("CVM [" + ($cItems -join "; ") + "]")
+        }
+        if ($newsArr.Count -gt 0) {
+            $nItems = @($newsArr | Select-Object -First 2 | ForEach-Object {
+                $t = ([string]$_.title)
+                if ($t.Length -gt 62) { $t = $t.Substring(0, 59) + "..." }
+                $src = if ($_.source) { "($($_.source)) " } else { "" }
+                "$($_.date) ${src}$t"
+            })
+            $segs.Add("Notícias [" + ($nItems -join "; ") + "]")
+        }
+        if ($segs.Count -eq 0) { return "" }
+        $line = "${tk}: " + ($segs -join " | ")
+        if ($line.Length -gt 310) { $line = $line.Substring(0, 307) + "..." }
+        return $line
+    }
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    if ($fin) {
+        $ultBal = if ($fin.PSObject.Properties['ultimoBalanco'] -and $fin.ultimoBalanco) { [string]$fin.ultimoBalanco } else { "N/A" }
+        $lines.Add("Balanço Recente (Fundamentus): Últ. balanço $ultBal | Rec. 3M $(Format-PtCompactMoney $fin.receitaLiquida3m) (12M $(Format-PtCompactMoney $fin.receitaLiquida12m)) | EBIT 3M $(Format-PtCompactMoney $fin.ebit3m) (12M $(Format-PtCompactMoney $fin.ebit12m)) | Lucro 3M $(Format-PtCompactMoney $fin.lucroLiquido3m) (12M $(Format-PtCompactMoney $fin.lucroLiquido12m)) | Dív. Bruta $(Format-PtCompactMoney $fin.dividaBruta) | Caixa $(Format-PtCompactMoney $fin.disponibilidades) | Dív. Líq. $(Format-PtCompactMoney $fin.dividaLiquida)")
+    }
+    if ($provArr.Count -gt 0) {
+        $lines.Add("Últimos Proventos Anunciados (Fundamentus):")
+        foreach ($p in ($provArr | Select-Object -First 5)) {
+            $vStr = if ($null -ne $p.valor) { "R$ $(Format-PtNum $p.valor 4)" } else { "R$ $($p.valorRaw)" }
+            $lines.Add("- Data-com $($p.dataCom) | $($p.tipo) | $vStr | Pgto: $($p.dataPagamento)")
+        }
+    }
+    if ($cvmArr.Count -gt 0) {
+        $lines.Add("Documentos Oficiais Recentes (CVM):")
+        foreach ($c in ($cvmArr | Select-Object -First 6)) {
+            $lines.Add("- $($c.date) [$($c.category)] $($c.subject)")
+        }
+    }
+    if ($newsArr.Count -gt 0) {
+        $lines.Add("Notícias Recentes (Google News):")
+        foreach ($n in ($newsArr | Select-Object -First 6)) {
+            $src = if ($n.source) { " ($($n.source))" } else { "" }
+            $lines.Add("- $($n.date)${src}: $($n.title)")
+        }
+    }
+    return ($lines -join "`n")
+}
+
 function Invoke-AiAnalysis {
     param(
         [Parameter(Mandatory)]$Payload,
@@ -1431,6 +1965,12 @@ function Invoke-AiAnalysis {
     $cfgModel = $effectiveModel
     $Config = $effectiveCfg
     $cacheTtl = if ($Config -and $Config.PSObject.Properties['aiCacheMinutes'] -and [int]$Config.aiCacheMinutes -gt 0) { [int]$Config.aiCacheMinutes } else { 360 }
+    $useWebIntel = $true
+    if ($Payload.PSObject.Properties['useWebIntel'] -and $null -ne $Payload.useWebIntel) {
+        $useWebIntel = [bool]$Payload.useWebIntel
+    } elseif ($Config -and $Config.PSObject.Properties['useWebIntel'] -and $null -ne $Config.useWebIntel) {
+        $useWebIntel = [bool]$Config.useWebIntel
+    }
 
     if ($mode -eq "ranking") {
         $items = @($Payload.stocks | Select-Object -First 10)
@@ -1461,7 +2001,7 @@ function Invoke-AiAnalysis {
             "- Configure opcionalmente uma chave gratuita (Google Gemini, Groq ou OpenRouter) em **Automação & IA** para gerar comentários qualitativos aprofundados via LLM."
         ) -join "`n"
 
-        $cacheKey = Get-AiCacheKey -RawKey ("ranking|$providerName|$cfgModel|$cfgThink|$(Format-PtNum $selic)|" + ($compactRows -join ";"))
+        $cacheKey = Get-AiCacheKey -RawKey ("ranking|$providerName|$cfgModel|$cfgThink|webIntel=$useWebIntel|$(Format-PtNum $selic)|" + ($compactRows -join ";"))
         if ($providerName -ne "local" -and -not $forceRefresh -and $RootDir) {
             $cached = Read-AiCache -RootDir $RootDir -CacheKey $cacheKey -TtlMinutes $cacheTtl
             if ($cached) {
@@ -1475,6 +2015,8 @@ function Invoke-AiAnalysis {
                     usage         = $null
                     fromCache     = $true
                     fallbackUsed  = $false
+                    webIntelUsed  = if ($cached.PSObject.Properties['webIntelUsed']) { [bool]$cached.webIntelUsed } else { $false }
+                    webIntelStats = if ($cached.PSObject.Properties['webIntelStats']) { $cached.webIntelStats } else { $null }
                     quota         = (Get-AiQuotaStatus -RootDir $RootDir -Config $Config)
                     llmError      = $null
                     markdown      = [string]$cached.markdown
@@ -1483,11 +2025,60 @@ function Invoke-AiAnalysis {
             }
         }
 
+        $webIntelUsed = $false
+        $webIntelStats = $null
+        $intelBlock = ""
+        if ($providerName -ne "local" -and $useWebIntel -and $RootDir) {
+            $null = Get-CvmRecentFilingsIndex -RootDir $RootDir
+            $intelLines = New-Object System.Collections.Generic.List[string]
+            $cvmTotal = 0
+            $newsTotal = 0
+            $tickersEnriched = 0
+            $srcSet = New-Object 'System.Collections.Generic.HashSet[string]'
+            foreach ($it in $items) {
+                $compName = if ($it.PSObject.Properties['companyName']) { [string]$it.companyName } else { "" }
+                $stIntel = Get-StockPublicIntel -RootDir $RootDir -Ticker $it.ticker -CompanyName $compName -IncludeProventos $false -NewsLimit 3 -CvmLimit 3
+                $cCount = @(if ($stIntel.PSObject.Properties['cvmFilings'] -and $stIntel.cvmFilings) { $stIntel.cvmFilings }).Count
+                $nCount = @(if ($stIntel.PSObject.Properties['news'] -and $stIntel.news) { $stIntel.news }).Count
+                $cvmTotal += $cCount
+                $newsTotal += $nCount
+                if ($cCount -gt 0) { [void]$srcSet.Add("CVM") }
+                if ($nCount -gt 0) { [void]$srcSet.Add("Google News") }
+                $line = Format-PublicIntelForPrompt -Intel $stIntel -Compact $true
+                if ($line) {
+                    $intelLines.Add("- $line")
+                    $tickersEnriched++
+                }
+            }
+            if ($intelLines.Count -gt 0) {
+                $webIntelUsed = $true
+                $intelBlock = "`nCONTEXTO RECENTE DE FONTES PÚBLICAS GRATUITAS (CVM + Google News):`n" + ($intelLines -join "`n") + "`n"
+            }
+            $webIntelStats = [PSCustomObject]@{
+                tickersEnriched = $tickersEnriched
+                cvmTotal        = $cvmTotal
+                newsTotal       = $newsTotal
+                sourcesUsed     = @($srcSet)
+            }
+        }
+
         $llmRes = $null
         $llmUsed = $false
         $llmError = $null
         if ($providerName -ne "local") {
-            $prompt = @"
+            if ($webIntelUsed) {
+                $prompt = @"
+Analista CNPI B3 (Selic $(Format-PtNum $selic)%): avalie o Top $($items.Count) abaixo cruzando os múltiplos com o contexto recente de CVM e notícias.
+Ticker|Setor|R$|DY|PL|ROE|DL/EBITDA|Bazin|Graham|Lynch|DCF|Score
+$($compactRows -join "`n")
+$intelBlock
+Responda em português objetivo (máximo 360 palavras):
+1. Ranking Final Recomendado (Top 5 para investir agora), cruzando margem de segurança, qualidade e os fatos/notícias recentes;
+2. Riscos setoriais, notícias negativas ou possíveis value traps identificados;
+3. O que monitorar nos próximos balanços e proventos.
+"@
+            } else {
+                $prompt = @"
 Analista CNPI B3 (Selic $(Format-PtNum $selic)%): avalie o Top $($items.Count) abaixo.
 Ticker|Setor|R$|DY|PL|ROE|DL/EBITDA|Bazin|Graham|Lynch|DCF|Score
 $($compactRows -join "`n")
@@ -1497,6 +2088,7 @@ Responda em português objetivo (máximo 260 palavras):
 2. Riscos setoriais ou possíveis value traps na lista;
 3. O que acompanhar nos próximos resultados trimestrais.
 "@
+            }
             $quotaOk = $true
             if ($providerName -eq "gemini" -and $RootDir) {
                 $estIn = [Math]::Ceiling($prompt.Length / 3.5)
@@ -1508,7 +2100,7 @@ Responda em português objetivo (máximo 260 palavras):
             }
             if ($quotaOk) {
                 try {
-                    $llmRes = Invoke-ExternalLlm -Config $Config -Prompt $prompt -MaxOutputTokens 750
+                    $llmRes = Invoke-ExternalLlm -Config $Config -Prompt $prompt -MaxOutputTokens 950
                     if ($llmRes -and -not [string]::IsNullOrWhiteSpace([string]$llmRes.text)) {
                         $llmUsed = $true
                         if ($providerName -eq "gemini" -and $RootDir) {
@@ -1533,6 +2125,8 @@ Responda em português objetivo (máximo 260 palavras):
             usage         = if ($llmUsed) { $llmRes.usage } else { $null }
             fromCache     = $false
             fallbackUsed  = if ($llmUsed) { [bool]$llmRes.fallbackUsed } else { $false }
+            webIntelUsed  = $webIntelUsed
+            webIntelStats = $webIntelStats
             quota         = (Get-AiQuotaStatus -RootDir $RootDir -Config $Config)
             llmError      = $llmError
             markdown      = if ($llmUsed) { [string]$llmRes.text } else { $localReport }
@@ -1577,7 +2171,7 @@ Responda em português objetivo (máximo 260 palavras):
     $localLines.Add("- Taxa de desconto (Ke/WACC): **$(Format-PtNum $quant.suggestedDiscount)% a.a.**")
     $localLines.Add("- Crescimento perpétuo: **$(Format-PtNum $quant.suggestedPerp)% a.a.**")
 
-    $stockSignature = "$($stock.ticker)|$providerName|$cfgModel|$cfgThink|$(Format-PtNum $selic)|$(Format-PtNum $stock.price)|$(Format-PtNum $vals.bazinPrice)|$(Format-PtNum $vals.grahamPrice)|$(Format-PtNum $vals.lynchRatio)|$(Format-PtNum $vals.dcfPrice)"
+    $stockSignature = "$($stock.ticker)|$providerName|$cfgModel|$cfgThink|webIntel=$useWebIntel|$(Format-PtNum $selic)|$(Format-PtNum $stock.price)|$(Format-PtNum $vals.bazinPrice)|$(Format-PtNum $vals.grahamPrice)|$(Format-PtNum $vals.lynchRatio)|$(Format-PtNum $vals.dcfPrice)"
     $cacheKey = Get-AiCacheKey -RawKey ("stock|" + $stockSignature)
     if ($providerName -ne "local" -and -not $forceRefresh -and $RootDir) {
         $cached = Read-AiCache -RootDir $RootDir -CacheKey $cacheKey -TtlMinutes $cacheTtl
@@ -1594,6 +2188,8 @@ Responda em português objetivo (máximo 260 palavras):
                 usage         = $null
                 fromCache     = $true
                 fallbackUsed  = $false
+                webIntelUsed  = if ($cached.PSObject.Properties['webIntelUsed']) { [bool]$cached.webIntelUsed } else { $false }
+                webIntelStats = if ($cached.PSObject.Properties['webIntelStats']) { $cached.webIntelStats } else { $null }
                 quota         = (Get-AiQuotaStatus -RootDir $RootDir -Config $Config)
                 llmError      = $null
                 markdown      = [string]$cached.markdown
@@ -1602,11 +2198,45 @@ Responda em português objetivo (máximo 260 palavras):
         }
     }
 
+    $webIntelUsed = $false
+    $webIntelStats = $null
+    $intelBlock = ""
+    if ($providerName -ne "local" -and $useWebIntel -and $RootDir) {
+        $stIntel = Get-StockPublicIntel -RootDir $RootDir -Ticker $stock.ticker -CompanyName ([string]$stock.companyName) -IncludeProventos $true -NewsLimit 6 -CvmLimit 6
+        $intelBlock = Format-PublicIntelForPrompt -Intel $stIntel -Compact $false
+        if (-not [string]::IsNullOrWhiteSpace($intelBlock)) {
+            $webIntelUsed = $true
+        }
+        $ultBal = if ($stIntel.financials -and $stIntel.financials.PSObject.Properties['ultimoBalanco']) { [string]$stIntel.financials.ultimoBalanco } else { "" }
+        $webIntelStats = [PSCustomObject]@{
+            newsCount      = @(if ($stIntel.PSObject.Properties['news'] -and $stIntel.news) { $stIntel.news }).Count
+            cvmCount       = @(if ($stIntel.PSObject.Properties['cvmFilings'] -and $stIntel.cvmFilings) { $stIntel.cvmFilings }).Count
+            proventosCount = @(if ($stIntel.PSObject.Properties['proventos'] -and $stIntel.proventos) { $stIntel.proventos }).Count
+            ultimoBalanco  = $ultBal
+            sourcesUsed    = @(if ($stIntel.PSObject.Properties['sourcesUsed'] -and $stIntel.sourcesUsed) { $stIntel.sourcesUsed })
+        }
+    }
+
     $llmRes = $null
     $llmUsed = $false
     $llmError = $null
     if ($providerName -ne "local") {
-        $prompt = @"
+        if ($webIntelUsed) {
+            $prompt = @"
+Analista CNPI B3: analise $($stock.ticker) ($($stock.companyName), $($stock.segmentoLabel)) combinando indicadores fundamentalistas e fontes públicas recentes.
+Indicadores (Selic $(Format-PtNum $selic)%): Preço R$ $(Format-PtNum $stock.price) | DY $(Format-PtNum $stock.dy)% | P/L $(Format-PtNum $stock.pl) | P/VP $(Format-PtNum (& $getStockProp 'pvp')) | Marg. Líq. $(Format-PtNum $margemVal)% | ROE $(Format-PtNum $stock.roe)% | DL/EBITDA $(Format-PtNum $dlEbitdaVal) | LPA $(Format-PtNum (& $getStockProp 'lpa')) | VPA $(Format-PtNum (& $getStockProp 'vpa')) | CAGR Receita 5A $(Format-PtNum $cagrRecVal)%.
+Valuations: Bazin R$ $(Format-PtNum $vals.bazinPrice) ($(Format-PtNum $vals.bazinMargin)%) | Graham R$ $(Format-PtNum $vals.grahamPrice) ($(Format-PtNum $vals.grahamMargin)%) | Lynch $(Format-PtNum $vals.lynchRatio) | DCF R$ $(Format-PtNum $vals.dcfPrice) ($(Format-PtNum $vals.dcfUpside)%).
+
+FONTES PÚBLICAS GRATUITAS COLETADAS:
+$intelBlock
+
+Responda em português objetivo (máximo 340 palavras):
+1. Tese e veredito atual cruzando os 4 métodos de valuation com o último balanço 3M/12M;
+2. Leitura dos fatos relevantes (CVM), proventos recentes e notícias (catalisadores e riscos / value trap);
+3. Avaliação das premissas DCF (cresc. $(Format-PtNum $quant.suggestedGrowth)%, desc. $(Format-PtNum $quant.suggestedDiscount)%) e o que monitorar no próximo resultado trimestral.
+"@
+        } else {
+            $prompt = @"
 Analista CNPI B3: analise $($stock.ticker) ($($stock.companyName), $($stock.segmentoLabel)).
 Indicadores (Selic $(Format-PtNum $selic)%): Preço R$ $(Format-PtNum $stock.price) | DY $(Format-PtNum $stock.dy)% | P/L $(Format-PtNum $stock.pl) | P/VP $(Format-PtNum (& $getStockProp 'pvp')) | Marg. Líq. $(Format-PtNum $margemVal)% | ROE $(Format-PtNum $stock.roe)% | DL/EBITDA $(Format-PtNum $dlEbitdaVal) | LPA $(Format-PtNum (& $getStockProp 'lpa')) | VPA $(Format-PtNum (& $getStockProp 'vpa')) | CAGR Receita 5A $(Format-PtNum $cagrRecVal)%.
 Valuations: Bazin R$ $(Format-PtNum $vals.bazinPrice) ($(Format-PtNum $vals.bazinMargin)%) | Graham R$ $(Format-PtNum $vals.grahamPrice) ($(Format-PtNum $vals.grahamMargin)%) | Lynch $(Format-PtNum $vals.lynchRatio) | DCF R$ $(Format-PtNum $vals.dcfPrice) ($(Format-PtNum $vals.dcfUpside)%).
@@ -1616,6 +2246,7 @@ Responda em português objetivo (máximo 240 palavras):
 2. Pontos fortes e riscos (value trap/dívida);
 3. O que monitorar nos balanços e avaliação das premissas DCF (cresc. $(Format-PtNum $quant.suggestedGrowth)%, desc. $(Format-PtNum $quant.suggestedDiscount)%).
 "@
+        }
         $quotaOk = $true
         if ($providerName -eq "gemini" -and $RootDir) {
             $estIn = [Math]::Ceiling($prompt.Length / 3.5)
@@ -1627,7 +2258,7 @@ Responda em português objetivo (máximo 240 palavras):
         }
         if ($quotaOk) {
             try {
-                $llmRes = Invoke-ExternalLlm -Config $Config -Prompt $prompt -MaxOutputTokens 650
+                $llmRes = Invoke-ExternalLlm -Config $Config -Prompt $prompt -MaxOutputTokens 900
                 if ($llmRes -and -not [string]::IsNullOrWhiteSpace([string]$llmRes.text)) {
                     $llmUsed = $true
                     if ($providerName -eq "gemini" -and $RootDir) {
@@ -1654,6 +2285,8 @@ Responda em português objetivo (máximo 240 palavras):
         usage         = if ($llmUsed) { $llmRes.usage } else { $null }
         fromCache     = $false
         fallbackUsed  = if ($llmUsed) { [bool]$llmRes.fallbackUsed } else { $false }
+        webIntelUsed  = $webIntelUsed
+        webIntelStats = $webIntelStats
         quota         = (Get-AiQuotaStatus -RootDir $RootDir -Config $Config)
         llmError      = $llmError
         markdown      = if ($llmUsed) { [string]$llmRes.text } else { ($localLines -join "`n") }

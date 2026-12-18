@@ -11,7 +11,9 @@ Ferramenta completa e 100% gratuita para **Valuation de ações brasileiras (B3)
 
 ## APIs Gratuitas Integradas
 
-- **Fundamentus**: lista completa das ações da B3 com Cotação, DY, P/L, P/VP, ROE, ROIC, Margem Líquida, `EV/EBIT`, `EV/EBITDA`, Liquidez Diária, balanço 12M e número exato de ações.
+- **Fundamentus**: lista completa das ações da B3 com Cotação, DY, P/L, P/VP, ROE, ROIC, Margem Líquida, `EV/EBIT`, `EV/EBITDA`, Liquidez Diária, balanço 3M/12M, últimos proventos anunciados e número exato de ações.
+- **CVM Dados Abertos (IPE)**: Fatos Relevantes, Comunicados ao Mercado, Avisos aos Acionistas e Dados Econômico-Financeiros oficiais das companhias abertas da B3 (com cache local de 12h).
+- **Google News RSS (pt-BR)**: notícias recentes focadas em resultados, balanços, dividendos e fatos relevantes de cada empresa.
 - **Brapi.dev**: logos oficiais das empresas, variação diária, valor de mercado e setores.
 - **Yahoo Finance**: histórico de dividendos dos últimos 5 anos para média 5A do Valuation Bazin e gráfico de proventos.
 - **Banco Central do Brasil (SGS 432)**: taxa Selic oficial em tempo real para sugestão automática de taxa de desconto do Fluxo de Caixa (DCF).
@@ -33,6 +35,7 @@ Ferramenta completa e 100% gratuita para **Valuation de ações brasileiras (B3)
 - **Motor Quantitativo Local (padrão, sem chave)**: calcula Score IA (0–100), consenso entre os 4 métodos, alertas de *Value Trap* e sugere premissas de DCF (Selic + prêmio setorial).
 - **LLM Gratuito (Opcional)**: em **Automação & IA**, conecte gratuitamente uma chave do **Google Gemini**, **Groq**, **OpenRouter (:free)** ou **Ollama local**.
   - Configurado com suporte ao **`gemini-helium`** (**Thinking Effort: Extra High / `XHIGH`**, `maxOutputTokens: 24.576`, timeout de `120s`, cache local de **6 horas**) e **Guardião de Cota Gratuita** configurado para **5 RPM**, **250.000 TPM** e **20 RPD** (com opção de fallback automático para `gemini-3.1-flash-lite` se houver sobrecarga `HTTP 503`/`429`).
+  - **Enriquecimento Automático com Fontes Públicas (`useWebIntel`)**: ativado por padrão em **Automação & IA** — o servidor coleta gratuitamente documentos da **CVM**, **Balanço 3M/12M + Proventos (Fundamentus)** e **Google News RSS (pt-BR)**, exibe no card **Fontes Públicas Recentes** e injeta no prompt enviado para a API Gemini (sem gastar requisições extras de cota).
 - **Prompt IA Web (Pesquisa na Internet • 0 RPD)**: selecione ações diretamente pelos checkboxes da tabela (ou use atalhos **Top 5**, **Top 10**, **Top 8 Score IA**, **Favoritos**, **Minha Carteira** ou **Deep Dive** individual na tela da ação) para gerar um prompt pronto com métricas, valuations, dividendos 5A e instruções de pesquisa na web (resultados trimestrais, fatos relevantes e dividendos/JCP) para colar no **Gemini Web / Deep Research / ChatGPT / Perplexity** sem consumir sua cota da API.
 - **Agendamento Diário no Windows**: execute no PowerShell para atualizar dados, exportar `data/ranking_valuation.csv` e enviar alertas de oportunidade via Webhook (Discord/Telegram/Slack) de segunda a sexta às 18h30:
   ```powershell

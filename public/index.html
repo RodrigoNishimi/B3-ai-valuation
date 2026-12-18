@@ -479,6 +479,26 @@
         </div>
       </section>
 
+      <section class="card intel-panel" id="publicIntelCard">
+        <div class="intel-panel-hdr">
+          <div>
+            <h3>Fontes Públicas Recentes <span class="intel-sub-tags">(CVM • Proventos • Notícias • Balanço 3M/12M)</span></h3>
+            <p class="ai-subtitle" id="dIntelSummary">Coletando documentos oficiais, proventos, balanço trimestral e notícias gratuitas...</p>
+          </div>
+          <div class="intel-hdr-actions">
+            <button type="button" id="dBtnRefreshIntel" class="btn btn-secondary btn-sm">Atualizar fontes</button>
+          </div>
+        </div>
+        <div class="intel-tabs">
+          <button type="button" class="intel-tab active" data-intel-tab="news">Notícias Recentes</button>
+          <button type="button" class="intel-tab" data-intel-tab="cvm">Fatos Relevantes &amp; CVM</button>
+          <button type="button" class="intel-tab" data-intel-tab="proventos">Proventos &amp; Balanço 3M</button>
+        </div>
+        <div id="dIntelBody" class="intel-body">
+          <div class="muted-note" style="padding:10px 0;">Carregando fontes públicas gratuitas...</div>
+        </div>
+      </section>
+
       <section class="card ai-panel">
         <div class="ai-panel-hdr">
           <div>
@@ -541,6 +561,10 @@
             <label class="checkbox-inline" style="margin-top:4px;">
               <input type="checkbox" id="cfgAllowFallback" />
               <span>Fallback automático para Flash-Lite se o modelo retornar HTTP 503/429</span>
+            </label>
+            <label class="checkbox-inline" style="margin-top:4px;">
+              <input type="checkbox" id="cfgUseWebIntel" checked />
+              <span>Enriquecer análises da API IA com fontes públicas gratuitas (CVM, Balanço 3M/12M, Proventos e Google News)</span>
             </label>
           </div>
 

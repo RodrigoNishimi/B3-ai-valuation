@@ -201,6 +201,41 @@ try {
     Remove-Item -LiteralPath $tmpCacheRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# Public Intel helpers (offline unit tests)
+$nPetr = Normalize-CompanyMatchName -Name "PETRÓLEO BRASILEIRO S.A. - PETROBRAS"
+Assert-True ($nPetr.full -eq "PETROLEO BRASILEIRO PETROBRAS" -and $nPetr.core -match "PETROBRAS") "Normalize-CompanyMatchName remove acentos e S.A."
+$nSanb = Normalize-CompanyMatchName -Name "BCO SANTANDER (BRASIL) S.A."
+Assert-True ($nSanb.full -match "BANCO SANTANDER" -and $nSanb.core -eq "SANTANDER") "Normalize-CompanyMatchName expande BCO -> BANCO"
+
+$mockIntel = [PSCustomObject]@{
+    ticker     = "PETR4"
+    financials = [PSCustomObject]@{
+        ultimoBalanco     = "30/09/2026"
+        receitaLiquida3m  = 169353000000
+        receitaLiquida12m = 589940000000
+        ebit3m            = 79023000000
+        ebit12m           = 262571000000
+        lucroLiquido3m    = 39750000000
+        lucroLiquido12m   = 140421000000
+        dividaBruta       = 362505000000
+        disponibilidades  = 62636000000
+        dividaLiquida     = 299869000000
+    }
+    proventos  = @(
+        [PSCustomObject]@{ dataCom = "07/12/2026"; tipo = "DIVIDENDO"; valor = 1.2104; valorRaw = "1,2104"; dataPagamento = "23/12/2026" }
+    )
+    cvmFilings = @(
+        [PSCustomObject]@{ date = "10/11/2026"; category = "Fato Relevante"; subject = "Resultado do 3T26 e dividendos" }
+    )
+    news       = @(
+        [PSCustomObject]@{ date = "07/12/2026"; source = "Seu Dinheiro"; title = "Petrobras anuncia proventos" }
+    )
+}
+$intelFull = Format-PublicIntelForPrompt -Intel $mockIntel -Compact $false
+Assert-True ($intelFull -match "30/09/2026" -and $intelFull -match "1,2104" -and $intelFull -match "Fato Relevante" -and $intelFull -match "Seu Dinheiro") "Format-PublicIntelForPrompt (completo) inclui balanço, proventos, CVM e notícias"
+$intelComp = Format-PublicIntelForPrompt -Intel $mockIntel -Compact $true
+Assert-True ($intelComp -match "^PETR4: CVM \[" -and $intelComp -match "Notícias \[") "Format-PublicIntelForPrompt (compacto) resume CVM e notícias por ticker"
+
 # 5. CSV Export
 Write-Host "`n[5/8] Exportação CSV (UTF-8 BOM + pt-BR)" -ForegroundColor Yellow
 $tmpCsv = Join-Path ([System.IO.Path]::GetTempPath()) "valuation_test_$(Get-Random).csv"
@@ -262,6 +297,12 @@ if (-not $SkipLive) {
     $ddTaee = Get-StockDeepDive -RootDir $RootDir -Ticker "TAEE11"
     Assert-True ($ddTaee.fundamentus.unitFactor -eq 3) "TAEE11 detectou Unit fator 1:3 (unitFactor=$($ddTaee.fundamentus.unitFactor))"
     Assert-True ($ddTaee.fundamentus.numeroPapeis -ge 330000000 -and $ddTaee.fundamentus.numeroPapeis -le 360000000) "TAEE11 equivalente em Units = $($ddTaee.fundamentus.numeroPapeis)"
+
+    $petrIntel = Get-StockPublicIntel -RootDir $RootDir -Ticker "PETR4" -CompanyName "PETROLEO BRASILEIRO S.A. PETROBRAS" -ForceRefresh
+    Assert-True (@($petrIntel.proventos).Count -ge 1) "PETR4 proventos Fundamentus carregados ($(@($petrIntel.proventos).Count))"
+    Assert-True (@($petrIntel.cvmFilings).Count -ge 1) "PETR4 documentos CVM Dados Abertos carregados ($(@($petrIntel.cvmFilings).Count))"
+    Assert-True (@($petrIntel.news).Count -ge 1) "PETR4 notícias Google News RSS carregadas ($(@($petrIntel.news).Count))"
+    Assert-True ($petrIntel.financials -and $petrIntel.financials.lucroLiquido3m -gt 0) "PETR4 balanço 3M Fundamentus carregado (lucro3M=$($petrIntel.financials.lucroLiquido3m))"
 } else {
     Write-Host "`n[7/8] Validação ao vivo ignorada (-SkipLive)" -ForegroundColor DarkGray
 }
@@ -290,7 +331,10 @@ if ($serverUp) {
 
     $cfgResp = Invoke-RestMethod -Uri "http://localhost:$Port/api/config" -TimeoutSec 5
     Assert-True (-not $cfgResp.PSObject.Properties["apiKey"]) "GET /api/config não vaza apiKey bruta"
-    Assert-True ($cfgResp.model -eq "gemini-helium" -and $cfgResp.thinkingLevel -eq "XHIGH" -and $cfgResp.rpmLimit -eq 5 -and $cfgResp.tpmLimit -eq 250000 -and $cfgResp.rpdLimit -eq 20) "GET /api/config reflete gemini-helium (XHIGH) e limites 5/250K/20"
+    Assert-True ($cfgResp.model -eq "gemini-helium" -and $cfgResp.thinkingLevel -eq "XHIGH" -and $cfgResp.useWebIntel -eq $true -and $cfgResp.rpmLimit -eq 5 -and $cfgResp.tpmLimit -eq 250000 -and $cfgResp.rpdLimit -eq 20) "GET /api/config reflete gemini-helium (XHIGH), useWebIntel e limites 5/250K/20"
+
+    $intelHttp = Invoke-RestMethod -Uri "http://localhost:$Port/api/intel?ticker=PETR4" -TimeoutSec 25
+    Assert-True ($intelHttp.ticker -eq "PETR4" -and @($intelHttp.cvmFilings).Count -ge 1 -and @($intelHttp.proventos).Count -ge 1 -and @($intelHttp.news).Count -ge 1) "GET /api/intel?ticker=PETR4 retorna CVM, proventos e notícias"
 
     $quotaResp = Invoke-RestMethod -Uri "http://localhost:$Port/api/ai-quota" -TimeoutSec 5
     Assert-True ($quotaResp.rpmLimit -eq 5 -and $quotaResp.tpmLimit -eq 250000 -and $quotaResp.rpdLimit -eq 20) "GET /api/ai-quota retorna limites corretos"
