@@ -1,0 +1,55 @@
+# ValuationIA • B3
+
+Ferramenta completa e 100% gratuita para **Valuation de ações brasileiras (B3)** utilizando APIs gratuitas, Inteligência Artificial e automação nativa no Windows (sem necessidade de instalar Python ou Node.js).
+
+## Como Iniciar
+
+1. Dê um duplo clique em **`Iniciar_Valuation.bat`** (ou execute `powershell -ExecutionPolicy Bypass -File server.ps1`).
+2. O servidor local abrirá automaticamente em **`http://localhost:8787`**.
+
+---
+
+## APIs Gratuitas Integradas
+
+- **Fundamentus**: lista completa das ações da B3 com Cotação, DY, P/L, P/VP, ROE, ROIC, Margem Líquida, `EV/EBIT`, `EV/EBITDA`, Liquidez Diária, balanço 12M e número exato de ações.
+- **Brapi.dev**: logos oficiais das empresas, variação diária, valor de mercado e setores.
+- **Yahoo Finance**: histórico de dividendos dos últimos 5 anos para média 5A do Valuation Bazin e gráfico de proventos.
+- **Banco Central do Brasil (SGS 432)**: taxa Selic oficial em tempo real para sugestão automática de taxa de desconto do Fluxo de Caixa (DCF).
+
+---
+
+## Métodos de Valuation Implementados
+
+1. **Valuation Bazin**: `Preço Teto = DPA / (Taxa Bazin / 100)` — com alternância entre dividendos de **12M** e **média de 5 anos**.
+2. **Valuation Graham**: `Preço Teto = √(22,5 × LPA × VPA)` (multiplicador personalizável nos filtros avançados).
+3. **Valuation Peter Lynch**: `Indicador = (DY + Crescimento Anual) / P/L` (valores >= 1,50 indicam atratividade; >= 2,00 excelente).
+4. **Valuation pelo Fluxo de Caixa (DCF)**: projeção de 5 anos do FCL/Ação + Valor Terminal (modelo de Gordon) descontados pela taxa `WACC/Ke`.
+5. **Preço Teto Projetivo (Barsi)**: projeção personalizada por `Lucro Projetivo`, `Payout`, `Crescimento (%)` e `DY desejado`, com salvamento por ticker.
+
+---
+
+## Inteligência Artificial e Automação
+
+- **Motor Quantitativo Local (padrão, sem chave)**: calcula Score IA (0–100), consenso entre os 4 métodos, alertas de *Value Trap* e sugere premissas de DCF (Selic + prêmio setorial).
+- **LLM Gratuito (Opcional)**: em **Automação & IA**, conecte gratuitamente uma chave do **Google Gemini**, **Groq**, **OpenRouter (:free)** ou **Ollama local**.
+  - Configurado com suporte ao **`gemini-helium`** (**Thinking Effort: Extra High / `XHIGH`**, `maxOutputTokens: 24.576`, timeout de `120s`, cache local de **6 horas**) e **Guardião de Cota Gratuita** configurado para **5 RPM**, **250.000 TPM** e **20 RPD** (com opção de fallback automático para `gemini-3.1-flash-lite` se houver sobrecarga `HTTP 503`/`429`).
+- **Agendamento Diário no Windows**: execute no PowerShell para atualizar dados, exportar `data/ranking_valuation.csv` e enviar alertas de oportunidade via Webhook (Discord/Telegram/Slack) de segunda a sexta às 18h30:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File "automacao\agendar_tarefa.ps1"
+  ```
+  Para remover o agendamento:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File "automacao\agendar_tarefa.ps1" -Remover
+  ```
+
+---
+
+## Testes Automatizados e Validação de Dados
+
+- **Testes Backend + Validação Cruzada de APIs**:
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File "tests\run_tests.ps1"
+  ```
+  *(Use `-SkipLive` para rodar apenas os testes unitários offline.)*
+- **Testes Frontend (JS)**: com o servidor ativo, acesse **`http://localhost:8787/tests.html`**.
+- **Endpoint de Auditoria**: `GET /api/validate` (ou `GET /api/validate?live=1` para checagem ao vivo no Yahoo Finance e BCB).

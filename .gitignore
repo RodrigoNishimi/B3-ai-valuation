@@ -1,0 +1,16 @@
+# Segredos e configuracoes locais (contem chave de API Gemini e webhook)
+data/config.json
+
+# Caches, cota diaria, logs e arquivos gerados em runtime
+data/stocks_cache.json
+data/user_state.json
+data/ai_quota.json
+data/ranking_valuation.csv
+data/ai_cache/
+data/details/
+data/*.log
+*.log
+
+# Sistema operacional e editores
+.DS_Store
+Thumbs.db

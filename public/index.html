@@ -1,0 +1,617 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ValuationIA • B3 — Bazin, Graham, Peter Lynch &amp; Fluxo de Caixa</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand" id="brandHome" title="Voltar ao Ranking">
+          <div class="brand-icon">V</div>
+          <div>
+            <div class="brand-title">ValuationIA <span class="brand-badge">B3</span></div>
+            <div class="brand-sub">Bazin • Graham • Peter Lynch • Fluxo de Caixa</div>
+          </div>
+        </div>
+
+        <div class="status-pills">
+          <span class="pill-meta" id="selicBadge" title="Taxa Selic obtida da API oficial do Banco Central">Selic BCB: --</span>
+          <span class="pill-meta" id="countBadge">0 ações</span>
+          <span class="pill-meta" id="syncBadge">Atualizado: --</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="search-wrap">
+          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <input id="searchInput" type="text" placeholder="Buscar ticker ou empresa (ex: BBSE3, PETR4)..." autocomplete="off" />
+          <button type="button" id="searchInputClear" class="search-clear hidden" title="Limpar busca">✕</button>
+        </div>
+        <button id="btnAiRanking" class="btn btn-ai" title="Analisar Top 10 do ranking filtrado com IA">
+          <span class="btn-dot"></span> Análise IA Ranking
+        </button>
+        <button id="btnSync" class="btn btn-secondary" title="Buscar dados atualizados no Fundamentus, Brapi, Yahoo Finance e BCB">
+          Sincronizar APIs
+        </button>
+        <a href="/api/export.csv" class="btn btn-secondary" title="Baixar ranking completo em CSV">Exportar CSV</a>
+        <button id="btnSettings" class="btn btn-secondary" title="Configurar IA gratuita, atualização automática e webhook">
+          Automação &amp; IA
+        </button>
+      </div>
+    </header>
+
+    <!-- VIEW 1: RANKING & FILTERS -->
+    <main id="rankingView" class="view-container">
+      <!-- Collapsible Advanced Filters (Image 2) -->
+      <section class="card filters-card">
+        <div class="filters-header" id="filtersToggle">
+          <div class="filters-title-wrap">
+            <h2>Filtros avançados</h2>
+            <span class="active-filters-count" id="activeFiltersBadge">Filtros ativos</span>
+          </div>
+          <div class="filters-header-actions">
+            <button id="btnResetDefaults" class="btn-link" type="button">Padrão</button>
+            <button id="btnClearFilters" class="btn-link" type="button">Limpar tudo</button>
+            <span id="filtersChevron" class="chevron">^</span>
+          </div>
+        </div>
+
+        <div id="filtersBody" class="filters-body">
+          <div class="filters-grid">
+            <!-- Left Column -->
+            <div class="filters-col">
+              <div class="filter-row">
+                <span class="filter-label">Dividend Yield</span>
+                <div class="filter-inputs-pair">
+                  <label>Mínimo: <input type="text" id="fDyMin" class="inp-sm" value="6,00%" /></label>
+                  <label>Máximo: <input type="text" id="fDyMax" class="inp-sm" placeholder="" /></label>
+                </div>
+              </div>
+
+              <div class="filter-row">
+                <span class="filter-label">P/L</span>
+                <div class="filter-inputs-pair">
+                  <label>Mínimo: <input type="text" id="fPlMin" class="inp-sm" value="3,00" /></label>
+                  <label>Máximo: <input type="text" id="fPlMax" class="inp-sm" value="15,00" /></label>
+                </div>
+              </div>
+
+              <div class="filter-row">
+                <span class="filter-label">DL/EBITDA</span>
+                <div class="filter-inputs-pair">
+                  <label>Mínimo: <input type="text" id="fDlMin" class="inp-sm" placeholder="" /></label>
+                  <label>Máximo: <input type="text" id="fDlMax" class="inp-sm" value="5,00" /></label>
+                </div>
+              </div>
+
+              <div class="filter-row">
+                <span class="filter-label">ROE</span>
+                <div class="filter-inputs-single">
+                  <label>Mínimo: <input type="text" id="fRoeMin" class="inp-lg" value="10,00" /></label>
+                </div>
+              </div>
+
+              <div class="filter-row">
+                <span class="filter-label">Liquidez</span>
+                <div class="filter-inputs-single">
+                  <label>Mínimo: <input type="text" id="fLiqMin" class="inp-lg" value="1.000.000,00" /></label>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right Column -->
+            <div class="filters-col">
+              <div class="filter-row">
+                <div class="filter-label-stack">
+                  <span class="filter-label">Marg. Líquida</span>
+                  <label class="checkbox-inline" title="Seguradoras e Bancos frequentemente não reportam Margem Líquida no padrão contábil">
+                    <input type="checkbox" id="fIncludeNoMargin" checked />
+                    <span>Incluir bancos/seguradoras s/ dado</span>
+                  </label>
+                </div>
+                <div class="filter-inputs-single">
+                  <label>Mínimo: <input type="text" id="fMarginMin" class="inp-lg" value="10,00" /></label>
+                </div>
+              </div>
+
+              <div class="filter-row">
+                <span class="filter-label">Segmentos</span>
+                <div class="segment-dropdown" id="segmentDropdown">
+                  <button type="button" id="segmentTrigger" class="segment-trigger">
+                    <span id="segmentTriggerText">Selecione</span>
+                    <span>▾</span>
+                  </button>
+                  <div id="segmentMenu" class="segment-menu hidden"></div>
+                </div>
+              </div>
+
+              <div class="filter-row tint-bazin">
+                <span class="filter-label">Taxa Bazin (%)</span>
+                <div class="filter-inputs-single">
+                  <input type="text" id="pBazinRate" class="inp-lg" value="6,00" title="Dividend Yield mínimo desejado (padrão Décio Bazin: 6,00%)" />
+                </div>
+              </div>
+
+              <div class="filter-row tint-graham">
+                <span class="filter-label">Taxa Graham</span>
+                <div class="filter-inputs-single">
+                  <input type="text" id="pGrahamCoef" class="inp-lg" value="22,50" title="Multiplicador de Benjamin Graham (padrão: 22,50 = P/L 15 × P/VP 1,5)" />
+                </div>
+              </div>
+
+              <div class="filter-row tint-lynch">
+                <span class="filter-label">Taxa Peter Lynch (%)</span>
+                <div class="filter-inputs-single">
+                  <input type="text" id="pLynchGrowth" class="inp-lg" value="3,00" title="Crescimento anual esperado do lucro (%)" />
+                </div>
+              </div>
+
+              <div class="filter-row tint-dcf">
+                <span class="filter-label">DCF (Cresc. / Desc. %)</span>
+                <div class="filter-inputs-pair">
+                  <label>Cresc.: <input type="text" id="pDcfGrowth" class="inp-sm" value="6,00" /></label>
+                  <label>Desc.: <input type="text" id="pDcfDiscount" class="inp-sm" value="14,50" /></label>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Quick Filters Bar -->
+        <div class="quick-filters-bar">
+          <span class="quick-label">Filtros rápidos</span>
+          <div class="quick-pills">
+            <button type="button" class="quick-pill" id="qfFavorites">
+              <span class="star-glyph">★</span> Favoritos
+            </button>
+            <button type="button" class="quick-pill" id="qfBesst">BESST</button>
+            <button type="button" class="quick-pill" id="qfPortfolio">Minha carteira</button>
+            <button type="button" class="quick-pill" id="qfPositiveAll">Margem Positiva (4 métodos)</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Ranking Table (Image 1) -->
+      <section class="card table-card">
+        <div class="table-toolbar">
+          <div class="table-toolbar-left">
+            <div class="table-search-group">
+              <div class="table-search-wrap">
+                <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <input id="tableTickerSearch" type="text" placeholder="Pesquisar Ticker ou nome da ação (ex: BBSE3, PETR4, Vale)..." autocomplete="off" />
+                <button type="button" id="tableTickerSearchClear" class="search-clear hidden" title="Limpar pesquisa">✕</button>
+              </div>
+              <label class="checkbox-inline table-search-all" title="Ignora os filtros avançados e rápidos enquanto houver texto pesquisado">
+                <input type="checkbox" id="chkSearchAllStocks" />
+                <span>Buscar em todas</span>
+              </label>
+            </div>
+            <div class="table-info">
+              Exibindo <strong id="shownCount">0</strong> de <strong id="filteredCount">0</strong> ações filtradas
+              <span class="muted-note">• Clique em qualquer linha para abrir a calculadora completa e análise IA</span>
+            </div>
+          </div>
+          <div class="sort-controls">
+            <label>Ordenar por:
+              <select id="sortSelect" class="select-sm">
+                <option value="composite">Ranking Geral (Consenso + IA)</option>
+                <option value="bazinUpside">Maior Upside Bazin</option>
+                <option value="grahamUpside">Maior Upside Graham</option>
+                <option value="dcfUpside">Maior Upside Fluxo de Caixa (DCF)</option>
+                <option value="lynchRatio">Maior Valuation Peter Lynch</option>
+                <option value="aiScore">Maior Score IA</option>
+                <option value="dy">Maior Dividend Yield</option>
+                <option value="pl">Menor P/L</option>
+                <option value="roe">Maior ROE</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div id="searchHiddenBanner" class="search-hidden-banner hidden"></div>
+
+        <div class="table-scroll">
+          <table class="ranking-table">
+            <thead>
+              <tr>
+                <th class="col-icon" title="Favorito">★</th>
+                <th class="col-icon" title="Minha Carteira">💼</th>
+                <th class="sortable" data-sort="rank">Rank <span class="sort-arrow">⇅</span></th>
+                <th class="sortable text-left" data-sort="ticker">Ticker <span class="sort-arrow">⇅</span></th>
+                <th class="sortable" data-sort="price">Cotação <span class="sort-arrow">⇅</span></th>
+                <th class="sortable" data-sort="segmentoLabel">Segmento <span class="sort-arrow">⇅</span></th>
+                <th class="sortable" data-sort="dy">Dividend<br/>Yield <span class="sort-arrow">⇅</span></th>
+                <th class="sortable" data-sort="pl">P/L <span class="sort-arrow">⇅</span></th>
+                <th class="sortable" data-sort="margemLiquida">Margem<br/>Líquida <span class="sort-arrow">⇅</span></th>
+                <th class="sortable" data-sort="roe">ROE <span class="sort-arrow">⇅</span></th>
+                <th class="sortable" data-sort="dlEbitda">DL/EBITDA <span class="sort-arrow">⇅</span></th>
+                <th class="val-hdr val-bazin sortable" data-sort="bazinPrice">
+                  <div class="val-hdr-inner">
+                    <span>Valuation<br/>Bazin</span>
+                    <span class="bazin-mode-pill" id="bazinPeriodPill" title="Dividendos dos últimos 12 meses (clique na ação para alternar para média 5A via Yahoo Finance)">12M</span>
+                  </div>
+                </th>
+                <th class="val-hdr val-graham sortable" data-sort="grahamPrice">
+                  Valuation<br/>Graham
+                </th>
+                <th class="val-hdr val-lynch sortable" data-sort="lynchRatio">
+                  Valuation<br/>Peter Lynch
+                </th>
+                <th class="val-hdr val-dcf sortable" data-sort="dcfPrice">
+                  Valuation<br/>DCF
+                </th>
+                <th class="sortable" data-sort="aiScore">Score IA <span class="sort-arrow">⇅</span></th>
+              </tr>
+            </thead>
+            <tbody id="rankingTbody"></tbody>
+          </table>
+        </div>
+
+        <div class="table-footer">
+          <button id="btnShowMore" class="btn btn-secondary hidden">Carregar mais ações</button>
+        </div>
+      </section>
+    </main>
+
+    <!-- VIEW 2: STOCK DETAIL & INTERACTIVE CALCULATORS (Image 3) -->
+    <main id="detailView" class="view-container hidden">
+      <div class="detail-topbar">
+        <button id="btnBackRanking" class="btn btn-secondary">← Voltar ao Ranking</button>
+        <div class="detail-identity">
+          <img id="dLogo" class="ticker-logo-lg" src="" alt="" />
+          <div>
+            <div class="detail-title-row">
+              <h1 id="dTicker">--</h1>
+              <span id="dSegmentBadge" class="seg-pill">--</span>
+              <button id="dFavBtn" class="icon-btn" title="Favoritar ação">★</button>
+              <button id="dPortBtn" class="icon-btn" title="Adicionar/Remover da Minha Carteira">💼</button>
+            </div>
+            <div id="dCompanyName" class="detail-company">--</div>
+          </div>
+        </div>
+        <div class="detail-price-box">
+          <span class="label-xs">COTAÇÃO ATUAL</span>
+          <strong id="dPriceHeader">R$ 0,00</strong>
+          <span id="dChangeHeader" class="change-pill">0,00%</span>
+        </div>
+      </div>
+
+      <!-- Top 3 Calculators Row (Image 3) -->
+      <section class="calc-grid-top">
+        <!-- Bazin Card -->
+        <div class="card calc-card">
+          <div class="calc-card-hdr">
+            <h3>Valuation Bazin</h3>
+            <button id="dBazinToggleBase" class="mini-pill-btn" type="button" title="Alternar entre DPA dos últimos 12 meses e média dos últimos 5 anos (Yahoo Finance)">Base: 12M</button>
+          </div>
+          <div class="calc-row">
+            <span>Dividendos por ação médio (DPA) <span class="info-dot" title="Média de proventos por ação (12M ou média 5 anos via Yahoo Finance)">?</span></span>
+            <div class="input-prefix-wrap">
+              <span>R$</span>
+              <input id="dBazinDpa" type="text" class="calc-inp" />
+            </div>
+          </div>
+          <div class="calc-row">
+            <span>Dividend Yield que quer receber</span>
+            <div class="stepper">
+              <button type="button" id="dBazinMinus" class="step-btn">−</button>
+              <input id="dBazinDy" type="text" class="step-inp" value="6,0%" />
+              <button type="button" id="dBazinPlus" class="step-btn">+</button>
+            </div>
+          </div>
+          <div class="calc-row calc-result-row">
+            <span class="txt-green">Preço teto do Bazin</span>
+            <strong id="dBazinPrice" class="txt-green">R$ --</strong>
+          </div>
+          <div class="calc-row calc-result-row">
+            <span class="txt-blue">Margem de Segurança</span>
+            <strong id="dBazinMargin" class="txt-blue">--%</strong>
+          </div>
+        </div>
+
+        <!-- Graham Card -->
+        <div class="card calc-card">
+          <div class="calc-card-hdr">
+            <h3>Valuation Graham</h3>
+            <span class="mini-badge">√(22,5 × LPA × VPA)</span>
+          </div>
+          <div class="calc-row">
+            <span>Lucro por Ação no ano (LPA)</span>
+            <input id="dGrahamLpa" type="text" class="calc-inp" />
+          </div>
+          <div class="calc-row">
+            <span>Valor patrimonial por ação (VPA)</span>
+            <input id="dGrahamVpa" type="text" class="calc-inp" />
+          </div>
+          <div class="calc-row calc-result-row">
+            <span class="txt-green">Preço teto do Graham</span>
+            <strong id="dGrahamPrice" class="txt-green">R$ --</strong>
+          </div>
+          <div class="calc-row calc-result-row">
+            <span>Margem de Segurança</span>
+            <strong id="dGrahamMargin">--%</strong>
+          </div>
+        </div>
+
+        <!-- Peter Lynch Card -->
+        <div class="card calc-card">
+          <div class="calc-card-hdr">
+            <h3>Valuation Peter Lynch</h3>
+            <span id="dLynchBadge" class="mini-badge">--</span>
+          </div>
+          <div class="calc-row">
+            <span>Dividend Yield dos últimos 12 meses</span>
+            <span id="dLynchDy" class="calc-static-val">--%</span>
+          </div>
+          <div class="calc-row">
+            <span>Crescimento projetivo do lucro anual <span class="info-dot" title="Crescimento anual esperado do lucro por ação">?</span></span>
+            <input id="dLynchGrowth" type="text" class="calc-inp" value="3,00%" />
+          </div>
+          <div class="calc-row">
+            <span>P/L</span>
+            <strong id="dLynchPl">--</strong>
+          </div>
+          <div class="calc-row calc-result-row">
+            <span class="txt-green">Indicador Peter Lynch <span class="info-dot" title="(DY + Crescimento) / P/L. Acima de 1,5 indica atratividade; acima de 2,0 excelente.">?</span></span>
+            <strong id="dLynchRatio" class="txt-green">--</strong>
+          </div>
+        </div>
+      </section>
+
+      <!-- Bottom 3 Sections: Preço Teto Projetivo | KPIs | Valuation pelo Fluxo de Caixa (Image 3) -->
+      <section class="calc-grid-bottom">
+        <!-- Preço Teto Projetivo -->
+        <div class="card calc-card">
+          <div class="calc-card-hdr">
+            <h3>Preço Teto (Projetivo)</h3>
+            <span class="mini-badge" id="dProjSavedBadge">Padrão</span>
+          </div>
+          <div class="proj-grid-inputs">
+            <div class="proj-field">
+              <input id="dProjDy" type="text" class="calc-inp-big" value="9%" />
+              <label>Dividend Yield desejado</label>
+            </div>
+            <div class="proj-field">
+              <input id="dProjPayout" type="text" class="calc-inp-big" value="85%" />
+              <label>Payout da empresa</label>
+            </div>
+            <div class="proj-field">
+              <input id="dProjLucro" type="text" class="calc-inp-big" />
+              <label>Lucro Projetivo</label>
+            </div>
+            <div class="proj-field">
+              <div class="stepper">
+                <button type="button" id="dProjMinus" class="step-btn">−</button>
+                <input id="dProjGrowth" type="text" class="step-inp" value="0,00%" />
+                <button type="button" id="dProjPlus" class="step-btn">+</button>
+              </div>
+              <label>Projeção</label>
+            </div>
+          </div>
+          <div class="proj-actions">
+            <button type="button" id="dProjSave" class="btn btn-primary">Salvar</button>
+            <button type="button" id="dProjReset" class="btn btn-secondary">Reiniciar filtros</button>
+          </div>
+        </div>
+
+        <!-- Central 2x3 KPI Cards -->
+        <div class="kpi-grid-6">
+          <div class="kpi-box">
+            <span class="kpi-lbl">COTAÇÃO ATUAL</span>
+            <strong id="dKpiPrice" class="kpi-val">R$ --</strong>
+          </div>
+          <div class="kpi-box">
+            <span class="kpi-lbl">NÚMERO DE PAPÉIS</span>
+            <strong id="dKpiShares" class="kpi-val">--</strong>
+          </div>
+          <div class="kpi-box">
+            <span class="kpi-lbl">PREÇO TETO</span>
+            <strong id="dKpiTarget" class="kpi-val">R$ --</strong>
+          </div>
+          <div class="kpi-box">
+            <span class="kpi-lbl">DPA (PROJETIVO)</span>
+            <strong id="dKpiDpa" class="kpi-val">R$ --</strong>
+          </div>
+          <div class="kpi-box">
+            <span class="kpi-lbl">YIELD (PROJETIVO)</span>
+            <strong id="dKpiYield" class="kpi-val">--%</strong>
+          </div>
+          <div class="kpi-box">
+            <span class="kpi-lbl">MARGEM SEGURANÇA</span>
+            <strong id="dKpiMargin" class="kpi-val">--%</strong>
+          </div>
+        </div>
+
+        <!-- Valuation pelo Fluxo de Caixa (DCF) -->
+        <div class="card calc-card">
+          <div class="calc-card-hdr">
+            <h3>Valuation pelo Fluxo de Caixa</h3>
+            <button type="button" id="dDcfApplyAi" class="mini-pill-btn">Aplicar premissas IA</button>
+          </div>
+          <div class="calc-row">
+            <input id="dDcfGrowth" type="text" class="calc-inp-left" value="6,00%" />
+            <span>Taxa esperada de crescimento (5A)</span>
+          </div>
+          <div class="calc-row">
+            <input id="dDcfDiscount" type="text" class="calc-inp-left" value="14,50%" />
+            <span>Taxa de desconto (WACC / Ke)</span>
+          </div>
+          <div class="dcf-sub-inputs">
+            <label>FCL/Ação base (R$): <input id="dDcfFcl" type="text" class="inp-xs" /></label>
+            <label>Perpetuidade (%): <input id="dDcfPerp" type="text" class="inp-xs" value="2,50%" /></label>
+          </div>
+
+          <div class="dcf-result-boxes">
+            <div class="dcf-box">
+              <strong id="dDcfPrice">R$ --</strong>
+              <span>Preço Teto</span>
+            </div>
+            <div id="dDcfUpsideBox" class="dcf-box dcf-upside-box">
+              <strong id="dDcfUpside">--%</strong>
+              <span>Upside / Downside</span>
+            </div>
+          </div>
+
+          <div class="dcf-footer">
+            <button type="button" id="dDcfReset" class="btn-link">Refazer valuation</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Charts & AI Section -->
+      <section class="detail-extras-grid">
+        <div class="card chart-card">
+          <h3>Comparativo de Valuation vs Cotação</h3>
+          <div id="chartValuation" class="svg-chart-wrap"></div>
+        </div>
+        <div class="card chart-card">
+          <h3>Dividendos Anuais (5 Anos • Yahoo Finance)</h3>
+          <div id="chartDividends" class="svg-chart-wrap"></div>
+        </div>
+      </section>
+
+      <section class="card ai-panel">
+        <div class="ai-panel-hdr">
+          <div>
+            <h3>Inteligência Artificial &amp; Diagnóstico Fundamentalista</h3>
+            <p class="ai-subtitle" id="dAiProviderLabel">Motor Quantitativo Local ativo • Diagnóstico automático com detecção de Value Traps</p>
+          </div>
+          <div class="ai-panel-actions">
+            <span class="ai-score-pill" id="dAiScorePill">Score IA: --/100</span>
+            <button type="button" id="dBtnRunAi" class="btn btn-ai">Gerar Análise IA Completa</button>
+          </div>
+        </div>
+        <div id="dAiContent" class="ai-content"></div>
+      </section>
+    </main>
+
+    <!-- MODAL: AUTOMATION & AI SETTINGS -->
+    <div id="settingsModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-hdr">
+          <h3>Automação, APIs &amp; Inteligência Artificial</h3>
+          <button type="button" id="closeSettings" class="icon-btn">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="form-group">
+            <label>Provedor de IA (Gratuito ou Local)</label>
+            <select id="cfgProvider" class="inp-full">
+              <option value="local">Motor Quantitativo Local (Sem chave de API)</option>
+              <option value="gemini">Google Gemini API (Gratuita via AI Studio)</option>
+              <option value="groq">Groq Cloud (Llama 3.3 70B - Plano Gratuito)</option>
+              <option value="openrouter">OpenRouter (Modelos :free)</option>
+              <option value="ollama">Ollama Local (http://localhost:11434)</option>
+            </select>
+          </div>
+
+          <div class="form-group" id="cfgModelGroup">
+            <label>Modelo de IA</label>
+            <input id="cfgModel" type="text" class="inp-full" list="geminiModelsList" placeholder="gemini-helium" />
+            <datalist id="geminiModelsList">
+              <option value="gemini-helium">Gemini Helium (Recomendado • Thinking Extra High)</option>
+              <option value="gemini-4-helium">Gemini 4 Helium (Alternativa Gemini 4 rápida)</option>
+              <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (5 RPM • 250K TPM • 20 RPD)</option>
+              <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash Lite (Mais rápido e maior cota)</option>
+              <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite</option>
+              <option value="gemini-flash-lite-latest">Gemini Flash-Lite Latest</option>
+              <option value="gemini-3.5-flash">Gemini 3.5 Flash</option>
+            </datalist>
+            <span id="cfgModelHint" class="muted-note"><code>gemini-helium</code> usa <strong>Thinking Effort: Extra High (XHIGH)</strong>, <code>maxOutputTokens: 24.576</code>, timeout de <strong>120s</strong> e cache de 6h para economizar seus 20 RPD.</span>
+            <div id="cfgThinkingWrap" style="margin-top:8px;">
+              <label for="cfgThinkingLevel" style="display:block;margin-bottom:4px;">Thinking Effort (Gemini)</label>
+              <select id="cfgThinkingLevel" class="inp-full">
+                <option value="XHIGH">Extra High (XHIGH) — Recomendado</option>
+                <option value="HIGH">High (HIGH)</option>
+                <option value="MEDIUM">Medium (MEDIUM)</option>
+                <option value="LOW">Low (LOW)</option>
+                <option value="MINIMAL">Minimal (MINIMAL)</option>
+                <option value="AUTO">Automático (padrão do modelo)</option>
+              </select>
+            </div>
+            <label class="checkbox-inline" style="margin-top:4px;">
+              <input type="checkbox" id="cfgAllowFallback" />
+              <span>Fallback automático para Flash-Lite se o modelo retornar HTTP 503/429</span>
+            </label>
+          </div>
+
+          <div class="form-group" id="cfgKeyGroup">
+            <label>Chave de API <span id="cfgKeyStatus" class="muted-note"></span></label>
+            <div class="ai-test-row">
+              <input id="cfgApiKey" type="password" class="inp-full" placeholder="Cole sua chave gratuita aqui (mantida apenas localmente)" />
+              <button type="button" id="btnTestAi" class="btn btn-secondary">Testar Conexão IA</button>
+            </div>
+            <div id="cfgAiTestResult" class="ai-test-status hidden"></div>
+          </div>
+
+          <div class="form-group hidden" id="cfgOllamaGroup">
+            <label>URL do Ollama</label>
+            <input id="cfgOllamaUrl" type="text" class="inp-full" value="http://localhost:11434" />
+          </div>
+
+          <div class="quota-box" id="cfgQuotaBox">
+            <div class="quota-hdr">
+              <strong>Proteção de Cota Gratuita (RPM / TPM / RPD)</strong>
+              <button type="button" id="btnResetQuota" class="btn-link">Zerar contador</button>
+            </div>
+            <div class="quota-grid">
+              <label>RPM máx.<input id="cfgRpmLimit" type="number" min="1" max="100" class="inp-full" value="5" /></label>
+              <label>TPM máx.<input id="cfgTpmLimit" type="number" min="1000" max="2000000" step="1000" class="inp-full" value="250000" /></label>
+              <label>RPD máx.<input id="cfgRpdLimit" type="number" min="1" max="10000" class="inp-full" value="20" /></label>
+              <label>Cache (min)<input id="cfgCacheMinutes" type="number" min="1" max="1440" class="inp-full" value="360" /></label>
+            </div>
+            <div id="cfgQuotaSummary" class="quota-bar-box">Hoje: 0/20 RPD • Último min: 0/5 RPM • 0 / 250.000 TPM</div>
+          </div>
+
+          <hr class="modal-sep" />
+
+          <div class="form-row-2">
+            <div class="form-group">
+              <label>Auto-atualização no painel (min)</label>
+              <input id="cfgAutoMinutes" type="number" min="0" max="1440" class="inp-full" value="30" />
+            </div>
+            <div class="form-group">
+              <label>Webhook de Alertas (Discord / Telegram / Slack)</label>
+              <div class="webhook-row">
+                <input id="cfgWebhook" type="text" class="inp-full" placeholder="https://discord.com/api/webhooks/..." />
+                <button type="button" id="btnTestWebhook" class="btn btn-secondary">Testar</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="automation-box">
+            <strong>Agendamento Automático no Windows (Seg–Sex 18:30)</strong>
+            <p>Execute o script abaixo no PowerShell para atualizar dados, gerar <code>data/ranking_valuation.csv</code> e enviar alertas automaticamente:</p>
+            <code class="cmd-code">powershell -ExecutionPolicy Bypass -File "automacao\agendar_tarefa.ps1"</code>
+          </div>
+        </div>
+        <div class="modal-ftr">
+          <button type="button" id="btnSaveSettings" class="btn btn-primary">Salvar Configurações</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- MODAL: AI RANKING ANALYSIS -->
+    <div id="aiRankingModal" class="modal-backdrop hidden">
+      <div class="modal-card modal-lg">
+        <div class="modal-hdr">
+          <h3>Análise IA do Ranking Filtrado (Top 10)</h3>
+          <button type="button" id="closeAiRanking" class="icon-btn">✕</button>
+        </div>
+        <div id="aiRankingBody" class="modal-body ai-content">
+          Analisando ações filtradas...
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <script src="/valuation_core.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

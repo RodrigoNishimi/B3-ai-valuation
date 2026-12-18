@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ValuationIA • Suite de Testes Frontend</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0b0f17;
+      color: #e6edf7;
+      margin: 0;
+      padding: 24px;
+      font-size: 13.5px;
+    }
+    .wrap { max-width: 1020px; margin: 0 auto; }
+    .hdr {
+      display: flex; align-items: center; justify-content: space-between;
+      border-bottom: 1px solid #232e45; padding-bottom: 14px; margin-bottom: 18px;
+    }
+    .hdr h1 { margin: 0; font-size: 20px; }
+    .back { color: #60a5fa; text-decoration: none; font-weight: 600; }
+    .summary {
+      display: flex; gap: 12px; margin-bottom: 18px; flex-wrap: wrap;
+    }
+    .badge {
+      padding: 8px 14px; border-radius: 8px; font-weight: 700;
+      background: #121826; border: 1px solid #232e45;
+    }
+    .badge.ok { border-color: rgba(34, 197, 94, 0.5); color: #4ade80; }
+    .badge.fail { border-color: rgba(239, 68, 68, 0.5); color: #f87171; }
+    table {
+      width: 100%; border-collapse: collapse; background: #121826;
+      border: 1px solid #232e45; border-radius: 10px; overflow: hidden;
+    }
+    th, td {
+      padding: 9px 12px; border-bottom: 1px solid #1d263b; text-align: left;
+    }
+    th { background: #161f31; color: #cbd5e1; }
+    .status-pass { color: #4ade80; font-weight: 700; }
+    .status-fail { color: #f87171; font-weight: 700; }
+    .err-detail { color: #fca5a5; font-family: monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hdr">
+      <h1>ValuationIA • Testes Unitários Frontend (JS)</h1>
+      <a class="back" href="/">← Voltar para a Ferramenta</a>
+    </div>
+    <div id="summary" class="summary"></div>
+    <table>
+      <thead>
+        <tr>
+          <th style="width:90px;">Status</th>
+          <th style="width:210px;">Suite</th>
+          <th>Caso de Teste</th>
+          <th>Detalhe</th>
+        </tr>
+      </thead>
+      <tbody id="resultsBody"></tbody>
+    </table>
+  </div>
+
+  <script src="/valuation_core.js"></script>
+  <script>
+    (function () {
+      const C = window.ValuationCore;
+      const results = [];
+
+      function test(suite, name, fn) {
+        try {
+          fn();
+          results.push({ suite, name, passed: true, detail: 'OK' });
+        } catch (err) {
+          results.push({ suite, name, passed: false, detail: err && err.message ? err.message : String(err) });
+        }
+      }
+
+      function assert(cond, msg) {
+        if (!cond) throw new Error(msg || 'Asserção falhou');
+      }
+
+      function assertClose(actual, expected, tol = 0.02, label = '') {
+        assert(actual !== null && actual !== undefined && Number.isFinite(actual), `${label}: valor inválido (${actual})`);
+        const diff = Math.abs(actual - expected);
+        assert(diff <= tol, `${label}: esperado ~${expected}, obtido ${actual} (diff ${diff.toFixed(4)})`);
+      }
+
+      // 1. Parsers & Formatters
+      test('Parser/Format', 'parsePt converte valores monetários, percentuais e inteiros pt-BR', () => {
+        assertClose(C.parsePt('R$ 35,60'), 35.6, 0.001, 'R$ 35,60');
+        assertClose(C.parsePt('12,52%'), 12.52, 0.001, '12,52%');
+        assertClose(C.parsePt('1.941.400.000'), 1941400000, 0.1, 'milhar sem decimal');
+        assertClose(C.parsePt('-0,46'), -0.46, 0.001, 'negativo');
+        assert(C.parsePt('-') === null, 'hífen -> null');
+        assert(C.parsePt('N/A') === null, 'N/A -> null');
+        assert(C.parsePt(null) === null, 'null -> null');
+      });
+
+      test('Parser/Format', 'normalizeText remove acentos e espaços', () => {
+        assert(C.normalizeText('  ITAÚSA S.A.  ') === 'itausa s.a.', 'normalização de acento');
+        assert(C.normalizeText('Construção/Imóveis') === 'construcao/imoveis', 'cedilha/acento');
+      });
+
+      test('Parser/Format', 'fmtMoney, fmtPct, fmtNum e fmtInt formatam em pt-BR', () => {
+        assert(C.fmtMoney(35.6) === 'R$ 35,60', 'fmtMoney');
+        assert(C.fmtPct(13.75) === '13,75%', 'fmtPct');
+        assert(C.fmtNum(2.143, 2) === '2,14', 'fmtNum');
+        assert(C.fmtInt(344500000) === '344.500.000', 'fmtInt');
+        assert(C.fmtMoney(null) === '—', 'fmtMoney null');
+      });
+
+      // 2. Valuation Formulas
+      test('Valuation Bazin', 'Calcula preço-teto e margem com DPA e taxa Bazin', () => {
+        const res = C.calcBazin(4.65, 6.0, 35.6);
+        assertClose(res.price, 77.5, 0.02, 'Bazin price');
+        assertClose(res.upside, 117.7, 0.1, 'Bazin upside');
+        assert(C.calcBazin(0, 6.0, 35.6).price === null, 'DPA zero -> null');
+      });
+
+      test('Valuation Graham', 'Calcula √(22,5 × LPA × VPA) e bloqueia LPA/VPA negativos', () => {
+        const res = C.calcGraham(4.73, 6.94, 22.5, 35.6);
+        assertClose(res.price, 27.18, 0.02, 'Graham BBSE3');
+        assertClose(res.upside, -23.66, 0.1, 'Graham upside BBSE3');
+        assert(C.calcGraham(-1.5, 6.94, 22.5, 10).price === null, 'LPA negativo -> null');
+        assert(C.calcGraham(2.0, -3.0, 22.5, 10).price === null, 'VPA negativo -> null');
+      });
+
+      test('Valuation Peter Lynch', 'Calcula (DY + g)/P/L e classifica corretamente', () => {
+        const bbse = C.calcPeterLynch(13.07, 3.0, 7.52);
+        assertClose(bbse.ratio, 2.137, 0.01, 'Lynch BBSE3');
+        assert(bbse.label.startsWith('Excelente'), 'Classificação Excelente');
+        const caro = C.calcPeterLynch(2.0, 3.0, 10.0);
+        assertClose(caro.ratio, 0.5, 0.01, 'Lynch caro');
+        assert(caro.label.startsWith('Caro'), 'Classificação Caro');
+        assert(C.calcPeterLynch(5.0, 3.0, -4.0).ratio === null, 'P/L negativo -> null');
+      });
+
+      test('Valuation DCF', 'Calcula fluxo de caixa descontado de 5 anos + Gordon e protege r <= g_perp', () => {
+        // Golden check manual para BBSE3: FCL=4.26, g=6%, r=14.5%, gp=2.5%
+        const dcf = C.calcDcfPrice(4.26, 6.0, 14.5, 2.5);
+        assertClose(dcf, 41.74, 0.15, 'DCF BBSE3');
+        assert(C.calcDcfPrice(4.26, 6.0, 2.5, 2.5) === null, 'r == gp -> null');
+        assert(C.calcDcfPrice(4.26, 6.0, 2.0, 2.5) === null, 'r < gp -> null');
+        assert(C.calcDcfPrice(0, 6.0, 14.5, 2.5) === null, 'FCL <= 0 -> null');
+      });
+
+      test('Preço Teto Projetivo', 'Calcula projeção de Barsi para BBSE3 e TAEE11 (Units)', () => {
+        const p = C.calcProjectedTarget({
+          lucroProj: 9188290000,
+          projGrowth: 0,
+          payout: 80,
+          dyTarget: 9,
+          shares: 1941400000,
+          price: 35.6
+        });
+        assertClose(p.dpa, 3.786, 0.02, 'DPA projetivo BBSE3');
+        assertClose(p.target, 42.07, 0.05, 'Preço teto projetivo BBSE3');
+        assertClose(p.margin, 18.17, 0.15, 'Margem projetiva BBSE3');
+
+        const taee = C.calcProjectedTarget({
+          lucroProj: 1645600000,
+          projGrowth: 0,
+          payout: 80,
+          dyTarget: 8,
+          shares: 344500000,
+          price: 39.15
+        });
+        assertClose(taee.dpa, 3.821, 0.02, 'DPA TAEE11 com Units ajustadas');
+        assertClose(taee.target, 47.77, 0.15, 'Preço teto TAEE11 com Units ajustadas');
+      });
+
+      // 3. Quantitative AI & Value Trap
+      test('Motor IA', 'Score entre 0 e 100, alerta de Value Trap e rótulo exato CAGR Receita 5A', () => {
+        const trap = {
+          ticker: 'TRAP3', dy: 18.0, pl: 30, roe: 3, margemLiquida: -2,
+          dlEbitda: 5.2, receitasCagr5: -12, liquidez: 100000, segmentoLabel: 'Varejo/Consumo', price: 10
+        };
+        const ai = C.computeQuantAi(trap, { bazinPrice: 30, grahamPrice: null, dcfPrice: null, lynchRatio: 0.7 }, 13.75);
+        assert(ai.score >= 0 && ai.score <= 100, 'Score fora do intervalo [0,100]');
+        assert(ai.risks.some(r => r.includes('Value Trap')), 'Deveria alertar Value Trap');
+        assert(ai.risks.some(r => r.includes('CAGR Receita 5A')), 'Deveria usar rótulo CAGR Receita 5A');
+        assert(!ai.risks.some(r => r.includes('lucros')), 'Não deve confundir receita com lucro');
+      });
+
+      // 4. Ticker Search & Filtering
+      const sampleStocks = [
+        { ticker: 'BBSE3', companyName: 'BB SEGURIDADE PARTICIPAÇÕES S.A.', price: 35.6, dy: 13.07, pl: 7.52, pvp: 5.13, lpa: 4.73, vpa: 6.94, dpa12m: 4.65, fclPerShare: 4.26, margemLiquida: null, roe: 68.17, dlEbitda: null, liquidez: 327950000, segmentoLabel: 'Seguradora', isBesst: true },
+        { ticker: 'PETR4', companyName: 'PETROLEO BRASILEIRO S.A. PETROBRAS', price: 41.78, dy: 8.72, pl: 3.83, pvp: 1.07, lpa: 10.91, vpa: 39.05, dpa12m: 3.64, fclPerShare: 8.73, margemLiquida: 23.85, roe: 27.82, dlEbitda: 0.85, liquidez: 2721730000, segmentoLabel: 'Petrolífera/Biocomb.', isBesst: false },
+        { ticker: 'ITSA4', companyName: 'ITAÚSA S.A.', price: 13.39, dy: 8.43, pl: 7.94, pvp: 1.53, lpa: 1.69, vpa: 8.75, dpa12m: 1.13, fclPerShare: 1.52, margemLiquida: 217.48, roe: 19.3, dlEbitda: 1.89, liquidez: 524725000, segmentoLabel: 'Holding', isBesst: false },
+        { ticker: 'WEGE3', companyName: 'WEG S.A.', price: 49.59, dy: 3.13, pl: 33.2, pvp: 10.43, lpa: 1.49, vpa: 4.75, dpa12m: 1.55, fclPerShare: 1.19, margemLiquida: 16.43, roe: 31.41, dlEbitda: -0.5, liquidez: 400000000, segmentoLabel: 'Bens Ind./Logística', isBesst: false }
+      ];
+      const defaultParams = { bazinRate: 6.0, grahamCoef: 22.5, lynchGrowth: 3.0, dcfGrowth: 6.0, dcfDiscount: 14.5, dcfPerp: 2.5 };
+      const defaultFilters = { search: '', dyMin: 6, dyMax: null, plMin: 3, plMax: 15, dlMin: null, dlMax: 5, roeMin: 10, liqMin: 1000000, marginMin: 10, includeNoMargin: true };
+      const emptyQuick = { favorites: false, besst: false, portfolio: false, positiveAll: false };
+
+      test('Busca Ticker', 'Pesquisa exata, sem acento e múltipla (separada por vírgula)', () => {
+        assert(C.matchesTickerQuery(sampleStocks[0], 'bbse3'), 'ticker lowercase');
+        assert(C.matchesTickerQuery(sampleStocks[2], 'itausa'), 'empresa sem acento');
+        assert(C.matchesTickerQuery(sampleStocks[1], 'BBSE3, PETR4'), 'lista múltipla');
+        assert(!C.matchesTickerQuery(sampleStocks[3], 'BBSE3, PETR4'), 'fora da lista múltipla');
+      });
+
+      test('Filtros e Ordenação', 'Detecta ações ocultas pelos filtros e permite "Buscar em todas"', () => {
+        const enriched = sampleStocks.map(s => C.enrichStock(s, defaultParams, 13.75));
+        const r1 = C.filterAndSortStocks({
+          enriched,
+          filters: { ...defaultFilters, search: 'WEGE3' },
+          quickFilters: emptyQuick,
+          selectedSegments: new Set(),
+          favSet: new Set(),
+          portSet: new Set(),
+          ignoreAdvancedOnSearch: false
+        });
+        assert(r1.items.length === 0, 'WEGE3 deve ser barrada pelo filtro DY >= 6% / P/L <= 15');
+        assert(r1.hiddenByFiltersCount === 1, 'hiddenByFiltersCount deve ser 1');
+
+        const r2 = C.filterAndSortStocks({
+          enriched,
+          filters: { ...defaultFilters, search: 'WEGE3' },
+          quickFilters: emptyQuick,
+          selectedSegments: new Set(),
+          favSet: new Set(),
+          portSet: new Set(),
+          ignoreAdvancedOnSearch: true
+        });
+        assert(r2.items.length === 1 && r2.items[0].ticker === 'WEGE3', 'Buscar em todas deve exibir WEGE3');
+      });
+
+      test('Filtros e Ordenação', 'includeNoMargin mantém BBSE3 e filtro BESST filtra apenas BESST', () => {
+        const enriched = sampleStocks.map(s => C.enrichStock(s, defaultParams, 13.75));
+        const rAll = C.filterAndSortStocks({
+          enriched, filters: defaultFilters, quickFilters: emptyQuick,
+          selectedSegments: new Set(), favSet: new Set(), portSet: new Set()
+        });
+        assert(rAll.items.some(x => x.ticker === 'BBSE3'), 'BBSE3 presente com includeNoMargin=true');
+
+        const rBesst = C.filterAndSortStocks({
+          enriched, filters: defaultFilters, quickFilters: { ...emptyQuick, besst: true },
+          selectedSegments: new Set(), favSet: new Set(), portSet: new Set()
+        });
+        assert(rBesst.items.length === 1 && rBesst.items[0].ticker === 'BBSE3', 'Somente BBSE3 é BESST na amostra');
+      });
+
+      // Render Summary & Expose Result
+      const passed = results.filter(r => r.passed).length;
+      const failed = results.length - passed;
+      window.__TEST_RESULTS__ = { total: results.length, passed, failed, failures: results.filter(r => !r.passed) };
+
+      document.getElementById('summary').innerHTML = `
+        <div class="badge">Total: ${results.length}</div>
+        <div class="badge ok">Aprovados: ${passed}</div>
+        <div class="badge ${failed > 0 ? 'fail' : 'ok'}">Falhas: ${failed}</div>
+      `;
+
+      document.getElementById('resultsBody').innerHTML = results.map(r => `
+        <tr>
+          <td class="${r.passed ? 'status-pass' : 'status-fail'}">${r.passed ? 'PASS' : 'FAIL'}</td>
+          <td>${r.suite}</td>
+          <td>${r.name}</td>
+          <td class="${r.passed ? '' : 'err-detail'}">${r.detail}</td>
+        </tr>
+      `).join('');
+    })();
+  </script>
+</body>
+</html>
