@@ -13,7 +13,8 @@ const state = {
   },
   config: {
     aiProvider: 'local',
-    model: 'gemini-4-hydrogen',
+    model: 'gemini-helium',
+    thinkingLevel: 'XHIGH',
     hasApiKey: false,
     ollamaUrl: 'http://localhost:11434',
     autoSyncMinutes: 30,
@@ -29,6 +30,9 @@ const state = {
   sortDir: 'desc',
   limit: 60,
   selectedSegments: new Set(),
+  selectedPromptTickers: new Set(),
+  webPromptMode: 'ranking',
+  webPromptSource: 'top5',
   quickFilters: {
     favorites: false,
     besst: false,
@@ -44,7 +48,8 @@ const state = {
 
 const {
   parsePt, fmtMoney, fmtPct, fmtNum, fmtInt,
-  calcDcfPrice, computeQuantAi, enrichStock, filterAndSortStocks
+  calcDcfPrice, computeQuantAi, enrichStock, filterAndSortStocks,
+  buildWebAiRankingPrompt, buildWebAiStockPrompt
 } = window.ValuationCore;
 
 function escapeHtml(str) {
@@ -69,6 +74,7 @@ function mdToHtml(md) {
     }
     const fmtInline = (t) => t
       .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+      .replace(/\*([^*]+?)\*/g, '<em>$1</em>')
       .replace(/`(.+?)`/g, '<code>$1</code>');
 
     if (line.startsWith('### ')) {
@@ -196,13 +202,15 @@ function renderRankingTable() {
   }
 
   if (slice.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="16" style="padding:28px;color:#8b9bb4;">Nenhuma ação encontrada com os filtros atuais. Clique em "Limpar tudo" ou ajuste os critérios.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="17" style="padding:28px;color:#8b9bb4;">Nenhuma ação encontrada com os filtros atuais. Clique em "Limpar tudo" ou ajuste os critérios.</td></tr>`;
+    syncPromptSelectionUi();
     return;
   }
 
   const rowsHtml = slice.map((s, idx) => {
     const isFav = favSet.has(s.ticker);
     const isPort = portSet.has(s.ticker);
+    const isSel = state.selectedPromptTickers.has(s.ticker);
     const v = s.valuations;
     const initials = s.ticker.slice(0, 2);
 
@@ -217,7 +225,10 @@ function renderRankingTable() {
     const marginStr = (s.margemLiquida === null || s.margemLiquida === 0) ? '-' : fmtPct(s.margemLiquida);
 
     return `
-      <tr data-ticker="${escapeHtml(s.ticker)}">
+      <tr data-ticker="${escapeHtml(s.ticker)}" class="${isSel ? 'row-selected' : ''}">
+        <td class="col-check">
+          <input type="checkbox" class="row-prompt-cb" data-action="select-prompt" data-ticker="${escapeHtml(s.ticker)}" aria-label="Selecionar ${escapeHtml(s.ticker)} para Prompt IA Web" ${isSel ? 'checked' : ''} />
+        </td>
         <td class="col-icon">
           <button type="button" class="row-icon-btn ${isFav ? 'fav-active' : ''}" data-action="fav" data-ticker="${escapeHtml(s.ticker)}" title="Favoritar">★</button>
         </td>
@@ -252,6 +263,250 @@ function renderRankingTable() {
   }).join('');
 
   tbody.innerHTML = rowsHtml;
+  syncPromptSelectionUi();
+}
+
+function syncPromptSelectionUi() {
+  const count = state.selectedPromptTickers.size;
+  const badge = document.getElementById('webPromptCountBadge');
+  if (badge) {
+    badge.textContent = String(count);
+    badge.classList.toggle('hidden', count === 0);
+  }
+  const master = document.getElementById('chkSelectAllVisible');
+  if (master) {
+    const visible = state.filtered.slice(0, state.limit);
+    if (visible.length === 0) {
+      master.checked = false;
+      master.indeterminate = false;
+    } else {
+      const selVisible = visible.filter(s => state.selectedPromptTickers.has(s.ticker)).length;
+      master.checked = selVisible === visible.length;
+      master.indeterminate = selVisible > 0 && selVisible < visible.length;
+    }
+  }
+}
+
+function getPromptSourceLabel(source) {
+  switch (source) {
+    case 'selected': return 'Selecionadas na tabela';
+    case 'top5': return 'Top 5 do Ranking filtrado';
+    case 'top10': return 'Top 10 do Ranking filtrado';
+    case 'topAi': return 'Top 8 por Score IA (filtrado)';
+    case 'favorites': return 'Favoritos';
+    case 'portfolio': return 'Minha Carteira';
+    default: return 'Ranking filtrado';
+  }
+}
+
+function getStocksForPromptSource(source) {
+  const params = getValuationParams();
+  const allEnriched = state.stocks.map(s => enrichStock(s, params, state.selic));
+  const allByTicker = new Map(allEnriched.map(s => [s.ticker, s]));
+  const filteredByTicker = new Map(state.filtered.map(s => [s.ticker, s]));
+
+  switch (source) {
+    case 'selected': {
+      const out = [];
+      state.filtered.forEach(s => {
+        if (state.selectedPromptTickers.has(s.ticker)) out.push(s);
+      });
+      state.selectedPromptTickers.forEach(tk => {
+        if (!filteredByTicker.has(tk) && allByTicker.has(tk)) out.push(allByTicker.get(tk));
+      });
+      return out.slice(0, 15);
+    }
+    case 'top5':
+      return state.filtered.slice(0, 5);
+    case 'top10':
+      return state.filtered.slice(0, 10);
+    case 'topAi':
+      return [...state.filtered]
+        .sort((a, b) => (b.aiScore - a.aiScore) || (b.composite - a.composite))
+        .slice(0, 8);
+    case 'favorites': {
+      const favSet = new Set(state.userState.favorites || []);
+      return allEnriched
+        .filter(s => favSet.has(s.ticker))
+        .sort((a, b) => b.composite - a.composite)
+        .slice(0, 15);
+    }
+    case 'portfolio': {
+      const portSet = new Set(state.userState.portfolio || []);
+      return allEnriched
+        .filter(s => portSet.has(s.ticker))
+        .sort((a, b) => b.composite - a.composite)
+        .slice(0, 15);
+    }
+    default:
+      return state.filtered.slice(0, 5);
+  }
+}
+
+function refreshWebPromptModal() {
+  const srcSection = document.getElementById('webPromptSourceSection');
+  const tickersBar = document.getElementById('webPromptTickersBar');
+  const focusMode = document.getElementById('webPromptFocus').value || 'balanced';
+  const userNotes = document.getElementById('webPromptUserNotes').value || '';
+  const textarea = document.getElementById('webPromptTextarea');
+  const stats = document.getElementById('webPromptStats');
+  const btnCopy = document.getElementById('btnCopyWebPrompt');
+  const btnCopyOpen = document.getElementById('btnCopyOpenGemini');
+
+  if (state.webPromptMode === 'stock') {
+    srcSection.classList.add('hidden');
+    const base = state.stocks.find(s => s.ticker === state.currentTicker);
+    if (!base) {
+      textarea.value = 'Nenhuma ação aberta no momento.';
+      btnCopy.disabled = true;
+      btnCopyOpen.disabled = true;
+      return;
+    }
+    const params = getValuationParams();
+    const enriched = enrichStock(base, params, state.selic);
+    const calculators = {
+      bazin: {
+        base: state.detailBazinBase || '12M',
+        dpa: parsePt(document.getElementById('dBazinDpa').value),
+        dyTarget: parsePt(document.getElementById('dBazinDy').value),
+        price: parsePt(document.getElementById('dBazinPrice').textContent),
+        margin: parsePt(document.getElementById('dBazinMargin').textContent)
+      },
+      graham: {
+        lpa: parsePt(document.getElementById('dGrahamLpa').value),
+        vpa: parsePt(document.getElementById('dGrahamVpa').value),
+        coef: params.grahamCoef || 22.5,
+        price: parsePt(document.getElementById('dGrahamPrice').textContent),
+        margin: parsePt(document.getElementById('dGrahamMargin').textContent)
+      },
+      lynch: {
+        dy: base.dy || 0,
+        growth: parsePt(document.getElementById('dLynchGrowth').value),
+        pl: base.pl || 0,
+        ratio: parsePt(document.getElementById('dLynchRatio').textContent),
+        label: document.getElementById('dLynchBadge').textContent
+      },
+      proj: {
+        lucroProj: parsePt(document.getElementById('dProjLucro').value),
+        growth: parsePt(document.getElementById('dProjGrowth').value),
+        payout: parsePt(document.getElementById('dProjPayout').value),
+        dyTarget: parsePt(document.getElementById('dProjDy').value),
+        dpa: parsePt(document.getElementById('dKpiDpa').textContent),
+        target: parsePt(document.getElementById('dKpiTarget').textContent),
+        yieldPct: parsePt(document.getElementById('dKpiYield').textContent),
+        margin: parsePt(document.getElementById('dKpiMargin').textContent)
+      },
+      dcf: {
+        fcl: parsePt(document.getElementById('dDcfFcl').value),
+        growth: parsePt(document.getElementById('dDcfGrowth').value),
+        discount: parsePt(document.getElementById('dDcfDiscount').value),
+        perp: parsePt(document.getElementById('dDcfPerp').value),
+        price: parsePt(document.getElementById('dDcfPrice').textContent),
+        upside: parsePt(document.getElementById('dDcfUpside').textContent)
+      }
+    };
+    const prompt = buildWebAiStockPrompt({
+      stock: enriched,
+      detail: state.currentDetail,
+      calculators,
+      selic: state.selic,
+      updatedAt: state.updatedAt,
+      userNotes,
+      focusMode
+    });
+    textarea.value = prompt;
+    const estTok = Math.ceil(prompt.length / 3.5);
+    stats.textContent = `Deep Dive: ${enriched.ticker} • ${prompt.length.toLocaleString('pt-BR')} caracteres (~${estTok.toLocaleString('pt-BR')} tokens) • 0 RPD gastos na API`;
+    btnCopy.disabled = false;
+    btnCopyOpen.disabled = false;
+    return;
+  }
+
+  srcSection.classList.remove('hidden');
+  const selCount = state.selectedPromptTickers.size;
+  const selPill = document.querySelector('[data-prompt-source="selected"]');
+  if (selPill) selPill.textContent = `Selecionadas (${selCount})`;
+
+  document.querySelectorAll('.prompt-source-pill').forEach(p => {
+    p.classList.toggle('active', p.dataset.promptSource === state.webPromptSource);
+  });
+
+  const chosen = getStocksForPromptSource(state.webPromptSource);
+  if (chosen.length === 0) {
+    tickersBar.innerHTML = '<span class="muted-note">Nenhuma ação encontrada nesta origem. Marque checkboxes na tabela ou escolha outro atalho acima.</span>';
+    textarea.value = 'Nenhuma ação selecionada para gerar o prompt. Selecione ações na tabela ou clique em "Top 5 Ranking" / "Top 10 Ranking" acima.';
+    stats.textContent = '0 ações incluídas • 0 caracteres (~0 tokens) • 0 RPD gastos na API';
+    btnCopy.disabled = true;
+    btnCopyOpen.disabled = true;
+    return;
+  }
+
+  const chipsHtml = chosen.map(s => `<span class="prompt-ticker-chip">${escapeHtml(s.ticker)}</span>`).join('');
+  const clearHtml = selCount > 0
+    ? '<button type="button" id="btnClearPromptSelection" class="btn-link" style="margin-left:6px;">Limpar seleção da tabela</button>'
+    : '';
+  tickersBar.innerHTML = chipsHtml + clearHtml;
+  const clearBtn = document.getElementById('btnClearPromptSelection');
+  if (clearBtn) {
+    clearBtn.addEventListener('click', () => {
+      state.selectedPromptTickers.clear();
+      renderRankingTable();
+      if (state.webPromptSource === 'selected') state.webPromptSource = 'top5';
+      refreshWebPromptModal();
+    });
+  }
+
+  const prompt = buildWebAiRankingPrompt({
+    stocks: chosen,
+    selic: state.selic,
+    params: getValuationParams(),
+    updatedAt: state.updatedAt,
+    userNotes,
+    focusMode,
+    sourceLabel: getPromptSourceLabel(state.webPromptSource)
+  });
+  textarea.value = prompt;
+  const estTok = Math.ceil(prompt.length / 3.5);
+  stats.textContent = `${chosen.length} ${chosen.length === 1 ? 'ação incluída' : 'ações incluídas'} • ${prompt.length.toLocaleString('pt-BR')} caracteres (~${estTok.toLocaleString('pt-BR')} tokens) • 0 RPD gastos na API`;
+  btnCopy.disabled = false;
+  btnCopyOpen.disabled = false;
+}
+
+function openWebPromptModal(mode) {
+  state.webPromptMode = mode === 'stock' ? 'stock' : 'ranking';
+  const titleEl = document.getElementById('webPromptTitle');
+  if (state.webPromptMode === 'stock') {
+    titleEl.textContent = `Prompt Deep Dive para IA Web — ${state.currentTicker || ''}`;
+  } else {
+    state.webPromptSource = state.selectedPromptTickers.size > 0 ? 'selected' : 'top5';
+    titleEl.textContent = 'Prompt para IA com Pesquisa Web (Gemini / ChatGPT / Perplexity)';
+  }
+  refreshWebPromptModal();
+  document.getElementById('webPromptModal').classList.remove('hidden');
+}
+
+async function copyPromptText(text) {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  try {
+    const tmp = document.createElement('textarea');
+    tmp.value = text;
+    tmp.style.position = 'fixed';
+    tmp.style.opacity = '0';
+    document.body.appendChild(tmp);
+    tmp.focus();
+    tmp.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(tmp);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 // ===== Segment Multi-Select =====
@@ -957,8 +1212,22 @@ function bindEvents() {
     });
   });
 
-  // Table row clicks & icon toggles
+  // Table row clicks, checkboxes & icon toggles
   document.getElementById('rankingTbody').addEventListener('click', (e) => {
+    const checkCell = e.target.closest('.col-check');
+    if (checkCell) {
+      e.stopPropagation();
+      const cb = checkCell.querySelector('.row-prompt-cb');
+      if (!cb) return;
+      const tk = cb.dataset.ticker;
+      if (e.target !== cb) cb.checked = !cb.checked;
+      if (cb.checked) state.selectedPromptTickers.add(tk);
+      else state.selectedPromptTickers.delete(tk);
+      const tr = checkCell.closest('tr');
+      if (tr) tr.classList.toggle('row-selected', cb.checked);
+      syncPromptSelectionUi();
+      return;
+    }
     const btn = e.target.closest('[data-action]');
     if (btn) {
       e.stopPropagation();
@@ -969,6 +1238,21 @@ function bindEvents() {
     }
     const tr = e.target.closest('tr[data-ticker]');
     if (tr) openStockDetail(tr.dataset.ticker);
+  });
+
+  document.getElementById('chkSelectAllVisible').addEventListener('change', (e) => {
+    const check = e.target.checked;
+    const visible = state.filtered.slice(0, state.limit);
+    visible.forEach(s => {
+      if (check) state.selectedPromptTickers.add(s.ticker);
+      else state.selectedPromptTickers.delete(s.ticker);
+    });
+    document.querySelectorAll('#rankingTbody .row-prompt-cb').forEach(cb => {
+      cb.checked = check;
+      const tr = cb.closest('tr');
+      if (tr) tr.classList.toggle('row-selected', check);
+    });
+    syncPromptSelectionUi();
   });
 
   document.getElementById('btnShowMore').addEventListener('click', () => {
@@ -1080,6 +1364,33 @@ function bindEvents() {
   document.getElementById('dBtnRunAi').addEventListener('click', () => runSingleStockAi(false));
   document.getElementById('btnAiRanking').addEventListener('click', () => runRankingAi(false));
   document.getElementById('closeAiRanking').addEventListener('click', () => document.getElementById('aiRankingModal').classList.add('hidden'));
+
+  // Web AI Prompt Generator modal
+  document.getElementById('btnWebPrompt').addEventListener('click', () => openWebPromptModal('ranking'));
+  document.getElementById('dBtnWebPrompt').addEventListener('click', () => openWebPromptModal('stock'));
+  document.getElementById('closeWebPrompt').addEventListener('click', () => document.getElementById('webPromptModal').classList.add('hidden'));
+  document.getElementById('webPromptModal').addEventListener('click', (e) => {
+    if (e.target.id === 'webPromptModal') e.target.classList.add('hidden');
+  });
+  document.querySelectorAll('.prompt-source-pill').forEach(pill => {
+    pill.addEventListener('click', () => {
+      state.webPromptSource = pill.dataset.promptSource;
+      refreshWebPromptModal();
+    });
+  });
+  document.getElementById('webPromptFocus').addEventListener('change', refreshWebPromptModal);
+  document.getElementById('webPromptUserNotes').addEventListener('input', refreshWebPromptModal);
+  document.getElementById('btnCopyWebPrompt').addEventListener('click', async () => {
+    const txt = document.getElementById('webPromptTextarea').value;
+    const ok = await copyPromptText(txt);
+    showToast(ok ? 'Prompt copiado! Cole no Gemini Web (Ctrl+V).' : 'Não foi possível copiar automaticamente — selecione e use Ctrl+C.');
+  });
+  document.getElementById('btnCopyOpenGemini').addEventListener('click', async () => {
+    const txt = document.getElementById('webPromptTextarea').value;
+    const ok = await copyPromptText(txt);
+    showToast(ok ? 'Prompt copiado! Abrindo Gemini Web — cole com Ctrl+V.' : 'Abrindo Gemini Web — copie o prompt manualmente.');
+    window.open('https://gemini.google.com/app', '_blank', 'noopener,noreferrer');
+  });
 
   // Settings modal
   const renderQuotaSummary = (q) => {

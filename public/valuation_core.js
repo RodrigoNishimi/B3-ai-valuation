@@ -311,6 +311,232 @@
     return { items: out, hiddenByFiltersCount };
   }
 
+  function fmtDatePt(updatedAt) {
+    if (updatedAt) {
+      const dt = new Date(updatedAt);
+      if (!Number.isNaN(dt.getTime())) {
+        return dt.toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+      }
+    }
+    return new Date().toLocaleDateString('pt-BR');
+  }
+
+  function getFocusModeLabel(focusMode) {
+    switch (focusMode) {
+      case 'dividends':
+        return 'Foco em Dividendos / Renda Passiva (Bazin, Payout e Sustentabilidade)';
+      case 'growth_value':
+        return 'Valor + Crescimento / Ganho de Capital (Graham, Peter Lynch e DCF)';
+      case 'balanced':
+      default:
+        return 'Equilibrado (Margem de Segurança + Dividendos + Qualidade)';
+    }
+  }
+
+  function fmtPriceWithUpside(price, upside) {
+    if (price === null || price === undefined || !Number.isFinite(price)) return '—';
+    const pStr = fmtMoney(price);
+    if (upside === null || upside === undefined || !Number.isFinite(upside)) return pStr;
+    const sign = upside >= 0 ? '+' : '';
+    return `${pStr} (${sign}${fmtNum(upside, 1)}%)`;
+  }
+
+  function buildWebAiRankingPrompt({
+    stocks = [],
+    selic = 13.75,
+    params = {},
+    updatedAt = null,
+    userNotes = '',
+    focusMode = 'balanced',
+    sourceLabel = ''
+  } = {}) {
+    const list = Array.isArray(stocks) ? stocks.slice(0, 15) : [];
+    const refDate = fmtDatePt(updatedAt);
+    const focusLabel = getFocusModeLabel(focusMode);
+    const bazinRate = params.bazinRate ?? 6.0;
+    const grahamCoef = params.grahamCoef ?? 22.5;
+    const lynchGrowth = params.lynchGrowth ?? 3.0;
+    const dcfGrowth = params.dcfGrowth ?? 6.0;
+    const dcfDiscount = params.dcfDiscount ?? 14.5;
+    const dcfPerp = params.dcfPerp ?? 2.5;
+
+    const header = [
+      'Você é um analista CNPI sênior especializado em ações brasileiras da B3, valuation fundamentalista e pesquisa de mercado em tempo real.',
+      '',
+      `Abaixo estão os dados quantitativos e valuations calculados em **${refDate}** pelo meu sistema **ValuationIA • B3**${sourceLabel ? ` (origem: **${sourceLabel}**)` : ''}.`,
+      '',
+      `**Objetivo / Perfil da Análise:** ${focusLabel}`,
+      `**Premissas de Valuation:** Selic BCB ${fmtPct(selic)} | Taxa Bazin ${fmtPct(bazinRate)} | Coef. Graham ${fmtNum(grahamCoef, 2)} | Cresc. Peter Lynch ${fmtPct(lynchGrowth)} | DCF (Cresc. 5A ${fmtPct(dcfGrowth)} / Desc. ${fmtPct(dcfDiscount)} / Perp. ${fmtPct(dcfPerp)})`,
+      ''
+    ];
+
+    const tableHeader = [
+      `### Dados Quantitativos (${list.length} ações)`,
+      '| # | Ticker | Empresa | Segmento | Cotação | DY | P/L | P/VP | Marg. Líq. | ROE | DL/EBITDA | CAGR Rec. 5A | Bazin (Upside) | Graham (Upside) | Lynch | DCF (Upside) | Score IA |',
+      '|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|'
+    ];
+
+    const rows = list.map((s, idx) => {
+      const v = s.valuations || {};
+      const cagrRec = (s.receitasCagr5 !== null && s.receitasCagr5 !== undefined) ? s.receitasCagr5 : null;
+      const aiScore = (s.aiScore !== null && s.aiScore !== undefined)
+        ? s.aiScore
+        : (s.quant && s.quant.score !== undefined ? s.quant.score : null);
+      const company = s.companyName ? String(s.companyName).replace(/\|/g, ' ') : '—';
+      const seg = s.segmentoLabel ? String(s.segmentoLabel).replace(/\|/g, ' ') : '—';
+      const marginTxt = (s.margemLiquida === null || s.margemLiquida === undefined || s.margemLiquida === 0)
+        ? '—'
+        : fmtPct(s.margemLiquida);
+
+      return `| ${idx + 1} | ${s.ticker} | ${company} | ${seg} | ${fmtMoney(s.price)} | ${fmtPct(s.dy)} | ${fmtNum(s.pl)} | ${fmtNum(s.pvp)} | ${marginTxt} | ${fmtPct(s.roe)} | ${fmtNum(s.dlEbitda)} | ${fmtPct(cagrRec)} | ${fmtPriceWithUpside(v.bazinPrice, v.bazinUpside)} | ${fmtPriceWithUpside(v.grahamPrice, v.grahamUpside)} | ${fmtNum(v.lynchRatio)} | ${fmtPriceWithUpside(v.dcfPrice, v.dcfUpside)} | ${aiScore !== null ? `${aiScore}/100` : '—'} |`;
+    });
+
+    const trapNotes = [];
+    list.forEach(s => {
+      const risks = (s.quant && Array.isArray(s.quant.risks)) ? s.quant.risks : [];
+      const traps = risks.filter(r => /value trap/i.test(String(r)));
+      if (traps.length > 0) {
+        trapNotes.push(`- **${s.ticker}:** ${traps.join('; ')}`);
+      }
+    });
+
+    const parts = [...header, ...tableHeader, ...rows, ''];
+    if (trapNotes.length > 0) {
+      parts.push('**Alertas locais de possível Value Trap detectados:**');
+      parts.push(...trapNotes);
+      parts.push('');
+    }
+
+    const trimmedNotes = String(userNotes || '').trim();
+    if (trimmedNotes) {
+      parts.push(`**Observações / Perfil do Investidor:** ${trimmedNotes}`);
+      parts.push('');
+    }
+
+    parts.push(
+      '### Pesquisa Obrigatória na Internet',
+      'Antes de concluir, **pesquise na web** (sites de RI das empresas, CVM e portais financeiros confiáveis como InfoMoney, Valor, Brazil Journal, StatusInvest/Investidor10) para **cada um dos tickers acima**:',
+      '1. **Último resultado trimestral divulgado:** evolução de receita, EBITDA, lucro líquido, geração de caixa, alavancagem e tendências YoY/QoQ;',
+      '2. **Fatos Relevantes, Comunicados ao Mercado e Dividendos/JCP** anunciados nos últimos 6 meses (incluindo datas-com e mudanças de payout);',
+      '3. **Catalisadores, *guidance*, contexto macro/setorial** (considerando Selic atual de ' + fmtPct(selic) + ') e **riscos ocultos / *value traps*** que os múltiplos passados ainda não refletem.',
+      '',
+      '### Estrutura da Resposta Esperada',
+      '1. **Ranking Final Recomendado (do 1º ao último lugar)** em tabela Markdown:',
+      '   `| Posição | Ticker | Nota 0–10 | Veredito | Preço-teto Consenso | Motivo Principal |`',
+      '2. **Análise Individual Resumida:** cruze os indicadores quantitativos enviados acima com os resultados trimestrais e fatos relevantes encontrados na web;',
+      '3. **Top 3 Melhores Oportunidades para Investir no Momento** (com tese e faixa de entrada) + **Ações para Aguardar ou Evitar (*Value Traps*)**;',
+      '4. **Checklist de Monitoramento** para os próximos balanços e lista das **fontes e datas consultadas**.',
+      '',
+      'Use os números fornecidos acima como base quantitativa e sinalize explicitamente se encontrar algum dado mais recente ou divergente na pesquisa web. Termine lembrando que a análise é informativa e não constitui recomendação oficial de investimento.'
+    );
+
+    return parts.join('\n');
+  }
+
+  function buildWebAiStockPrompt({
+    stock,
+    detail = null,
+    calculators = {},
+    selic = 13.75,
+    updatedAt = null,
+    userNotes = '',
+    focusMode = 'balanced'
+  } = {}) {
+    if (!stock || !stock.ticker) return '';
+    const refDate = fmtDatePt(updatedAt);
+    const focusLabel = getFocusModeLabel(focusMode);
+    const fd = (detail && detail.fundamentus) || {};
+    const sharesVal = fd.numeroPapeis || stock.numeroPapeis || null;
+    const unitNote = (fd.unitFactor && fd.unitFactor >= 2)
+      ? ` (equivalente em Units, fator 1:${fd.unitFactor} sobre ${fmtInt(fd.numeroPapeisRaw)} ações)`
+      : '';
+    const cagrRec = (stock.receitasCagr5 !== null && stock.receitasCagr5 !== undefined) ? stock.receitasCagr5 : null;
+    const aiScore = (stock.aiScore !== null && stock.aiScore !== undefined)
+      ? stock.aiScore
+      : (stock.quant && stock.quant.score !== undefined ? stock.quant.score : null);
+
+    const bazin = calculators.bazin || {};
+    const graham = calculators.graham || {};
+    const lynch = calculators.lynch || {};
+    const proj = calculators.proj || {};
+    const dcf = calculators.dcf || {};
+
+    const parts = [
+      'Você é um analista CNPI sênior especializado em ações brasileiras da B3 e valuation fundamentalista.',
+      '',
+      `Faça um **Deep Dive completo de ${stock.ticker} (${stock.companyName || stock.ticker})** combinando os dados do meu sistema **ValuationIA • B3** (atualizados em **${refDate}**) com **pesquisa obrigatória na internet**.`,
+      '',
+      `**Objetivo / Perfil da Análise:** ${focusLabel}`,
+      `**Contexto Macro:** Selic BCB ${fmtPct(selic)}`,
+      '',
+      `### Indicadores Fundamentalistas — ${stock.ticker}`,
+      `- **Segmento:** ${stock.segmentoLabel || '—'}`,
+      `- **Cotação Atual:** ${fmtMoney(stock.price)}`,
+      `- **Dividend Yield (12M):** ${fmtPct(stock.dy)}`,
+      `- **P/L:** ${fmtNum(stock.pl)} | **P/VP:** ${fmtNum(stock.pvp)}`,
+      `- **LPA:** ${fmtMoney(stock.lpa)} | **VPA:** ${fmtMoney(stock.vpa)}`,
+      `- **Margem Líquida:** ${(stock.margemLiquida === null || stock.margemLiquida === undefined || stock.margemLiquida === 0) ? '—' : fmtPct(stock.margemLiquida)} | **ROE:** ${fmtPct(stock.roe)}`,
+      `- **DL/EBITDA:** ${fmtNum(stock.dlEbitda)} | **CAGR Receita 5A:** ${fmtPct(cagrRec)}`,
+      `- **Liquidez Diária:** ${fmtMoney(stock.liquidez)}`,
+      `- **Nº de Papéis:** ${fmtInt(sharesVal)}${unitNote}`,
+      `- **Score IA Local:** ${aiScore !== null ? `${aiScore}/100` : '—'}`
+    ];
+
+    if (stock.quant && Array.isArray(stock.quant.strengths) && stock.quant.strengths.length > 0) {
+      parts.push(`- **Pontos Fortes (motor local):** ${stock.quant.strengths.join('; ')}`);
+    }
+    if (stock.quant && Array.isArray(stock.quant.risks) && stock.quant.risks.length > 0) {
+      parts.push(`- **Riscos / Alertas (motor local):** ${stock.quant.risks.join('; ')}`);
+    }
+
+    parts.push(
+      '',
+      '### Minhas Calculadoras de Valuation Atuais',
+      `- **Bazin (${bazin.base || '12M'}):** DPA ${fmtMoney(bazin.dpa)} | DY desejado ${fmtPct(bazin.dyTarget)} → Preço-teto **${fmtMoney(bazin.price)}** (Margem: **${fmtPct(bazin.margin)}**)`,
+      `- **Graham:** LPA ${fmtNum(graham.lpa)} | VPA ${fmtNum(graham.vpa)} | Coef. ${fmtNum(graham.coef ?? 22.5)} → Preço-teto **${fmtMoney(graham.price)}** (Margem: **${fmtPct(graham.margin)}**)`,
+      `- **Peter Lynch:** DY ${fmtPct(lynch.dy)} | Cresc. ${fmtPct(lynch.growth)} | P/L ${fmtNum(lynch.pl)} → Indicador **${fmtNum(lynch.ratio)}** (${lynch.label || '—'})`,
+      `- **Preço Teto Projetivo (Barsi):** Lucro proj. ${fmtMoney(proj.lucroProj)} | Cresc. ${fmtPct(proj.growth)} | Payout ${fmtPct(proj.payout)} | DY alvo ${fmtPct(proj.dyTarget)} → DPA proj. ${fmtMoney(proj.dpa)} | Preço-teto **${fmtMoney(proj.target)}** | Yield proj. ${fmtPct(proj.yieldPct)} (Margem: **${fmtPct(proj.margin)}**)`,
+      `- **Fluxo de Caixa Descontado (DCF):** FCL/Ação ${fmtMoney(dcf.fcl)} | Cresc. 5A ${fmtPct(dcf.growth)} | Desc. (WACC/Ke) ${fmtPct(dcf.discount)} | Perp. ${fmtPct(dcf.perp ?? 2.5)} → Preço-teto **${fmtMoney(dcf.price)}** (Upside/Downside: **${fmtPct(dcf.upside)}**)`
+    );
+
+    if (detail && Array.isArray(detail.yearlyDivs) && detail.yearlyDivs.length > 0) {
+      const divsStr = detail.yearlyDivs
+        .slice(-6)
+        .map(d => `${d.year}: ${fmtMoney(d.total)}`)
+        .join(' | ');
+      parts.push(
+        '',
+        '### Histórico de Dividendos Anuais (Yahoo Finance)',
+        `- ${divsStr}`,
+        detail.dpa5yAvg ? `- **Média móvel 5 anos (DPA 5A):** ${fmtMoney(detail.dpa5yAvg)}` : ''
+      );
+    }
+
+    const trimmedNotes = String(userNotes || '').trim();
+    if (trimmedNotes) {
+      parts.push('', `**Observações / Perfil do Investidor:** ${trimmedNotes}`);
+    }
+
+    parts.push(
+      '',
+      '### Pesquisa Obrigatória na Internet',
+      `Pesquise na web (RI de **${stock.ticker}**, CVM e portais financeiros confiáveis) informações recentes sobre:`,
+      '1. **Último balanço trimestral divulgado:** receita, EBITDA, lucro líquido, geração de caixa, dívida e evolução YoY/QoQ;',
+      '2. **Fatos Relevantes, Comunicados e anúncios de Dividendos/JCP** dos últimos 6 meses;',
+      '3. ***Guidance*, projetos/Capex, concorrência, cenário regulatório e riscos** relevantes para os próximos 12–24 meses.',
+      '',
+      '### Estrutura da Resposta Esperada',
+      '1. **Veredito:** (`Compra Forte` / `Compra` / `Aguardar` / `Evitar`), nota 0–10 e preço-teto consenso;',
+      '2. **Revisão crítica das minhas premissas de valuation acima** (o DPA do Bazin é recorrente? o Payout/Lucro projetivo do Barsi é realista? o crescimento e desconto do DCF fazem sentido para o risco atual?);',
+      '3. **Principais catalisadores e riscos** (incluindo risco de *value trap*, governança ou ciclo setorial);',
+      '4. **O que monitorar nos próximos resultados trimestrais** e lista das **fontes e datas consultadas**.',
+      '',
+      'Use os dados acima como base quantitativa e sinalize qualquer número mais recente encontrado na pesquisa web. Termine informando que a análise é informativa e não constitui recomendação oficial de investimento.'
+    );
+
+    return parts.filter((line, idx, arr) => !(line === '' && arr[idx - 1] === '')).join('\n');
+  }
+
   root.ValuationCore = {
     normalizeText,
     parsePt,
@@ -326,6 +552,8 @@
     computeQuantAi,
     enrichStock,
     matchesTickerQuery,
-    filterAndSortStocks
+    filterAndSortStocks,
+    buildWebAiRankingPrompt,
+    buildWebAiStockPrompt
   };
 })(typeof window !== 'undefined' ? window : globalThis);

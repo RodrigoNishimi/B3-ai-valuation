@@ -243,6 +243,55 @@
         assert(rBesst.items.length === 1 && rBesst.items[0].ticker === 'BBSE3', 'Somente BBSE3 é BESST na amostra');
       });
 
+      // 5. Web AI Prompt Generator
+      test('Prompt IA Web', 'buildWebAiRankingPrompt gera tabela Markdown, Selic pt-BR, Value Trap e instruções web', () => {
+        const enriched = sampleStocks.slice(0, 2).map(s => C.enrichStock(s, defaultParams, 13.75));
+        enriched[1].quant.risks.push('Alerta Value Trap: DY muito alto com receita em queda em 5A');
+        const prompt = C.buildWebAiRankingPrompt({
+          stocks: enriched,
+          selic: 13.75,
+          params: defaultParams,
+          updatedAt: '2026-12-18T18:00:00Z',
+          userNotes: 'Já tenho 25% em bancos',
+          focusMode: 'dividends',
+          sourceLabel: 'Selecionadas na tabela'
+        });
+        assert(prompt.includes('BBSE3') && prompt.includes('PETR4'), 'Deve incluir tickers selecionados');
+        assert(prompt.includes('Selic BCB 13,75%'), 'Deve formatar Selic em pt-BR');
+        assert(prompt.includes('Foco em Dividendos'), 'Deve aplicar modo de foco');
+        assert(prompt.includes('Já tenho 25% em bancos'), 'Deve incluir observações do usuário');
+        assert(prompt.includes('Alerta Value Trap'), 'Deve incluir alerta Value Trap local');
+        assert(prompt.includes('Último resultado trimestral'), 'Deve instruir busca de resultados trimestrais');
+        assert(prompt.includes('Fatos Relevantes'), 'Deve instruir busca de fatos relevantes');
+        assert(prompt.includes('Ranking Final Recomendado'), 'Deve solicitar ranking final');
+      });
+
+      test('Prompt IA Web', 'buildWebAiStockPrompt gera Deep Dive com calculadoras personalizadas e dividendos 5A', () => {
+        const enriched = C.enrichStock(sampleStocks[1], defaultParams, 13.75);
+        const prompt = C.buildWebAiStockPrompt({
+          stock: enriched,
+          detail: {
+            dpa5yAvg: 6.45,
+            yearlyDivs: [{ year: 2024, total: 7.93 }, { year: 2025, total: 3.28 }],
+            fundamentus: { numeroPapeis: 12888000000 }
+          },
+          calculators: {
+            bazin: { base: '5A', dpa: 6.45, dyTarget: 6, price: 107.5, margin: 157.3 },
+            graham: { lpa: 10.91, vpa: 39.05, coef: 22.5, price: 97.91, margin: 134.3 },
+            lynch: { dy: 8.72, growth: 3, pl: 3.83, ratio: 3.06, label: 'Excelente (>= 2,0)' },
+            proj: { lucroProj: 140000000000, growth: 0, payout: 45, dyTarget: 9, dpa: 4.89, target: 54.33, yieldPct: 11.7, margin: 30.0 },
+            dcf: { fcl: 8.73, growth: 6, discount: 14.5, perp: 2.5, price: 85.47, upside: 104.6 }
+          },
+          selic: 13.75,
+          focusMode: 'balanced'
+        });
+        assert(prompt.includes('Deep Dive completo de PETR4'), 'Deve mencionar PETR4');
+        assert(prompt.includes('Bazin (5A)') && prompt.includes('R$ 107,50'), 'Deve incluir Bazin personalizado');
+        assert(prompt.includes('Preço Teto Projetivo (Barsi)') && prompt.includes('R$ 54,33'), 'Deve incluir Projetivo');
+        assert(prompt.includes('R$ 85,47'), 'Deve incluir DCF');
+        assert(prompt.includes('2024: R$ 7,93') && prompt.includes('R$ 6,45'), 'Deve incluir histórico Yahoo 5A');
+      });
+
       // Render Summary & Expose Result
       const passed = results.filter(r => r.passed).length;
       const failed = results.length - passed;

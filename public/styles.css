@@ -196,6 +196,33 @@ body {
   background: linear-gradient(135deg, rgba(139, 92, 246, 0.4), rgba(59, 130, 246, 0.35));
 }
 
+.btn-web-prompt {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.2), rgba(6, 182, 212, 0.22));
+  color: #a7f3d0;
+  border-color: rgba(16, 185, 129, 0.5);
+  white-space: nowrap;
+}
+
+.btn-web-prompt:hover {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.34), rgba(6, 182, 212, 0.34));
+  border-color: rgba(52, 211, 153, 0.7);
+}
+
+.prompt-count-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #10b981;
+  color: #052e16;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+}
+
 .btn-dot {
   width: 7px;
   height: 7px;
@@ -620,6 +647,28 @@ body {
 }
 
 .ranking-table tbody td.td-ticker { text-align: left; }
+
+.col-check {
+  width: 32px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.col-check input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  cursor: pointer;
+  accent-color: #10b981;
+  vertical-align: middle;
+}
+
+.ranking-table tbody tr.row-selected {
+  background: rgba(16, 185, 129, 0.11);
+}
+
+.ranking-table tbody tr.row-selected:hover {
+  background: rgba(16, 185, 129, 0.18);
+}
 
 .col-icon { width: 32px; }
 
@@ -1173,6 +1222,118 @@ td.col-dcf { background: var(--dcf-bg); font-weight: 600; }
 }
 
 .modal-lg { max-width: 740px; }
+.modal-xl { max-width: 860px; }
+
+.modal-ftr-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  text-align: left;
+}
+
+.prompt-ftr-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.prompt-source-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.prompt-source-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.prompt-source-pill {
+  background: #141c2d;
+  border: 1px solid #2b3854;
+  color: #cbd5e1;
+  border-radius: 999px;
+  padding: 5px 11px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+
+.prompt-source-pill:hover {
+  background: #1e293b;
+  border-color: #475569;
+}
+
+.prompt-source-pill.active {
+  background: rgba(16, 185, 129, 0.2);
+  border-color: rgba(16, 185, 129, 0.65);
+  color: #a7f3d0;
+}
+
+.prompt-tickers-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 24px;
+}
+
+.prompt-ticker-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: #182338;
+  border: 1px solid #2d3f60;
+  color: #e2e8f0;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.prompt-options-row {
+  display: grid;
+  grid-template-columns: 1fr 1.4fr;
+  gap: 12px;
+}
+
+.prompt-meta-bar {
+  background: #141c2d;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 7px 11px;
+  font-size: 11.5px;
+  color: #6ee7b7;
+  font-variant-numeric: tabular-nums;
+}
+
+.prompt-textarea {
+  width: 100%;
+  min-height: 280px;
+  background: #0d1320;
+  border: 1px solid #2b3854;
+  border-radius: 8px;
+  color: #e2e8f0;
+  padding: 12px 13px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
+  outline: none;
+}
+
+.prompt-textarea:focus {
+  border-color: rgba(16, 185, 129, 0.65);
+}
+
+@media (max-width: 720px) {
+  .prompt-options-row {
+    grid-template-columns: 1fr;
+  }
+}
 
 .modal-hdr {
   display: flex;

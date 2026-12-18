@@ -35,6 +35,9 @@
         <button id="btnAiRanking" class="btn btn-ai" title="Analisar Top 10 do ranking filtrado com IA">
           <span class="btn-dot"></span> Análise IA Ranking
         </button>
+        <button type="button" id="btnWebPrompt" class="btn btn-web-prompt" title="Gerar prompt com métricas e valuations para colar no Gemini Web (pesquisa na internet • 0 RPD)">
+          Prompt IA Web <span id="webPromptCountBadge" class="prompt-count-badge hidden">0</span>
+        </button>
         <button id="btnSync" class="btn btn-secondary" title="Buscar dados atualizados no Fundamentus, Brapi, Yahoo Finance e BCB">
           Sincronizar APIs
         </button>
@@ -219,6 +222,7 @@
           <table class="ranking-table">
             <thead>
               <tr>
+                <th class="col-check" title="Selecionar ações para montar o Prompt IA Web"><input type="checkbox" id="chkSelectAllVisible" aria-label="Selecionar ações visíveis" /></th>
                 <th class="col-icon" title="Favorito">★</th>
                 <th class="col-icon" title="Minha Carteira">💼</th>
                 <th class="sortable" data-sort="rank">Rank <span class="sort-arrow">⇅</span></th>
@@ -483,6 +487,7 @@
           </div>
           <div class="ai-panel-actions">
             <span class="ai-score-pill" id="dAiScorePill">Score IA: --/100</span>
+            <button type="button" id="dBtnWebPrompt" class="btn btn-web-prompt" title="Gerar prompt Deep Dive desta ação para colar no Gemini Web com pesquisa na internet">Prompt p/ IA Web</button>
             <button type="button" id="dBtnRunAi" class="btn btn-ai">Gerar Análise IA Completa</button>
           </div>
         </div>
@@ -604,6 +609,54 @@
         </div>
         <div id="aiRankingBody" class="modal-body ai-content">
           Analisando ações filtradas...
+        </div>
+      </div>
+    </div>
+
+    <!-- MODAL: WEB AI PROMPT GENERATOR -->
+    <div id="webPromptModal" class="modal-backdrop hidden">
+      <div class="modal-card modal-xl">
+        <div class="modal-hdr">
+          <h3 id="webPromptTitle">Prompt para IA com Pesquisa Web (Gemini / ChatGPT / Perplexity)</h3>
+          <button type="button" id="closeWebPrompt" class="icon-btn">✕</button>
+        </div>
+        <div class="modal-body">
+          <div id="webPromptSourceSection" class="prompt-source-section">
+            <div class="prompt-source-pills">
+              <button type="button" class="prompt-source-pill" data-prompt-source="selected">Selecionadas (0)</button>
+              <button type="button" class="prompt-source-pill" data-prompt-source="top5">Top 5 Ranking</button>
+              <button type="button" class="prompt-source-pill" data-prompt-source="top10">Top 10 Ranking</button>
+              <button type="button" class="prompt-source-pill" data-prompt-source="topAi">Top 8 Score IA</button>
+              <button type="button" class="prompt-source-pill" data-prompt-source="favorites">Favoritos</button>
+              <button type="button" class="prompt-source-pill" data-prompt-source="portfolio">Minha Carteira</button>
+            </div>
+            <div id="webPromptTickersBar" class="prompt-tickers-bar"></div>
+          </div>
+
+          <div class="prompt-options-row">
+            <div class="form-group">
+              <label for="webPromptFocus">Foco da Análise</label>
+              <select id="webPromptFocus" class="inp-full">
+                <option value="balanced">Equilibrado (Margem + Dividendos + Qualidade)</option>
+                <option value="dividends">Foco em Dividendos / Renda Passiva (Bazin / Payout)</option>
+                <option value="growth_value">Valor + Crescimento (Graham / Lynch / DCF)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="webPromptUserNotes">Observações / Perfil do Investidor (opcional)</label>
+              <input id="webPromptUserNotes" type="text" class="inp-full" placeholder="Ex: Foco em dividendos mensais, já tenho 25% em bancos, horizonte 5+ anos..." />
+            </div>
+          </div>
+
+          <div id="webPromptStats" class="prompt-meta-bar">0 ações incluídas • 0 caracteres (~0 tokens) • 0 RPD gastos na API</div>
+          <textarea id="webPromptTextarea" class="prompt-textarea" rows="15" spellcheck="false"></textarea>
+        </div>
+        <div class="modal-ftr modal-ftr-between">
+          <span class="muted-note">No Gemini Web, ative busca na web ou Deep Research e cole com <strong>Ctrl+V</strong>.</span>
+          <div class="prompt-ftr-actions">
+            <button type="button" id="btnCopyWebPrompt" class="btn btn-secondary">Copiar Prompt</button>
+            <button type="button" id="btnCopyOpenGemini" class="btn btn-primary">Copiar e Abrir Gemini Web ↗</button>
+          </div>
         </div>
       </div>
     </div>

@@ -278,8 +278,10 @@ if ($serverUp) {
     Assert-True $true "GET /api/health respondeu ok=true"
     $homeResp = Invoke-WebRequest -Uri "http://localhost:$Port/" -UseBasicParsing -TimeoutSec 5
     Assert-True ($homeResp.StatusCode -eq 200 -and $homeResp.Content -match "tableTickerSearch") "GET / retorna HTML com caixa de pesquisa na tabela"
+    Assert-True ($homeResp.Content -match "btnWebPrompt" -and $homeResp.Content -match "webPromptModal") "GET / inclui botão e modal do Prompt IA Web"
     $coreResp = Invoke-WebRequest -Uri "http://localhost:$Port/valuation_core.js" -UseBasicParsing -TimeoutSec 5
     Assert-True ($coreResp.StatusCode -eq 200 -and $coreResp.Content -match "ValuationCore") "GET /valuation_core.js ok"
+    Assert-True ($coreResp.Content -match "buildWebAiRankingPrompt") "GET /valuation_core.js exporta buildWebAiRankingPrompt"
     $testsPage = Invoke-WebRequest -Uri "http://localhost:$Port/tests.html" -UseBasicParsing -TimeoutSec 5
     Assert-True ($testsPage.StatusCode -eq 200) "GET /tests.html ok"
 
