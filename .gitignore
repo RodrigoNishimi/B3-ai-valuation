@@ -13,6 +13,7 @@ data/cvm_ipe_*.json
 data/fii_cache.json
 data/tesouro_cache.json
 data/portfolio_quotes_cache.json
+data/portfolio_history_cache.json
 data/portfolio_vault.enc
 data/portfolio_key.dpapi
 data/portfolio_backup*

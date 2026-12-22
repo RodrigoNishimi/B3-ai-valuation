@@ -2000,6 +2000,16 @@ a.intel-item-title:hover {
 .pf-table tbody tr.clickable-stock { cursor: pointer; }
 .pf-table tbody tr:not(.clickable-stock) { cursor: default; }
 
+.pf-var-cell {
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.pf-var-pct {
+  font-size: inherit;
+  font-weight: 600;
+}
+
 /* Accordion Asset Groups (Investidor10-style) */
 .pf-assets-top-row {
   display: flex;

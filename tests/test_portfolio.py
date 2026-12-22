@@ -258,6 +258,11 @@ def test_portfolio_fastapi_crud_import_lock_and_export(tmp_path: Path, monkeypat
         "fetch_live_quotes_for_tickers",
         AsyncMock(return_value={"PETR4": {"ticker": "PETR4", "name": "Petrobras", "price": 40.0, "sector": "Petróleo", "dy": 12.0}}),
     )
+    monkeypatch.setattr(
+        pe_mod,
+        "get_portfolio_price_history",
+        AsyncMock(return_value={"PETR4": {"2026-01-10": 35.0, "2026-05-10": 38.0}}),
+    )
 
     client = TestClient(app_mod.app)
 
@@ -323,6 +328,8 @@ def test_portfolio_fastapi_crud_import_lock_and_export(tmp_path: Path, monkeypat
     assert dj["kpis"]["assetsCount"] == 2
     assert dj["kpis"]["dividendsTotal"] == 250.0
     assert len(dj["allocationByClass"]) == 2
+    assert "groupTwr" in dj
+    assert all("twrPct" in h for h in dj["holdings"])
 
     # Targets & rebalance
     tgt = client.post("/api/portfolio/targets", json={"byClass": {"acao": 60, "fii": 40, "renda_fixa": 0, "etf": 0, "bdr": 0, "cripto": 0}})
@@ -590,5 +597,43 @@ def test_tesouro_direto_market_pu_qty_avg_price_and_fifo_redemption() -> None:
     assert fi_part["quantity"] == pytest.approx(10.00)
     assert fi_part["currentValue"] == pytest.approx(26060.70, abs=0.05)
     assert fi_part["realizedGain"] > 1800.0
+
+
+def test_twr_invariance_to_contributions_withdrawals_and_dividends() -> None:
+    from backend.portfolio_engine import compute_asset_twr, compute_group_twr
+
+    # 1) Massive contribution invariance: buy 10 @ 100 -> rises to 110 (+10%) -> add 900 @ 110 -> ends @ 110
+    txs_contrib = [
+        {"id": "1", "date": "2026-01-01", "operation": "compra", "quantity": 10, "unitPrice": 100.0},
+        {"id": "2", "date": "2026-06-01", "operation": "compra", "quantity": 900, "unitPrice": 110.0},
+    ]
+    twr_contrib = compute_asset_twr(txs_contrib, [], {}, current_price=110.0, as_of=date(2026, 12, 22))
+    assert twr_contrib == pytest.approx(10.0, abs=0.05)
+
+    # 2) Dividend inclusion: buy 100 @ 10 -> receive R$ 100 div with price @ 10 -> ends @ 10
+    txs_div = [
+        {"id": "1", "date": "2026-01-01", "operation": "compra", "quantity": 100, "unitPrice": 10.0},
+    ]
+    divs = [{"id": "d1", "payDate": "2026-06-01", "netValue": 100.0}]
+    twr_div = compute_asset_twr(txs_div, divs, {"2026-06-01": 10.0}, current_price=10.0, as_of=date(2026, 12, 22))
+    assert twr_div == pytest.approx(10.0, abs=0.05)
+
+    # 3) Partial withdrawal (sale) invariance: buy 100 @ 10 -> rises to 12 (+20%) -> sell 80 @ 12 -> rises to 15 (+25%) => 1.2 * 1.25 - 1 = 50%
+    txs_sell = [
+        {"id": "1", "date": "2026-01-01", "operation": "compra", "quantity": 100, "unitPrice": 10.0},
+        {"id": "2", "date": "2026-06-01", "operation": "venda", "quantity": 80, "unitPrice": 12.0},
+    ]
+    twr_sell = compute_asset_twr(txs_sell, [], {"2026-06-01": 12.0}, current_price=15.0, as_of=date(2026, 12, 22))
+    assert twr_sell == pytest.approx(50.0, abs=0.05)
+
+    # 4) Group TWR for Tesouro Direto with redeemed bond (no double counting)
+    td_txs = [
+        {"id": "1", "date": "2022-09-01", "operation": "compra", "assetClass": "renda_fixa", "ticker": "TESOURO IPCA+ 2035", "quantity": 10.0, "unitPrice": 1942.69},
+        {"id": "2", "date": "2022-09-02", "operation": "compra", "assetClass": "renda_fixa", "ticker": "TESOURO PREFIXADO 2025", "quantity": 6.5, "unitPrice": 770.27},
+        {"id": "3", "date": "2025-01-02", "operation": "venda", "assetClass": "renda_fixa", "ticker": "TESOURO PREFIXADO 2025", "quantity": 6.5, "unitPrice": 1000.00},
+    ]
+    # Phase 1 (2022-09 -> 2025-01): blended ~+19.7% (Prefixado +29.8% boosted portfolio); Phase 2 (2025-01 -> 2026-12): IPCA+ ~+14.5% => 1.197 * 1.145 - 1 ≈ 37.09%
+    grp_twr = compute_group_twr(td_txs, [], {}, {"TESOURO IPCA+ 2035": 2606.07}, as_of=date(2026, 12, 22))
+    assert 35.0 <= grp_twr <= 39.0
 
 

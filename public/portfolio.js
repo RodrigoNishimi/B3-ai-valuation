@@ -243,6 +243,9 @@
       const netSub = isTd && Number(h.estimatedIr) > 0 && h.netValue !== undefined
         ? `<div class="ticker-name-sub pf-money">Líq. est.: ${fmtMoney(h.netValue)}</div>`
         : '';
+      const twr = Number(h.twrPct ?? h.totalReturnPct ?? 0);
+      const twrCls = twr > 0.005 ? 'pos' : (twr < -0.005 ? 'neg' : 'flat');
+      const twrArrow = twr > 0.005 ? '↗' : (twr < -0.005 ? '↘' : '→');
       const divCols = isFixedGroup
         ? ''
         : `<td class="pf-money">${fmtMoney(h.dividends12m)}</td><td>${fmtPct(h.yocPct)}</td>`;
@@ -256,9 +259,12 @@
           <td>${fmtQty(h.quantity)}</td>
           <td class="pf-money">${fmtMoney(h.avgPrice)}</td>
           <td class="pf-money">${fmtMoney(h.currentPrice)}${priceSub}</td>
-          <td class="pf-money">${fmtMoney(h.invested)}</td>
           <td class="pf-money"><strong>${fmtMoney(h.currentValue)}</strong>${netSub}</td>
-          <td class="${capCls} pf-money">${sign}${fmtMoney(h.capitalGain)}<span class="val-upside-tag ${capCls}">${sign}${fmtPct(h.capitalGainPct)}</span></td>
+          <td class="${capCls} pf-var-cell">
+            <div class="pf-money">${sign}${fmtMoney(h.capitalGain)}</div>
+            <div class="pf-var-pct">${sign}${fmtPct(h.capitalGainPct)}</div>
+          </td>
+          <td><span class="pf-rent-pill ${twrCls}" title="Rentabilidade ponderada pelo tempo (TWR / Sistema de Cotas), incluindo proventos e sem distorção de aportes/retiradas">${fmtPct(twr)} ${twrArrow}</span></td>
           ${divCols}
           <td><strong>${fmtPct(h.weightPct)}</strong></td>
         </tr>
@@ -271,7 +277,9 @@
       const totalInvested = items.reduce((acc, h) => acc + (Number(h.invested) || 0), 0);
       const totalRet = items.reduce((acc, h) => acc + (Number(h.totalReturn) || 0), 0);
       const varPct = totalInvested > 0 ? ((totalValue - totalInvested) / totalInvested) * 100 : 0;
-      const rentPct = totalInvested > 0 ? (totalRet / totalInvested) * 100 : 0;
+      const groupTwrMap = pfState.dashboard.groupTwr || {};
+      const fallbackNaive = totalInvested > 0 ? (totalRet / totalInvested) * 100 : 0;
+      const rentPct = groupTwrMap[meta.key] !== undefined ? Number(groupTwrMap[meta.key]) : fallbackNaive;
       const weightPct = portfolioTotal > 0 ? (totalValue / portfolioTotal) * 100 : 0;
       const targetPct = Number(targetsByClass[meta.targetKey] ?? 0);
 
@@ -288,9 +296,9 @@
             <th>Qtd.</th>
             <th>Preço Médio</th>
             <th>Cotação / PU</th>
-            <th>Valor Aplicado</th>
             <th>Saldo Atual</th>
-            <th>Lucro / Prej.</th>
+            <th>Variação</th>
+            <th title="Rentabilidade ponderada pelo tempo (TWR / Sistema de Cotas)">Rentabilidade</th>
             <th>% Carteira</th>
           </tr>`
         : `<tr>
@@ -299,9 +307,9 @@
             <th>Qtd.</th>
             <th>Preço Médio</th>
             <th>Cotação</th>
-            <th>Valor Aplicado</th>
             <th>Saldo Atual</th>
-            <th>Lucro / Prej.</th>
+            <th>Variação</th>
+            <th title="Rentabilidade ponderada pelo tempo (TWR / Sistema de Cotas)">Rentabilidade</th>
             <th>Proventos (12M)</th>
             <th>YoC</th>
             <th>% Carteira</th>
@@ -327,7 +335,7 @@
               <span class="pf-group-val ${varCls}">${fmtPct(varPct)} ${varArrow}</span>
             </div>
             <div class="pf-group-metric">
-              <span class="pf-group-lbl" title="Rentabilidade total incluindo proventos e vendas realizadas">Rentabilidade</span>
+              <span class="pf-group-lbl" title="Rentabilidade ponderada pelo tempo (TWR / Sistema de Cotas), incluindo proventos e sem distorção de aportes/retiradas">Rentabilidade</span>
               <span class="pf-rent-pill ${rentCls}">${fmtPct(rentPct)} ${rentArrow}</span>
             </div>
             <div class="pf-group-metric pf-group-metric-hide-sm">

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict
 import hashlib
 import math
 import time
@@ -697,6 +698,367 @@ def compute_fixed_income_position(
     }
 
 
+def _get_holding_group_key(asset_class: str, ticker: str, name: str = "", market_source: str = "") -> str:
+    ac = str(asset_class or "acao").strip().lower()
+    if ac == "renda_fixa":
+        hay = f"{ticker or ''} {name or ''}".upper()
+        if market_source == "tesouro_direto" or "TESOURO" in hay:
+            return "tesouro_direto"
+        return "renda_fixa"
+    return ac
+
+
+def _lookup_price_on_date(series: dict[str, float], dt_str: str, fallback: float) -> float:
+    if not series:
+        return fallback
+    if dt_str in series and series[dt_str] > 0:
+        return float(series[dt_str])
+    # Latest available close <= dt_str
+    best_le = None
+    earliest = None
+    for d in series:
+        if earliest is None or d < earliest:
+            earliest = d
+        if d <= dt_str and (best_le is None or d > best_le):
+            best_le = d
+    if best_le is not None:
+        return float(series[best_le])
+    if earliest is not None:
+        return float(series[earliest])
+    return fallback
+
+
+def _interpolate_log_price(
+    first_dt: date,
+    first_p: float,
+    end_dt: date,
+    end_p: float,
+    target_dt: date,
+) -> float:
+    if first_p <= 0 or end_p <= 0:
+        return max(0.0, end_p or first_p)
+    total_days = (end_dt - first_dt).days
+    if total_days <= 0:
+        return end_p
+    elapsed = max(0, min(total_days, (target_dt - first_dt).days))
+    frac = elapsed / total_days
+    return first_p * math.pow(end_p / first_p, frac)
+
+
+async def get_portfolio_price_history(
+    root_dir: str | Path,
+    tickers: list[str],
+    earliest_date: date | None = None,
+    force_refresh: bool = False,
+) -> dict[str, dict[str, float]]:
+    clean_tks = sorted({str(t or "").strip().upper() for t in tickers if str(t or "").strip()})
+    if not clean_tks:
+        return {}
+
+    cache_path = Path(root_dir) / "data" / "portfolio_history_cache.json"
+    raw_cache = read_json_file(cache_path)
+    cache: dict[str, Any] = raw_cache if isinstance(raw_cache, dict) else {}
+    now = time.time()
+    ttl_sec = 12.0 * 3600.0
+    use_10y = bool(earliest_date and (date.today() - earliest_date).days > 1750)
+    rng = "10y" if use_10y else "5y"
+
+    to_fetch: list[str] = []
+    for tk in clean_tks:
+        entry = cache.get(tk)
+        if (
+            force_refresh
+            or not isinstance(entry, dict)
+            or (now - float(entry.get("fetchedAt") or 0.0)) >= ttl_sec
+            or not isinstance(entry.get("series"), dict)
+            or (use_10y and entry.get("range") != "10y")
+        ):
+            to_fetch.append(tk)
+
+    if to_fetch:
+        async def _fetch_one(client: httpx.AsyncClient, tk: str) -> tuple[str, dict[str, float]]:
+            try:
+                url = f"https://query1.finance.yahoo.com/v8/finance/chart/{tk}.SA?interval=1d&range={rng}"
+                resp = await client.get(url, timeout=10.0)
+                resp.raise_for_status()
+                res = resp.json()["chart"]["result"][0]
+                ts = res.get("timestamp") or []
+                closes = ((res.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
+                series: dict[str, float] = {}
+                for t_val, c_val in zip(ts, closes):
+                    if c_val is None:
+                        continue
+                    try:
+                        fv = float(c_val)
+                    except (TypeError, ValueError):
+                        continue
+                    if fv > 0 and not math.isnan(fv):
+                        dt_s = datetime.fromtimestamp(int(t_val), tz=timezone.utc).strftime("%Y-%m-%d")
+                        series[dt_s] = round(fv, 4)
+                return tk, series
+            except Exception:
+                return tk, {}
+
+        async with create_async_client(timeout=12.0) as client:
+            fetched = await asyncio.gather(*[_fetch_one(client, tk) for tk in to_fetch])
+
+        dirty = False
+        for tk, series in fetched:
+            if series:
+                cache[tk] = {"fetchedAt": now, "range": rng, "series": series}
+                dirty = True
+        if dirty:
+            write_json_file(cache_path, cache)
+
+    out: dict[str, dict[str, float]] = {}
+    for tk in clean_tks:
+        entry = cache.get(tk)
+        if isinstance(entry, dict) and isinstance(entry.get("series"), dict):
+            out[tk] = entry["series"]
+        else:
+            out[tk] = {}
+    return out
+
+
+def compute_asset_twr(
+    asset_txs: list[dict[str, Any]],
+    asset_divs: list[dict[str, Any]],
+    price_series: dict[str, float] | None,
+    current_price: float,
+    as_of: date | None = None,
+) -> float:
+    """Rentabilidade Ponderada pelo Tempo (TWR / Sistema de Cotas) para um ativo."""
+    ref_date = as_of or date.today()
+    today_str = ref_date.strftime("%Y-%m-%d")
+    series = price_series or {}
+
+    events: dict[str, dict[str, Any]] = defaultdict(lambda: {"txs": [], "div": 0.0})
+    first_dt: date | None = None
+    first_p = 0.0
+    for t in sorted(asset_txs, key=lambda x: (str(x.get("date") or ""), str(x.get("id") or ""))):
+        dt_s = str(t.get("date") or "")[:10]
+        if not dt_s:
+            continue
+        events[dt_s]["txs"].append(t)
+        up = float(parse_pt_number(t.get("unitPrice")) or 0.0)
+        if first_dt is None and up > 0:
+            first_dt = _parse_iso_date(dt_s)
+            first_p = up
+    for d in asset_divs:
+        dt_s = str(d.get("payDate") or "")[:10]
+        val = float(parse_pt_number(d.get("netValue")) or 0.0)
+        if dt_s and val > 0:
+            events[dt_s]["div"] += val
+
+    if not events:
+        return 0.0
+    events[today_str]  # ensure valuation date is evaluated
+
+    quota_price = 1.0
+    quotas = 0.0
+    qty = 0.0
+    last_price = current_price if current_price > 0 else first_p
+
+    for dt_s in sorted(events.keys()):
+        ev = events[dt_s]
+        trade_prices = [
+            float(parse_pt_number(t.get("unitPrice")) or 0.0)
+            for t in ev["txs"]
+            if str(t.get("operation") or "").lower() in ("compra", "venda", "aplicacao", "resgate")
+            and float(parse_pt_number(t.get("unitPrice")) or 0.0) > 0
+        ]
+        if dt_s == today_str and current_price > 0:
+            p = float(current_price)
+        elif trade_prices:
+            p = sum(trade_prices) / len(trade_prices)
+        elif series:
+            p = _lookup_price_on_date(series, dt_s, last_price)
+        elif first_dt is not None and first_p > 0 and current_price > 0:
+            p = _interpolate_log_price(first_dt, first_p, ref_date, current_price, _parse_iso_date(dt_s))
+        else:
+            p = last_price
+        if p <= 0:
+            p = last_price
+        last_price = p
+
+        # 1) Mark-to-market before cashflows + include dividends paid on dt_s
+        div_val = float(ev["div"])
+        if quotas > 1e-9 and qty > 1e-9 and p > 0:
+            equity_before = qty * p + div_val
+            quota_price = equity_before / quotas
+            if div_val > 0 and quota_price > 0:
+                quotas = max(0.0, (qty * p) / quota_price)
+
+        # 2) Process transactions (cashflows) at current quota_price
+        for t in ev["txs"]:
+            op = str(t.get("operation") or "compra").lower()
+            q = float(parse_pt_number(t.get("quantity")) or 0.0)
+            up = float(parse_pt_number(t.get("unitPrice")) or 0.0)
+            fees = float(parse_pt_number(t.get("fees")) or 0.0)
+            if op in ("compra", "aplicacao"):
+                cf = q * (up if up > 0 else p) + fees
+                if quota_price > 0 and cf > 0:
+                    quotas += cf / quota_price
+                qty += q
+            elif op in ("venda", "resgate"):
+                sell_q = min(qty, q)
+                qty -= sell_q
+                if qty <= 1e-7:
+                    qty = 0.0
+                    quotas = 0.0
+                elif quota_price > 0 and p > 0:
+                    quotas = max(0.0, (qty * p) / quota_price)
+            elif op == "bonificacao":
+                qty += q
+                if up > 0 and quota_price > 0:
+                    quotas += (q * up) / quota_price
+            elif op == "fracao":
+                qty = max(0.0, qty - q)
+                if qty <= 1e-7:
+                    qty = 0.0
+                    quotas = 0.0
+            elif op in ("desdobramento", "grupamento") and q > 0:
+                qty *= q
+
+    if math.isnan(quota_price) or math.isinf(quota_price):
+        return 0.0
+    return round((quota_price - 1.0) * 100.0, 2)
+
+
+def compute_group_twr(
+    group_txs: list[dict[str, Any]],
+    group_divs: list[dict[str, Any]],
+    price_history: dict[str, dict[str, float]] | None,
+    current_prices: dict[str, float],
+    as_of: date | None = None,
+) -> float:
+    """Rentabilidade Ponderada pelo Tempo (TWR / Sistema de Cotas) consolidada do grupo."""
+    if not group_txs:
+        return 0.0
+    ref_date = as_of or date.today()
+    today_str = ref_date.strftime("%Y-%m-%d")
+    hist = price_history or {}
+
+    # Build smooth interpolation endpoints for assets without Yahoo history (e.g. Tesouro Direto / RF)
+    anchors: dict[str, tuple[date, float, date, float]] = {}
+    tx_by_tk: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for t in sorted(group_txs, key=lambda x: (str(x.get("date") or ""), str(x.get("id") or ""))):
+        tk = str(t.get("ticker") or "").strip().upper()
+        if tk:
+            tx_by_tk[tk].append(t)
+
+    for tk, tlist in tx_by_tk.items():
+        first_buy = next(
+            (t for t in tlist if str(t.get("operation") or "").lower() in ("compra", "aplicacao") and float(parse_pt_number(t.get("unitPrice")) or 0.0) > 0),
+            None,
+        )
+        if not first_buy:
+            continue
+        f_dt = _parse_iso_date(first_buy.get("date"))
+        f_p = float(parse_pt_number(first_buy.get("unitPrice")) or 0.0)
+        if tk in current_prices and current_prices[tk] > 0:
+            anchors[tk] = (f_dt, f_p, ref_date, float(current_prices[tk]))
+        else:
+            last_sale = next(
+                (t for t in reversed(tlist) if float(parse_pt_number(t.get("unitPrice")) or 0.0) > 0),
+                None,
+            )
+            if last_sale:
+                anchors[tk] = (f_dt, f_p, _parse_iso_date(last_sale.get("date")), float(parse_pt_number(last_sale.get("unitPrice")) or 0.0))
+
+    events: dict[str, dict[str, Any]] = defaultdict(lambda: {"txs": [], "div": 0.0})
+    for t in sorted(group_txs, key=lambda x: (str(x.get("date") or ""), str(x.get("id") or ""))):
+        dt_s = str(t.get("date") or "")[:10]
+        if dt_s:
+            events[dt_s]["txs"].append(t)
+    for d in group_divs:
+        dt_s = str(d.get("payDate") or "")[:10]
+        val = float(parse_pt_number(d.get("netValue")) or 0.0)
+        if dt_s and val > 0:
+            events[dt_s]["div"] += val
+    events[today_str]
+
+    qtys: dict[str, float] = defaultdict(float)
+    last_p: dict[str, float] = {}
+    quota_price = 1.0
+    quotas = 0.0
+
+    for dt_s in sorted(events.keys()):
+        ev = events[dt_s]
+        dt_obj = _parse_iso_date(dt_s)
+
+        # Trade prices on dt_s take priority for assets traded today
+        traded_p: dict[str, float] = {}
+        for t in ev["txs"]:
+            tk = str(t.get("ticker") or "").strip().upper()
+            op = str(t.get("operation") or "").lower()
+            up = float(parse_pt_number(t.get("unitPrice")) or 0.0)
+            if tk and op in ("compra", "venda", "aplicacao", "resgate") and up > 0:
+                traded_p[tk] = up
+                last_p[tk] = up
+
+        # 1) Mark-to-market group equity BEFORE cashflows + add dividends
+        eq = 0.0
+        for tk, q in qtys.items():
+            if q <= 1e-8:
+                continue
+            if dt_s == today_str and tk in current_prices and current_prices[tk] > 0:
+                p = float(current_prices[tk])
+            elif tk in traded_p:
+                p = traded_p[tk]
+            elif hist.get(tk):
+                p = _lookup_price_on_date(hist[tk], dt_s, last_p.get(tk, 0.0))
+            elif tk in anchors:
+                f_dt, f_p, e_dt, e_p = anchors[tk]
+                p = _interpolate_log_price(f_dt, f_p, e_dt, e_p, dt_obj)
+            else:
+                p = last_p.get(tk, 0.0)
+            if p > 0:
+                last_p[tk] = p
+                eq += q * p
+
+        div_val = float(ev["div"])
+        if quotas > 1e-9 and eq > 0:
+            quota_price = (eq + div_val) / quotas
+            if div_val > 0 and quota_price > 0:
+                quotas = max(0.0, eq / quota_price)
+
+        # 2) Process cashflows
+        for t in ev["txs"]:
+            tk = str(t.get("ticker") or "").strip().upper()
+            if not tk:
+                continue
+            op = str(t.get("operation") or "compra").lower()
+            q = float(parse_pt_number(t.get("quantity")) or 0.0)
+            up = float(parse_pt_number(t.get("unitPrice")) or 0.0)
+            fees = float(parse_pt_number(t.get("fees")) or 0.0)
+            if op in ("compra", "aplicacao"):
+                cf = q * (up if up > 0 else last_p.get(tk, 0.0)) + fees
+                if quota_price > 0 and cf > 0:
+                    quotas += cf / quota_price
+                qtys[tk] += q
+            elif op in ("venda", "resgate"):
+                sell_q = min(qtys[tk], q)
+                cf = sell_q * (up if up > 0 else last_p.get(tk, 0.0)) - fees
+                qtys[tk] -= sell_q
+                if sum(v for v in qtys.values() if v > 1e-8) <= 1e-7:
+                    quotas = 0.0
+                elif quota_price > 0 and cf > 0:
+                    quotas = max(0.0, quotas - cf / quota_price)
+            elif op == "bonificacao":
+                qtys[tk] += q
+                if up > 0 and quota_price > 0:
+                    quotas += (q * up) / quota_price
+            elif op == "fracao":
+                qtys[tk] = max(0.0, qtys[tk] - q)
+            elif op in ("desdobramento", "grupamento") and q > 0:
+                qtys[tk] *= q
+
+    if math.isnan(quota_price) or math.isinf(quota_price):
+        return 0.0
+    return round((quota_price - 1.0) * 100.0, 2)
+
+
 def compute_holdings_from_ledger(
     transactions: list[dict[str, Any]],
     dividends: list[dict[str, Any]],
@@ -705,20 +1067,24 @@ def compute_holdings_from_ledger(
     stocks_by_ticker: dict[str, dict[str, Any]] | None = None,
     as_of: date | None = None,
     tesouro_catalog: dict[str, dict[str, Any]] | None = None,
+    price_history: dict[str, dict[str, float]] | None = None,
 ) -> list[dict[str, Any]]:
     stocks_map = stocks_by_ticker or {}
     td_map = tesouro_catalog or {}
+    hist_map = price_history or {}
     ref_date = as_of or date.today()
     cut_12m = ref_date - timedelta(days=365)
 
     # Group dividends by ticker
     div_total_by_tk: dict[str, float] = {}
     div_12m_by_tk: dict[str, float] = {}
+    divs_by_tk: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for d in dividends:
         tk = str(d.get("ticker") or "").strip().upper()
         val = float(parse_pt_number(d.get("netValue")) or 0.0)
         if not tk or val <= 0:
             continue
+        divs_by_tk[tk].append(d)
         div_total_by_tk[tk] = div_total_by_tk.get(tk, 0.0) + val
         if _parse_iso_date(d.get("payDate")) >= cut_12m:
             div_12m_by_tk[tk] = div_12m_by_tk.get(tk, 0.0) + val
@@ -776,6 +1142,7 @@ def compute_holdings_from_ledger(
                     "dividends12m": 0.0,
                     "totalReturn": total_ret,
                     "totalReturnPct": total_ret_pct,
+                    "twrPct": compute_asset_twr(tx_list, [], None, fi["currentPrice"], as_of=ref_date),
                     "yocPct": 0.0,
                     "dy": round(ann_rate * 100.0, 2),
                     "projectedAnnualDividend": proj_div,
@@ -900,6 +1267,7 @@ def compute_holdings_from_ledger(
                 "dividends12m": round(div_12m, 2),
                 "totalReturn": round(total_ret, 2),
                 "totalReturnPct": round(total_ret_pct, 2),
+                "twrPct": compute_asset_twr(ordered, divs_by_tk.get(tk, []), hist_map.get(tk), cur_price, as_of=ref_date),
                 "yocPct": round(yoc_pct, 2),
                 "dy": round(dy_val, 2) if dy_val is not None else None,
                 "projectedAnnualDividend": round(proj_div, 2),
@@ -1195,10 +1563,19 @@ async def compute_portfolio_dashboard(
         for tx in txs
     )
 
-    macro_rates, quotes_map, tesouro_catalog = await asyncio.gather(
+    earliest_dt: date | None = None
+    for tx in txs:
+        d_s = str(tx.get("date") or "")[:10]
+        if d_s:
+            d_obj = _parse_iso_date(d_s)
+            if earliest_dt is None or d_obj < earliest_dt:
+                earliest_dt = d_obj
+
+    macro_rates, quotes_map, tesouro_catalog, price_history = await asyncio.gather(
         get_bcb_macro_rates(),
         fetch_live_quotes_for_tickers(root_dir, var_tickers, force_refresh=refresh_quotes) if var_tickers else asyncio.sleep(0, result={}),
         get_tesouro_direto_catalog(root_dir, force_refresh=refresh_quotes) if has_tesouro else asyncio.sleep(0, result={}),
+        get_portfolio_price_history(root_dir, var_tickers, earliest_date=earliest_dt, force_refresh=refresh_quotes) if var_tickers else asyncio.sleep(0, result={}),
     )
 
     stocks_cache = read_json_file(Path(root_dir) / "data" / "stocks_cache.json") or {}
@@ -1211,7 +1588,29 @@ async def compute_portfolio_dashboard(
         macro_rates,
         stocks_by_tk,
         tesouro_catalog=tesouro_catalog,
+        price_history=price_history,
     )
+
+    # Group-level TWR (Sistema de Cotas)
+    cur_prices_map = {h["ticker"]: float(h["currentPrice"]) for h in holdings}
+    tx_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    tk_group_map: dict[str, str] = {}
+    for h in holdings:
+        tk_group_map[h["ticker"]] = _get_holding_group_key(h["assetClass"], h["ticker"], h.get("name", ""), h.get("marketSource", ""))
+    for tx in txs:
+        tk = str(tx.get("ticker") or "").strip().upper()
+        gk = tk_group_map.get(tk) or _get_holding_group_key(str(tx.get("assetClass") or "acao"), tk, str(tx.get("name") or ""))
+        tx_groups[gk].append(tx)
+        tk_group_map.setdefault(tk, gk)
+    div_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for d in divs:
+        tk = str(d.get("ticker") or "").strip().upper()
+        gk = tk_group_map.get(tk) or _get_holding_group_key(str(d.get("assetClass") or "acao"), tk)
+        div_groups[gk].append(d)
+    group_twr: dict[str, float] = {
+        gk: compute_group_twr(g_txs, div_groups.get(gk, []), price_history, cur_prices_map)
+        for gk, g_txs in tx_groups.items()
+    }
 
     total_value = round(sum(h["currentValue"] for h in holdings), 2)
     total_invested = round(sum(h["invested"] for h in holdings), 2)
@@ -1285,6 +1684,7 @@ async def compute_portfolio_dashboard(
         "kpis": kpis,
         "macro": macro_rates,
         "holdings": holdings,
+        "groupTwr": group_twr,
         "allocationByClass": alloc_class,
         "allocationBySector": alloc_sector,
         "monthlyDividends12m": _build_monthly_dividends_12m(divs),
@@ -1420,7 +1820,7 @@ def export_portfolio_csv(holdings: list[dict[str, Any]]) -> bytes:
         return str(v).replace(".", ",")
 
     lines = [
-        "Ticker;Nome;Classe;Setor;Quantidade;Preco_Medio;Cotacao_Atual;Valor_Aplicado;Saldo_Atual;Lucro_Prejuizo;Rentabilidade_Pct;Proventos_Total;Proventos_12M;YoC_Pct;Peso_Pct"
+        "Ticker;Nome;Classe;Setor;Quantidade;Preco_Medio;Cotacao_Atual;Valor_Aplicado;Saldo_Atual;Variacao_RS;Variacao_Pct;Rentabilidade_TWR_Pct;Proventos_Total;Proventos_12M;YoC_Pct;Peso_Pct"
     ]
     for h in holdings:
         lines.append(
@@ -1437,6 +1837,7 @@ def export_portfolio_csv(holdings: list[dict[str, Any]]) -> bytes:
                     _fmt(h.get("currentValue")),
                     _fmt(h.get("capitalGain")),
                     _fmt(h.get("capitalGainPct")),
+                    _fmt(h.get("twrPct")),
                     _fmt(h.get("dividendsTotal")),
                     _fmt(h.get("dividends12m")),
                     _fmt(h.get("yocPct")),
