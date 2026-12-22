@@ -1,0 +1,965 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import math
+import re
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from backend.public_intel import (
+    format_public_intel_for_prompt,
+    get_batch_ranking_intel,
+    get_stock_public_intel,
+)
+from backend.storage import ensure_directory, read_json_file, write_json_file
+from backend.valuation import format_pt_num, get_quant_ai_assessment
+
+
+def get_gemini_request_settings(
+    model: str,
+    base_max_tokens: int = 700,
+    thinking_level: str = "",
+) -> dict[str, Any]:
+    m = re.sub(r"^models/", "", str(model or "").strip())
+    req_lvl = str(thinking_level or "").strip().upper()
+
+    if re.match(r"^gemini-(4-)?helium$", m, flags=re.IGNORECASE):
+        lvl = req_lvl if (req_lvl and req_lvl != "AUTO") else "XHIGH"
+        if lvl == "XHIGH":
+            max_tok = max(base_max_tokens, 24576)
+        elif lvl == "HIGH":
+            max_tok = max(base_max_tokens, 16384)
+        elif lvl == "MEDIUM":
+            max_tok = max(base_max_tokens, 8192)
+        else:
+            max_tok = max(base_max_tokens, 4096)
+        t_out = 120 if lvl in {"XHIGH", "HIGH"} else 60
+        return {"model": m, "thinkingLevel": lvl, "timeoutSec": t_out, "maxOutputTokens": max_tok}
+
+    if "flash-lite" in m.lower():
+        lvl = req_lvl if (req_lvl and req_lvl != "AUTO") else "MINIMAL"
+        return {"model": m, "thinkingLevel": lvl, "timeoutSec": 25, "maxOutputTokens": base_max_tokens}
+
+    if re.match(r"^gemini-4", m, flags=re.IGNORECASE):
+        lvl = req_lvl if (req_lvl and req_lvl != "AUTO") else "LOW"
+        is_high = lvl in {"XHIGH", "HIGH"}
+        return {
+            "model": m,
+            "thinkingLevel": lvl,
+            "timeoutSec": 140 if is_high else 110,
+            "maxOutputTokens": max(base_max_tokens, 16384 if is_high else 4096),
+        }
+
+    if re.match(r"^gemini-3", m, flags=re.IGNORECASE):
+        lvl = req_lvl if (req_lvl and req_lvl != "AUTO") else "LOW"
+        return {"model": m, "thinkingLevel": lvl, "timeoutSec": 60, "maxOutputTokens": max(base_max_tokens, 2048)}
+
+    return {
+        "model": m,
+        "thinkingLevel": req_lvl if (req_lvl and req_lvl != "AUTO") else None,
+        "timeoutSec": 35,
+        "maxOutputTokens": base_max_tokens,
+    }
+
+
+def get_gemini_fallback_chain(requested_model: str = "", allow_fallback: bool = False) -> list[str]:
+    m = re.sub(r"^models/", "", str(requested_model or "").strip()) or "gemini-helium"
+    candidates = [m]
+    if allow_fallback:
+        for fb in ("gemini-4-helium", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-flash-lite-latest"):
+            if fb not in candidates:
+                candidates.append(fb)
+    return candidates
+
+
+def extract_gemini_text(response: dict[str, Any] | None) -> str | None:
+    if not isinstance(response, dict):
+        return None
+    cands = response.get("candidates")
+    if not isinstance(cands, list) or not cands:
+        return None
+    parts = ((cands[0] or {}).get("content") or {}).get("parts") or []
+    texts: list[str] = []
+    for p in parts:
+        if not isinstance(p, dict):
+            continue
+        if p.get("thought") is True:
+            continue
+        t = p.get("text")
+        if t and str(t).strip():
+            texts.append(str(t).strip())
+    return "\n".join(texts).strip() if texts else None
+
+
+def format_http_error_pt(
+    status_code: int | None = None,
+    api_msg: str = "",
+    exc_msg: str = "",
+    timeout_sec: int = 25,
+    model_name: str = "",
+) -> str:
+    m_tag = f" no modelo {model_name}" if model_name else ""
+    if status_code == 503 or re.search(r"high demand|UNAVAILABLE", api_msg, flags=re.IGNORECASE):
+        return (
+            f"Modelo {model_name} temporariamente sobrecarregado no Google (HTTP 503 — alta demanda). "
+            "Sua cota diária (RPD) não foi consumida; tente novamente em instantes ou ative o fallback automático nas configurações."
+        )
+    if status_code == 429:
+        return f"Limite do plano gratuito atingido (HTTP 429){m_tag}. Aguarde alguns segundos e tente novamente."
+    if status_code in (401, 403):
+        return f"Chave de API inválida ou sem permissão (HTTP {status_code}){m_tag}."
+    if status_code == 404:
+        return f"Modelo indisponível na API Gemini (HTTP 404){m_tag}."
+    if status_code == 400 and api_msg:
+        return f"Requisição inválida (HTTP 400){m_tag}: {api_msg}"
+    if re.search(r"tempo limite|timed out|timeout|fechada|closed", exc_msg, flags=re.IGNORECASE):
+        return f"Tempo limite excedido ({timeout_sec}s){m_tag}."
+    if api_msg:
+        return f"Erro HTTP {status_code}{m_tag}: {api_msg}"
+    return f"Erro de comunicação{m_tag}: {exc_msg}"
+
+
+async def invoke_gemini_generate(
+    api_key: str,
+    model: str,
+    prompt: str,
+    max_output_tokens: int = 700,
+    temperature: float = 0.35,
+    thinking_level: str = "",
+    use_thinking_config: bool = True,
+    retry_on_503: int = 3,
+    retry_on_empty: int = 1,
+    attempt_503: int = 0,
+) -> dict[str, Any]:
+    settings = get_gemini_request_settings(model, base_max_tokens=max_output_tokens, thinking_level=thinking_level)
+    gen_cfg: dict[str, Any] = {
+        "temperature": temperature,
+        "maxOutputTokens": settings["maxOutputTokens"],
+    }
+    if use_thinking_config and settings["thinkingLevel"]:
+        gen_cfg["thinkingConfig"] = {"thinkingLevel": settings["thinkingLevel"]}
+
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": gen_cfg,
+    }
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{settings['model']}:generateContent"
+    headers = {"x-goog-api-key": api_key, "Content-Type": "application/json; charset=utf-8"}
+    timeout_sec = int(settings["timeoutSec"])
+
+    t0 = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(float(timeout_sec))) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+
+        if resp.status_code >= 400:
+            api_msg = ""
+            try:
+                err_json = resp.json()
+                api_msg = str(((err_json.get("error") or {}).get("message")) or "")
+            except Exception:
+                api_msg = resp.text[:400]
+            ex_msg = format_http_error_pt(
+                status_code=resp.status_code,
+                api_msg=api_msg,
+                timeout_sec=timeout_sec,
+                model_name=settings["model"],
+            )
+            if use_thinking_config and resp.status_code == 400 and "thinking" in ex_msg.lower():
+                if settings["thinkingLevel"] == "XHIGH":
+                    return await invoke_gemini_generate(
+                        api_key, settings["model"], prompt, max_output_tokens, temperature,
+                        "HIGH", True, retry_on_503, retry_on_empty, attempt_503,
+                    )
+                if settings["thinkingLevel"] == "HIGH":
+                    return await invoke_gemini_generate(
+                        api_key, settings["model"], prompt, max_output_tokens, temperature,
+                        "LOW", True, retry_on_503, retry_on_empty, attempt_503,
+                    )
+                return await invoke_gemini_generate(
+                    api_key, settings["model"], prompt, max_output_tokens, temperature,
+                    "", False, retry_on_503, retry_on_empty, attempt_503,
+                )
+            if retry_on_503 > 0 and resp.status_code == 503:
+                backoffs = (3, 6, 10)
+                delay = backoffs[attempt_503] if attempt_503 < len(backoffs) else 10
+                await asyncio.sleep(delay)
+                return await invoke_gemini_generate(
+                    api_key, settings["model"], prompt, max_output_tokens, temperature,
+                    thinking_level, use_thinking_config, retry_on_503 - 1, retry_on_empty, attempt_503 + 1,
+                )
+            raise RuntimeError(ex_msg)
+
+        data = resp.json()
+        text = extract_gemini_text(data)
+        if not text:
+            cands = data.get("candidates") or []
+            finish = str((cands[0] or {}).get("finishReason") or "") if cands else ""
+            if retry_on_empty > 0:
+                await asyncio.sleep(3)
+                return await invoke_gemini_generate(
+                    api_key, settings["model"], prompt, max_output_tokens, temperature,
+                    thinking_level, use_thinking_config, retry_on_503, retry_on_empty - 1, attempt_503,
+                )
+            raise RuntimeError(f"Resposta vazia/incompleta (finishReason={finish}) no modelo {settings['model']}.")
+
+        um = data.get("usageMetadata")
+        usage = None
+        if isinstance(um, dict):
+            usage = {
+                "promptTokens": int(um.get("promptTokenCount") or 0),
+                "outputTokens": int(um.get("candidatesTokenCount") or 0),
+                "thoughtsTokens": int(um.get("thoughtsTokenCount") or 0),
+                "totalTokens": int(um.get("totalTokenCount") or 0),
+            }
+
+        return {
+            "text": text,
+            "modelUsed": settings["model"],
+            "thinkingLevel": settings["thinkingLevel"] if use_thinking_config else None,
+            "latencyMs": elapsed_ms,
+            "usage": usage,
+        }
+    except httpx.TimeoutException:
+        if retry_on_503 > 0:
+            backoffs = (3, 6, 10)
+            delay = backoffs[attempt_503] if attempt_503 < len(backoffs) else 10
+            await asyncio.sleep(delay)
+            return await invoke_gemini_generate(
+                api_key, settings["model"], prompt, max_output_tokens, temperature,
+                thinking_level, use_thinking_config, retry_on_503 - 1, retry_on_empty, attempt_503 + 1,
+            )
+        raise RuntimeError(
+            format_http_error_pt(exc_msg="timeout", timeout_sec=timeout_sec, model_name=settings["model"])
+        )
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(
+            format_http_error_pt(exc_msg=str(exc), timeout_sec=timeout_sec, model_name=settings["model"])
+        )
+
+
+async def invoke_external_llm(
+    config: dict[str, Any],
+    prompt: str,
+    max_output_tokens: int = 700,
+) -> dict[str, Any] | None:
+    provider = str(config.get("aiProvider") or "").strip().lower()
+    api_key = str(config.get("apiKey") or "").strip()
+
+    if provider == "gemini" and api_key:
+        req_model = str(config.get("model") or "gemini-helium")
+        req_think = str(config.get("thinkingLevel") or "")
+        allow_fb = bool(config.get("allowFallback"))
+        chain = get_gemini_fallback_chain(req_model, allow_fallback=allow_fb)
+        last_err: str | None = None
+        for idx, cand_model in enumerate(chain):
+            try:
+                cand_think = req_think if idx == 0 else ""
+                res = await invoke_gemini_generate(
+                    api_key=api_key,
+                    model=cand_model,
+                    prompt=prompt,
+                    max_output_tokens=max_output_tokens,
+                    thinking_level=cand_think,
+                )
+                return {**res, "fallbackUsed": idx > 0}
+            except Exception as exc:
+                last_err = str(exc)
+                if "HTTP 401" in last_err or "HTTP 403" in last_err:
+                    raise RuntimeError(last_err)
+        raise RuntimeError(last_err or "Falha ao consultar API Gemini.")
+
+    if provider == "groq" and api_key:
+        model = str(config.get("model") or "llama-3.3-70b-versatile")
+        body = {
+            "model": model,
+            "temperature": 0.35,
+            "max_tokens": max_output_tokens,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "Você é um analista CNPI sênior especializado em ações brasileiras da B3, "
+                        "valuation fundamentalista (Bazin, Graham, Peter Lynch, Barsi e Fluxo de Caixa Descontado). "
+                        "Responda sempre em português claro e objetivo."
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ],
+        }
+        t0 = time.perf_counter()
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json=body,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        return {
+            "text": str(data["choices"][0]["message"]["content"]),
+            "modelUsed": model,
+            "thinkingLevel": None,
+            "latencyMs": int((time.perf_counter() - t0) * 1000),
+            "usage": None,
+            "fallbackUsed": False,
+        }
+
+    if provider == "openrouter" and api_key:
+        model = str(config.get("model") or "meta-llama/llama-3.3-70b-instruct:free")
+        body = {
+            "model": model,
+            "temperature": 0.35,
+            "max_tokens": max_output_tokens,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "Você é um analista CNPI sênior especializado em ações brasileiras da B3 e valuation fundamentalista. Responda em português.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+        }
+        t0 = time.perf_counter()
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                "https://openrouter.ai/api/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "HTTP-Referer": "http://localhost:8787",
+                },
+                json=body,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        return {
+            "text": str(data["choices"][0]["message"]["content"]),
+            "modelUsed": model,
+            "thinkingLevel": None,
+            "latencyMs": int((time.perf_counter() - t0) * 1000),
+            "usage": None,
+            "fallbackUsed": False,
+        }
+
+    if provider == "ollama":
+        base = str(config.get("ollamaUrl") or "http://localhost:11434").rstrip("/")
+        model = str(config.get("model") or "llama3.1")
+        body = {"model": model, "stream": False, "messages": [{"role": "user", "content": prompt}]}
+        t0 = time.perf_counter()
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(f"{base}/api/chat", json=body)
+            resp.raise_for_status()
+            data = resp.json()
+        return {
+            "text": str(data["message"]["content"]),
+            "modelUsed": model,
+            "thinkingLevel": None,
+            "latencyMs": int((time.perf_counter() - t0) * 1000),
+            "usage": None,
+            "fallbackUsed": False,
+        }
+
+    return None
+
+
+def get_ai_cache_key(raw_key: str) -> str:
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:24]
+
+
+def read_ai_cache(root_dir: str | Path, cache_key: str, ttl_minutes: int = 360) -> dict[str, Any] | None:
+    if not root_dir:
+        return None
+    path = Path(root_dir) / "data" / "ai_cache" / f"{cache_key}.json"
+    if not path.exists():
+        return None
+    try:
+        age_min = (time.time() - path.stat().st_mtime) / 60.0
+        if age_min > ttl_minutes:
+            return None
+        return read_json_file(path)
+    except Exception:
+        return None
+
+
+def write_ai_cache(root_dir: str | Path, cache_key: str, data: dict[str, Any]) -> None:
+    if not root_dir:
+        return
+    try:
+        cache_dir = ensure_directory(Path(root_dir) / "data" / "ai_cache")
+        write_json_file(cache_dir / f"{cache_key}.json", data)
+    except Exception:
+        pass
+
+
+def get_ai_quota_limits(config: dict[str, Any] | None) -> dict[str, int]:
+    cfg = config or {}
+    rpm = int(cfg.get("rpmLimit") or 5) if int(cfg.get("rpmLimit") or 0) > 0 else 5
+    tpm = int(cfg.get("tpmLimit") or 250000) if int(cfg.get("tpmLimit") or 0) > 0 else 250000
+    rpd = int(cfg.get("rpdLimit") or 20) if int(cfg.get("rpdLimit") or 0) > 0 else 20
+    return {"rpm": rpm, "tpm": tpm, "rpd": rpd}
+
+
+def _read_ai_quota_raw(root_dir: str | Path) -> dict[str, Any]:
+    today = datetime.now().strftime("%Y-%m-%d")
+    default_obj: dict[str, Any] = {"date": today, "dailyCount": 0, "recentCalls": []}
+    if not root_dir:
+        return default_obj
+    raw = read_json_file(Path(root_dir) / "data" / "ai_quota.json", default=default_obj)
+    if not isinstance(raw, dict) or str(raw.get("date")) != today:
+        return default_obj
+    now_unix = int(time.time())
+    kept = [c for c in (raw.get("recentCalls") or []) if int(c.get("ts") or 0) > (now_unix - 60)]
+    return {"date": today, "dailyCount": int(raw.get("dailyCount") or 0), "recentCalls": kept}
+
+
+def get_ai_quota_status(root_dir: str | Path = "", config: dict[str, Any] | None = None) -> dict[str, Any]:
+    lim = get_ai_quota_limits(config)
+    raw = _read_ai_quota_raw(root_dir)
+    calls = raw["recentCalls"]
+    rpm_used = len(calls)
+    tpm_used = sum(int(c.get("inputTokens") or 0) for c in calls)
+    oldest_ts = min((int(c.get("ts") or 0) for c in calls), default=None)
+    next_slot = 0
+    if rpm_used >= lim["rpm"] and oldest_ts is not None:
+        next_slot = max(1, int(60 - (int(time.time()) - oldest_ts)))
+    rpd_used = int(raw["dailyCount"])
+    return {
+        "date": raw["date"],
+        "rpmUsed": rpm_used,
+        "rpmLimit": lim["rpm"],
+        "tpmUsed": tpm_used,
+        "tpmLimit": lim["tpm"],
+        "rpdUsed": rpd_used,
+        "rpdLimit": lim["rpd"],
+        "rpdRemaining": max(0, lim["rpd"] - rpd_used),
+        "nextSlotSeconds": next_slot,
+    }
+
+
+def test_ai_quota_allowance(
+    root_dir: str | Path = "",
+    config: dict[str, Any] | None = None,
+    estimated_input_tokens: int = 300,
+) -> dict[str, Any]:
+    st = get_ai_quota_status(root_dir=root_dir, config=config)
+    if st["rpdUsed"] >= st["rpdLimit"]:
+        return {
+            "allowed": False,
+            "reason": (
+                f"Limite diário da chave gratuita atingido ({st['rpdUsed']}/{st['rpdLimit']} RPD). "
+                "Usando Motor Quantitativo Local até amanhã ou zere o contador nas configurações."
+            ),
+            "status": st,
+        }
+    if st["rpmUsed"] >= st["rpmLimit"]:
+        return {
+            "allowed": False,
+            "reason": (
+                f"Proteção RPM ativa ({st['rpmUsed']}/{st['rpmLimit']} req/min). "
+                f"Aguarde {st['nextSlotSeconds']}s antes da próxima chamada para evitar erro 429."
+            ),
+            "status": st,
+        }
+    if (st["tpmUsed"] + estimated_input_tokens) > st["tpmLimit"]:
+        return {
+            "allowed": False,
+            "reason": (
+                f"Proteção TPM ativa ({st['tpmUsed']}/{st['tpmLimit']} tokens/min). "
+                "Aguarde alguns segundos antes da próxima chamada."
+            ),
+            "status": st,
+        }
+    return {"allowed": True, "reason": None, "status": st}
+
+
+def record_ai_quota_usage(
+    root_dir: str | Path,
+    model: str = "",
+    input_tokens: int = 0,
+    total_tokens: int = 0,
+) -> None:
+    if not root_dir:
+        return
+    raw = _read_ai_quota_raw(root_dir)
+    calls = list(raw["recentCalls"])
+    calls.append(
+        {
+            "ts": int(time.time()),
+            "inputTokens": max(1, int(input_tokens)),
+            "totalTokens": max(1, int(total_tokens)),
+            "model": model,
+        }
+    )
+    updated = {"date": raw["date"], "dailyCount": int(raw["dailyCount"]) + 1, "recentCalls": calls}
+    write_json_file(Path(root_dir) / "data" / "ai_quota.json", updated)
+
+
+def reset_ai_quota(root_dir: str | Path) -> dict[str, Any]:
+    today = datetime.now().strftime("%Y-%m-%d")
+    empty: dict[str, Any] = {"date": today, "dailyCount": 0, "recentCalls": []}
+    write_json_file(Path(root_dir) / "data" / "ai_quota.json", empty)
+    return empty
+
+
+async def test_ai_connection(config: dict[str, Any], root_dir: str | Path = "") -> dict[str, Any]:
+    provider = str(config.get("aiProvider") or "").strip().lower()
+    if provider in ("", "local"):
+        return {
+            "ok": True,
+            "provider": "local",
+            "modelUsed": "Motor Quantitativo Local",
+            "thinkingLevel": None,
+            "latencyMs": 0,
+            "usage": None,
+            "fallbackUsed": False,
+            "quota": get_ai_quota_status(root_dir=root_dir, config=config),
+            "error": None,
+        }
+    if provider == "gemini" and root_dir:
+        check = test_ai_quota_allowance(root_dir=root_dir, config=config, estimated_input_tokens=20)
+        if not check["allowed"]:
+            return {
+                "ok": False,
+                "provider": provider,
+                "modelUsed": None,
+                "thinkingLevel": None,
+                "latencyMs": 0,
+                "usage": None,
+                "fallbackUsed": False,
+                "quota": check["status"],
+                "error": check["reason"],
+            }
+    try:
+        res = await invoke_external_llm(config, "Responda apenas: OK", max_output_tokens=64)
+        if not res or not str(res.get("text") or "").strip():
+            return {
+                "ok": False,
+                "provider": provider,
+                "modelUsed": None,
+                "thinkingLevel": None,
+                "latencyMs": 0,
+                "usage": None,
+                "fallbackUsed": False,
+                "quota": get_ai_quota_status(root_dir=root_dir, config=config),
+                "error": "Verifique se a chave de API está preenchida corretamente.",
+            }
+        if provider == "gemini" and root_dir:
+            usage = res.get("usage") or {}
+            in_tok = int(usage.get("promptTokens") or 10)
+            tot_tok = int(usage.get("totalTokens") or 20)
+            record_ai_quota_usage(root_dir, model=res["modelUsed"], input_tokens=in_tok, total_tokens=tot_tok)
+        return {
+            "ok": True,
+            "provider": provider,
+            "modelUsed": res["modelUsed"],
+            "thinkingLevel": res.get("thinkingLevel"),
+            "latencyMs": res["latencyMs"],
+            "usage": res.get("usage"),
+            "fallbackUsed": res.get("fallbackUsed", False),
+            "quota": get_ai_quota_status(root_dir=root_dir, config=config),
+            "error": None,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "provider": provider,
+            "modelUsed": None,
+            "thinkingLevel": None,
+            "latencyMs": 0,
+            "usage": None,
+            "fallbackUsed": False,
+            "quota": get_ai_quota_status(root_dir=root_dir, config=config),
+            "error": str(exc),
+        }
+
+
+async def invoke_ai_analysis(
+    payload: dict[str, Any],
+    config: dict[str, Any],
+    root_dir: str | Path = "",
+) -> dict[str, Any]:
+    mode = str(payload.get("mode") or "stock")
+    selic = float(payload.get("selic") or 13.75)
+    force_refresh = payload.get("forceRefresh") is True
+    provider_name = str(config.get("aiProvider") or "local").strip().lower()
+    cfg_model = str(config.get("model") or "")
+    cfg_think = str(config.get("thinkingLevel") or "").strip().upper()
+
+    override_model = str(payload.get("overrideModel") or "").strip()
+    effective_cfg = dict(config)
+    if override_model:
+        cfg_model = override_model
+        cfg_think = ""
+        effective_cfg.update(
+            {
+                "aiProvider": provider_name,
+                "model": override_model,
+                "thinkingLevel": "",
+                "allowFallback": False,
+            }
+        )
+    cache_ttl = int(effective_cfg.get("aiCacheMinutes") or 360)
+    if cache_ttl <= 0:
+        cache_ttl = 360
+
+    if payload.get("useWebIntel") is not None:
+        use_web_intel = bool(payload["useWebIntel"])
+    elif effective_cfg.get("useWebIntel") is not None:
+        use_web_intel = bool(effective_cfg["useWebIntel"])
+    else:
+        use_web_intel = True
+
+    if mode == "ranking":
+        items = list((payload.get("stocks") or [])[:10])
+        summaries: list[str] = []
+        compact_rows: list[str] = []
+        for it in items:
+            vals = it.get("valuations") or {}
+            q = get_quant_ai_assessment(it, selic=selic, valuations=vals)
+            dl_txt = format_pt_num(it.get("dlEbitda")) if it.get("dlEbitda") is not None else "N/A"
+            ml_txt = f"{format_pt_num(it.get('margemLiquida'))}%" if it.get("margemLiquida") is not None else "-"
+            bazin_txt = f"R$ {format_pt_num(vals.get('bazinPrice'))}" if vals.get("bazinPrice") is not None else "N/A"
+            graham_txt = f"R$ {format_pt_num(vals.get('grahamPrice'))}" if vals.get("grahamPrice") is not None else "N/A"
+            lynch_txt = format_pt_num(vals.get("lynchRatio")) if vals.get("lynchRatio") is not None else "N/A"
+            dcf_txt = f"R$ {format_pt_num(vals.get('dcfPrice'))}" if vals.get("dcfPrice") is not None else "N/A"
+            summaries.append(
+                f"- {it.get('ticker')} ({it.get('segmentoLabel')}): Cotação R$ {format_pt_num(it.get('price'))} | "
+                f"DY {format_pt_num(it.get('dy'))}% | P/L {format_pt_num(it.get('pl'))} | Marg. Líq. {ml_txt} | "
+                f"ROE {format_pt_num(it.get('roe'))}% | DL/EBITDA {dl_txt} | Bazin {bazin_txt} | Graham {graham_txt} | "
+                f"Lynch {lynch_txt} | DCF {dcf_txt} | Score IA {q['score']}/100"
+            )
+            compact_rows.append(
+                f"{it.get('ticker')}|{it.get('segmentoLabel')}|{format_pt_num(it.get('price'))}|"
+                f"{format_pt_num(it.get('dy'))}%|{format_pt_num(it.get('pl'))}|{format_pt_num(it.get('roe'))}%|"
+                f"{dl_txt}|{format_pt_num(vals.get('bazinPrice'))}|{format_pt_num(vals.get('grahamPrice'))}|"
+                f"{lynch_txt}|{format_pt_num(vals.get('dcfPrice'))}|{q['score']}"
+            )
+
+        local_report = "\n".join(
+            [
+                f"### Síntese Quantitativa do Ranking (Top {len(items)})",
+                "",
+                f"Selic atual considerada: **{format_pt_num(selic)}% a.a.**",
+                "",
+                "\n".join(summaries),
+                "",
+                "**Leitura do Motor Quantitativo:**",
+                "- Priorize papéis com convergência positiva em pelo menos 3 dos 4 métodos (Bazin, Graham, DCF e Peter Lynch >= 1,50).",
+                "- Observe a diversificação setorial (evite concentrar apenas em Seguros ou Energia se busca equilíbrio de fluxo de caixa).",
+                "- Configure opcionalmente uma chave gratuita (Google Gemini, Groq ou OpenRouter) em **Automação & IA** para gerar comentários qualitativos aprofundados via LLM.",
+            ]
+        )
+
+        cache_key = get_ai_cache_key(
+            f"ranking|{provider_name}|{cfg_model}|{cfg_think}|webIntel={use_web_intel}|{format_pt_num(selic)}|"
+            + ";".join(compact_rows)
+        )
+        if provider_name != "local" and not force_refresh and root_dir:
+            cached = read_ai_cache(root_dir, cache_key, ttl_minutes=cache_ttl)
+            if cached:
+                return {
+                    "mode": "ranking",
+                    "llmUsed": bool(cached.get("llmUsed")),
+                    "provider": str(cached.get("provider") or ""),
+                    "modelUsed": str(cached.get("modelUsed") or ""),
+                    "thinkingLevel": cached.get("thinkingLevel"),
+                    "latencyMs": 0,
+                    "usage": None,
+                    "fromCache": True,
+                    "fallbackUsed": False,
+                    "webIntelUsed": bool(cached.get("webIntelUsed")),
+                    "webIntelStats": cached.get("webIntelStats"),
+                    "quota": get_ai_quota_status(root_dir=root_dir, config=effective_cfg),
+                    "llmError": None,
+                    "markdown": str(cached.get("markdown") or ""),
+                    "analyzedAt": str(cached.get("analyzedAt") or ""),
+                }
+
+        web_intel_used = False
+        web_intel_stats = None
+        intel_block = ""
+        if provider_name != "local" and use_web_intel and root_dir:
+            intel_list = await get_batch_ranking_intel(root_dir, items, news_limit=3, cvm_limit=3)
+            intel_lines: list[str] = []
+            cvm_total = 0
+            news_total = 0
+            src_set: set[str] = set()
+            for st_intel in intel_list:
+                c_cnt = len(st_intel.get("cvmFilings") or [])
+                n_cnt = len(st_intel.get("news") or [])
+                cvm_total += c_cnt
+                news_total += n_cnt
+                if c_cnt > 0:
+                    src_set.add("CVM")
+                if n_cnt > 0:
+                    src_set.add("Google News")
+                line = format_public_intel_for_prompt(st_intel, compact=True)
+                if line:
+                    intel_lines.append(f"- {line}")
+            if intel_lines:
+                web_intel_used = True
+                intel_block = (
+                    "\nCONTEXTO RECENTE DE FONTES PÚBLICAS GRATUITAS (CVM + Google News):\n"
+                    + "\n".join(intel_lines)
+                    + "\n"
+                )
+            web_intel_stats = {
+                "tickersEnriched": len(intel_lines),
+                "cvmTotal": cvm_total,
+                "newsTotal": news_total,
+                "sourcesUsed": sorted(src_set),
+            }
+
+        llm_res = None
+        llm_used = False
+        llm_error = None
+        if provider_name != "local":
+            if web_intel_used:
+                prompt = (
+                    f"Analista CNPI B3 (Selic {format_pt_num(selic)}%): avalie o Top {len(items)} abaixo "
+                    "cruzando os múltiplos com o contexto recente de CVM e notícias.\n"
+                    "Ticker|Setor|R$|DY|PL|ROE|DL/EBITDA|Bazin|Graham|Lynch|DCF|Score\n"
+                    + "\n".join(compact_rows)
+                    + f"\n{intel_block}\n"
+                    "Responda em português objetivo (máximo 360 palavras):\n"
+                    "1. Ranking Final Recomendado (Top 5 para investir agora), cruzando margem de segurança, qualidade e os fatos/notícias recentes;\n"
+                    "2. Riscos setoriais, notícias negativas ou possíveis value traps identificados;\n"
+                    "3. O que monitorar nos próximos balanços e proventos."
+                )
+            else:
+                prompt = (
+                    f"Analista CNPI B3 (Selic {format_pt_num(selic)}%): avalie o Top {len(items)} abaixo.\n"
+                    "Ticker|Setor|R$|DY|PL|ROE|DL/EBITDA|Bazin|Graham|Lynch|DCF|Score\n"
+                    + "\n".join(compact_rows)
+                    + "\n\nResponda em português objetivo (máximo 260 palavras):\n"
+                    "1. Top 3 destaques por margem de segurança combinada e qualidade;\n"
+                    "2. Riscos setoriais ou possíveis value traps na lista;\n"
+                    "3. O que acompanhar nos próximos resultados trimestrais."
+                )
+
+            quota_ok = True
+            if provider_name == "gemini" and root_dir:
+                est_in = int(math.ceil(len(prompt) / 3.5))
+                q_check = test_ai_quota_allowance(root_dir, effective_cfg, estimated_input_tokens=est_in)
+                if not q_check["allowed"]:
+                    quota_ok = False
+                    llm_error = q_check["reason"]
+            if quota_ok:
+                try:
+                    llm_res = await invoke_external_llm(effective_cfg, prompt, max_output_tokens=950)
+                    if llm_res and str(llm_res.get("text") or "").strip():
+                        llm_used = True
+                        if provider_name == "gemini" and root_dir:
+                            usage = llm_res.get("usage") or {}
+                            in_tok = int(usage.get("promptTokens") or math.ceil(len(prompt) / 3.5))
+                            tot_tok = int(usage.get("totalTokens") or (in_tok + 300))
+                            record_ai_quota_usage(root_dir, llm_res["modelUsed"], in_tok, tot_tok)
+                except Exception as exc:
+                    llm_error = str(exc)
+
+        out_obj = {
+            "mode": "ranking",
+            "llmUsed": llm_used,
+            "provider": provider_name if llm_used else "Motor Quantitativo Local",
+            "modelUsed": str(llm_res["modelUsed"]) if llm_used else "Quantitativo Local",
+            "thinkingLevel": llm_res.get("thinkingLevel") if llm_used else None,
+            "latencyMs": int(llm_res["latencyMs"]) if llm_used else 0,
+            "usage": llm_res.get("usage") if llm_used else None,
+            "fromCache": False,
+            "fallbackUsed": bool(llm_res.get("fallbackUsed")) if llm_used else False,
+            "webIntelUsed": web_intel_used,
+            "webIntelStats": web_intel_stats,
+            "quota": get_ai_quota_status(root_dir=root_dir, config=effective_cfg),
+            "llmError": llm_error,
+            "markdown": str(llm_res["text"]) if llm_used else local_report,
+            "analyzedAt": datetime.now().strftime("%d/%m/%Y %H:%M"),
+        }
+        if llm_used and root_dir:
+            write_ai_cache(root_dir, cache_key, out_obj)
+        return out_obj
+
+    # Modo single stock
+    stock = payload.get("stock") or {}
+    vals = payload.get("valuations") or {}
+    quant = get_quant_ai_assessment(stock, selic=selic, valuations=vals)
+
+    local_lines = [
+        f"### Diagnóstico Quantitativo — {stock.get('ticker')} ({stock.get('companyName')})",
+        f"**Parecer:** {quant['verdict']} | **Score IA:** {quant['score']}/100 | **Consenso Positivo:** {quant['consensusCount']}/4 métodos",
+        "",
+    ]
+    if quant["strengths"]:
+        local_lines.append("**Pontos Fortes:**")
+        local_lines.extend(f"- {s}" for s in quant["strengths"])
+        local_lines.append("")
+    if quant["risks"]:
+        local_lines.append("**Pontos de Atenção / Riscos:**")
+        local_lines.extend(f"- {r}" for r in quant["risks"])
+        local_lines.append("")
+    local_lines.extend(
+        [
+            f"**Premissas DCF sugeridas (Selic {format_pt_num(selic)}% + Prêmio Setorial):**",
+            f"- Taxa de crescimento esperada (5A): **{format_pt_num(quant['suggestedGrowth'])}% a.a.**",
+            f"- Taxa de desconto (Ke/WACC): **{format_pt_num(quant['suggestedDiscount'])}% a.a.**",
+            f"- Crescimento perpétuo: **{format_pt_num(quant['suggestedPerp'])}% a.a.**",
+        ]
+    )
+
+    sig = (
+        f"{stock.get('ticker')}|{provider_name}|{cfg_model}|{cfg_think}|webIntel={use_web_intel}|"
+        f"{format_pt_num(selic)}|{format_pt_num(stock.get('price'))}|"
+        f"{format_pt_num(vals.get('bazinPrice'))}|{format_pt_num(vals.get('grahamPrice'))}|"
+        f"{format_pt_num(vals.get('lynchRatio'))}|{format_pt_num(vals.get('dcfPrice'))}"
+    )
+    cache_key = get_ai_cache_key(f"stock|{sig}")
+    if provider_name != "local" and not force_refresh and root_dir:
+        cached = read_ai_cache(root_dir, cache_key, ttl_minutes=cache_ttl)
+        if cached:
+            return {
+                "mode": "stock",
+                "ticker": str(stock.get("ticker") or ""),
+                "quant": quant,
+                "llmUsed": bool(cached.get("llmUsed")),
+                "provider": str(cached.get("provider") or ""),
+                "modelUsed": str(cached.get("modelUsed") or ""),
+                "thinkingLevel": cached.get("thinkingLevel"),
+                "latencyMs": 0,
+                "usage": None,
+                "fromCache": True,
+                "fallbackUsed": False,
+                "webIntelUsed": bool(cached.get("webIntelUsed")),
+                "webIntelStats": cached.get("webIntelStats"),
+                "quota": get_ai_quota_status(root_dir=root_dir, config=effective_cfg),
+                "llmError": None,
+                "markdown": str(cached.get("markdown") or ""),
+                "analyzedAt": str(cached.get("analyzedAt") or ""),
+            }
+
+    web_intel_used = False
+    web_intel_stats = None
+    intel_block = ""
+    if provider_name != "local" and use_web_intel and root_dir:
+        st_intel = await get_stock_public_intel(
+            root_dir=root_dir,
+            ticker=str(stock.get("ticker") or ""),
+            company_name=str(stock.get("companyName") or ""),
+            include_proventos=True,
+            news_limit=6,
+            cvm_limit=6,
+        )
+        intel_block = format_public_intel_for_prompt(st_intel, compact=False)
+        if intel_block.strip():
+            web_intel_used = True
+        fin = st_intel.get("financials") or {}
+        web_intel_stats = {
+            "newsCount": len(st_intel.get("news") or []),
+            "cvmCount": len(st_intel.get("cvmFilings") or []),
+            "proventosCount": len(st_intel.get("proventos") or []),
+            "ultimoBalanco": str(fin.get("ultimoBalanco") or ""),
+            "sourcesUsed": list(st_intel.get("sourcesUsed") or []),
+        }
+
+    llm_res = None
+    llm_used = False
+    llm_error = None
+    if provider_name != "local":
+        indicators_line = (
+            f"Indicadores (Selic {format_pt_num(selic)}%): Preço R$ {format_pt_num(stock.get('price'))} | "
+            f"DY {format_pt_num(stock.get('dy'))}% | P/L {format_pt_num(stock.get('pl'))} | "
+            f"P/VP {format_pt_num(stock.get('pvp'))} | Marg. Líq. {format_pt_num(stock.get('margemLiquida'))}% | "
+            f"ROE {format_pt_num(stock.get('roe'))}% | DL/EBITDA {format_pt_num(stock.get('dlEbitda'))} | "
+            f"LPA {format_pt_num(stock.get('lpa'))} | VPA {format_pt_num(stock.get('vpa'))} | "
+            f"CAGR Receita 5A {format_pt_num(stock.get('receitasCagr5'))}%."
+        )
+        vals_line = (
+            f"Valuations: Bazin R$ {format_pt_num(vals.get('bazinPrice'))} ({format_pt_num(vals.get('bazinMargin'))}%) | "
+            f"Graham R$ {format_pt_num(vals.get('grahamPrice'))} ({format_pt_num(vals.get('grahamMargin'))}%) | "
+            f"Lynch {format_pt_num(vals.get('lynchRatio'))} | "
+            f"DCF R$ {format_pt_num(vals.get('dcfPrice'))} ({format_pt_num(vals.get('dcfUpside'))}%)."
+        )
+        if web_intel_used:
+            prompt = (
+                f"Analista CNPI B3: analise {stock.get('ticker')} ({stock.get('companyName')}, "
+                f"{stock.get('segmentoLabel')}) combinando indicadores fundamentalistas e fontes públicas recentes.\n"
+                f"{indicators_line}\n{vals_line}\n\n"
+                f"FONTES PÚBLICAS GRATUITAS COLETADAS:\n{intel_block}\n\n"
+                "Responda em português objetivo (máximo 340 palavras):\n"
+                "1. Tese e veredito atual cruzando os 4 métodos de valuation com o último balanço 3M/12M;\n"
+                "2. Leitura dos fatos relevantes (CVM), proventos recentes e notícias (catalisadores e riscos / value trap);\n"
+                f"3. Avaliação das premissas DCF (cresc. {format_pt_num(quant['suggestedGrowth'])}%, "
+                f"desc. {format_pt_num(quant['suggestedDiscount'])}%) e o que monitorar no próximo resultado trimestral."
+            )
+        else:
+            prompt = (
+                f"Analista CNPI B3: analise {stock.get('ticker')} ({stock.get('companyName')}, "
+                f"{stock.get('segmentoLabel')}).\n"
+                f"{indicators_line}\n{vals_line}\n\n"
+                "Responda em português objetivo (máximo 240 palavras):\n"
+                "1. Tese e leitura do preço frente aos 4 métodos;\n"
+                "2. Pontos fortes e riscos (value trap/dívida);\n"
+                f"3. O que monitorar nos balanços e avaliação das premissas DCF "
+                f"(cresc. {format_pt_num(quant['suggestedGrowth'])}%, desc. {format_pt_num(quant['suggestedDiscount'])}%)."
+            )
+
+        quota_ok = True
+        if provider_name == "gemini" and root_dir:
+            est_in = int(math.ceil(len(prompt) / 3.5))
+            q_check = test_ai_quota_allowance(root_dir, effective_cfg, estimated_input_tokens=est_in)
+            if not q_check["allowed"]:
+                quota_ok = False
+                llm_error = q_check["reason"]
+        if quota_ok:
+            try:
+                llm_res = await invoke_external_llm(effective_cfg, prompt, max_output_tokens=900)
+                if llm_res and str(llm_res.get("text") or "").strip():
+                    llm_used = True
+                    if provider_name == "gemini" and root_dir:
+                        usage = llm_res.get("usage") or {}
+                        in_tok = int(usage.get("promptTokens") or math.ceil(len(prompt) / 3.5))
+                        tot_tok = int(usage.get("totalTokens") or (in_tok + 250))
+                        record_ai_quota_usage(root_dir, llm_res["modelUsed"], in_tok, tot_tok)
+            except Exception as exc:
+                llm_error = str(exc)
+
+    out_obj = {
+        "mode": "stock",
+        "ticker": str(stock.get("ticker") or ""),
+        "quant": quant,
+        "llmUsed": llm_used,
+        "provider": provider_name if llm_used else "Motor Quantitativo Local",
+        "modelUsed": str(llm_res["modelUsed"]) if llm_used else "Quantitativo Local",
+        "thinkingLevel": llm_res.get("thinkingLevel") if llm_used else None,
+        "latencyMs": int(llm_res["latencyMs"]) if llm_used else 0,
+        "usage": llm_res.get("usage") if llm_used else None,
+        "fromCache": False,
+        "fallbackUsed": bool(llm_res.get("fallbackUsed")) if llm_used else False,
+        "webIntelUsed": web_intel_used,
+        "webIntelStats": web_intel_stats,
+        "quota": get_ai_quota_status(root_dir=root_dir, config=effective_cfg),
+        "llmError": llm_error,
+        "markdown": str(llm_res["text"]) if llm_used else "\n".join(local_lines),
+        "analyzedAt": datetime.now().strftime("%d/%m/%Y %H:%M"),
+    }
+    if llm_used and root_dir:
+        write_ai_cache(root_dir, cache_key, out_obj)
+    return out_obj
+
+
+async def send_webhook_alert(webhook_url: str, message: str) -> dict[str, Any]:
+    url = str(webhook_url or "").strip()
+    if not url:
+        return {"sent": False, "reason": "Webhook URL não configurada."}
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(url, json={"content": message, "text": message})
+            resp.raise_for_status()
+        return {"sent": True}
+    except Exception as exc:
+        return {"sent": False, "reason": str(exc)}

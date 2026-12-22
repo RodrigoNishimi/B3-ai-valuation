@@ -1,11 +1,16 @@
 # ValuationIA • B3
 
-Ferramenta completa e 100% gratuita para **Valuation de ações brasileiras (B3)** utilizando APIs gratuitas, Inteligência Artificial e automação nativa no Windows (sem necessidade de instalar Python ou Node.js).
+Ferramenta completa e 100% gratuita para **Valuation de ações brasileiras (B3)** utilizando APIs gratuitas, Inteligência Artificial e automação com backend em **Python 3.12 (FastAPI + async `httpx` + BeautifulSoup/lxml)** e frontend **HTML5/CSS3/JS puro**.
 
 ## Como Iniciar
 
-1. Dê um duplo clique em **`Iniciar_Valuation.bat`** (ou execute `powershell -ExecutionPolicy Bypass -File server.ps1`).
-2. O servidor local abrirá automaticamente em **`http://localhost:8787`**.
+1. *(Primeira vez, se ainda não existir `.venv`)*:
+   ```powershell
+   py -3.12 -m venv .venv
+   .venv\Scripts\pip install -r requirements.txt
+   ```
+2. Dê um duplo clique em **`Iniciar_Valuation.bat`** (ou execute `.venv\Scripts\python.exe server.py --port 8787`).
+3. O servidor local abrirá automaticamente em **`http://localhost:8787`**.
 
 ---
 
@@ -50,10 +55,10 @@ Ferramenta completa e 100% gratuita para **Valuation de ações brasileiras (B3)
 
 ## Testes Automatizados e Validação de Dados
 
-- **Testes Backend + Validação Cruzada de APIs**:
+- **Testes Backend + Validação Cruzada de APIs (`pytest`)**:
   ```powershell
-  powershell -NoProfile -ExecutionPolicy Bypass -File "tests\run_tests.ps1"
+  .venv\Scripts\python.exe -m pytest tests/test_backend.py -v
   ```
-  *(Use `-SkipLive` para rodar apenas os testes unitários offline.)*
+  *(Use `-k "not live"` para rodar apenas os testes unitários/offline.)*
 - **Testes Frontend (JS)**: com o servidor ativo, acesse **`http://localhost:8787/tests.html`**.
 - **Endpoint de Auditoria**: `GET /api/validate` (ou `GET /api/validate?live=1` para checagem ao vivo no Yahoo Finance e BCB).

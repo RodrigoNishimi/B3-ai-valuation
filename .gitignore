@@ -13,6 +13,12 @@ data/cvm_ipe_*.json
 data/*.log
 *.log
 
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
 # Sistema operacional e editores
 .DS_Store
 Thumbs.db
