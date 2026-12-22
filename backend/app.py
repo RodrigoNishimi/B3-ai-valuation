@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import math
 import mimetypes
 import time
@@ -34,6 +35,7 @@ from backend.portfolio_engine import (
     compute_portfolio_dashboard,
     compute_rebalancing,
     export_portfolio_csv,
+    get_brapi_multi_catalog,
     get_fii_catalog,
     search_assets,
     sync_portfolio_dividends_from_yahoo,
@@ -524,7 +526,11 @@ async def api_pf_sync_divs():
 
 
 @app.post("/api/portfolio/import-b3")
-async def api_pf_import_b3(file: UploadFile = File(...), preview: bool = Form(False)):
+async def api_pf_import_b3(
+    file: UploadFile = File(...),
+    preview: bool = Form(False),
+    skip_liquidacao: bool = Form(False),
+):
     try:
         vault = read_vault(ROOT_DIR)
     except VaultLockedError:
@@ -535,11 +541,25 @@ async def api_pf_import_b3(file: UploadFile = File(...), preview: bool = Form(Fa
 
     stocks_cache = read_json_file(CACHE_PATH) or {}
     stock_tks = {s["ticker"] for s in (stocks_cache.get("stocks") or [])}
-    fii_cat = await get_fii_catalog(ROOT_DIR)
+    fii_cat, brapi_cat = await asyncio.gather(
+        get_fii_catalog(ROOT_DIR),
+        get_brapi_multi_catalog(ROOT_DIR),
+    )
     fii_tks = set(fii_cat.keys())
+    etf_tks = {tk for tk, info in brapi_cat.items() if info.get("assetClass") == "etf"}
+    brapi_names = {tk: str(info.get("name") or "") for tk, info in brapi_cat.items() if info.get("name")}
 
     existing_tx_hashes = {str(t.get("importHash") or "") for t in vault["transactions"] if t.get("importHash")}
     existing_div_hashes = {str(d.get("importHash") or "") for d in vault["dividends"] if d.get("importHash")}
+
+    has_neg = any(t.get("b3Origin") == "b3_negociacao" for t in vault["transactions"])
+    has_mov_liq = any(
+        t.get("b3Origin") == "b3_movimentacao"
+        and t.get("assetClass") != "renda_fixa"
+        and t.get("operation") in ("compra", "venda")
+        for t in vault["transactions"]
+    )
+    effective_skip_liq = bool(skip_liquidacao or has_neg)
 
     parsed = parse_b3_file(
         file_bytes=content,
@@ -548,7 +568,26 @@ async def api_pf_import_b3(file: UploadFile = File(...), preview: bool = Form(Fa
         existing_div_hashes=existing_div_hashes,
         fii_tickers=fii_tks,
         stock_tickers=stock_tks,
+        etf_tickers=etf_tks,
+        brapi_names=brapi_names,
+        skip_liquidacao=effective_skip_liq,
     )
+
+    if (
+        parsed["formatDetected"] == "b3_movimentacao"
+        and has_neg
+        and not skip_liquidacao
+        and parsed["liquidacaoSkipped"] > 0
+    ):
+        parsed["warnings"].insert(
+            0,
+            "Compras/vendas (Transferência - Liquidação) ignoradas automaticamente porque você já importou o extrato de Negociação; proventos, Tesouro e eventos foram mantidos.",
+        )
+    elif parsed["formatDetected"] == "b3_negociacao" and has_mov_liq:
+        parsed["warnings"].insert(
+            0,
+            "Atenção: o cofre já possui compras/vendas importadas via extrato de Movimentação. Confirmar este extrato de Negociação pode duplicar operações do mesmo período.",
+        )
 
     if not preview and (parsed["transactions"] or parsed["dividends"]):
         vault["transactions"].extend(parsed["transactions"])
@@ -572,9 +611,11 @@ async def api_pf_import_b3(file: UploadFile = File(...), preview: bool = Form(Fa
         "preview": preview,
         "filename": filename,
         "formatDetected": parsed["formatDetected"],
+        "formatLabel": parsed["formatLabel"],
         "txCount": len(parsed["transactions"]),
         "divCount": len(parsed["dividends"]),
         "duplicatesSkipped": parsed["duplicatesSkipped"],
+        "liquidacaoSkipped": parsed["liquidacaoSkipped"],
         "warnings": parsed["warnings"],
         "totalRowsRead": parsed["totalRowsRead"],
         "sampleTransactions": parsed["transactions"][:12],

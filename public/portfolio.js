@@ -177,12 +177,13 @@
       tbody.innerHTML = '<tr><td colspan="10" style="padding:24px;color:#8b9bb4;">Nenhum lançamento encontrado.</td></tr>';
       return;
     }
+    const OP_LABELS = { compra: 'Compra', venda: 'Venda', bonificacao: 'Bonificação', fracao: 'Fração', desdobramento: 'Desdobramento', grupamento: 'Grupamento', aplicacao: 'Aplicação', resgate: 'Resgate' };
     tbody.innerHTML = list.map(t => {
       const tot = (Number(t.quantity) || 0) * (Number(t.unitPrice) || 0) + (Number(t.fees) || 0);
       return `
         <tr>
           <td>${esc(t.date)}</td>
-          <td>${esc(t.operation)}</td>
+          <td>${esc(OP_LABELS[t.operation] || t.operation)}</td>
           <td class="td-ticker"><strong>${esc(t.ticker)}</strong><div class="ticker-name-sub">${esc(t.name && t.name !== t.ticker ? t.name : '')}</div></td>
           <td><span class="pf-class-badge ${esc(t.assetClass)}">${esc(t.assetClass)}</span></td>
           <td>${fmtNum(Number(t.quantity), Number(t.quantity) % 1 === 0 ? 0 : 4)}</td>
@@ -207,12 +208,13 @@
       tbody.innerHTML = '<tr><td colspan="9" style="padding:24px;color:#8b9bb4;">Nenhum provento registrado ainda.</td></tr>';
       return;
     }
+    const DIV_LABELS = { dividendo: 'Dividendo', jcp: 'JCP', rendimento: 'Rendimento', restituicao: 'Restituição' };
     tbody.innerHTML = list.map(d => `
       <tr>
         <td>${esc(d.payDate)}</td>
         <td class="td-ticker"><strong>${esc(d.ticker)}</strong></td>
         <td><span class="pf-class-badge ${esc(d.assetClass)}">${esc(d.assetClass)}</span></td>
-        <td>${esc(d.type)}</td>
+        <td>${esc(DIV_LABELS[d.type] || d.type)}</td>
         <td>${d.quantity ? fmtNum(Number(d.quantity), 0) : '—'}</td>
         <td class="pf-money">${d.unitValue ? fmtMoney(Number(d.unitValue)) : '—'}</td>
         <td class="pf-money txt-green"><strong>${fmtMoney(Number(d.netValue))}</strong></td>
@@ -615,28 +617,70 @@
       toast('Metas salvas e rebalanceamento calculado!');
     });
 
-    // B3 Importer
-    el('pfB3FileInput').addEventListener('change', (e) => {
-      const file = e.target.files[0];
+    // B3 Importer (click + real drag-and-drop)
+    const setSelectedB3File = (file) => {
       pfState.pendingB3File = file || null;
       el('pfSelectedFileName').textContent = file ? `${file.name} (${(file.size / 1024).toFixed(1)} KB)` : 'Nenhum arquivo selecionado';
       el('pfBtnConfirmB3').disabled = true;
       el('pfImportResult').classList.add('hidden');
-    });
+    };
+    el('pfB3FileInput').addEventListener('change', (e) => setSelectedB3File(e.target.files[0]));
+    const dropzone = el('pfDropzone');
+    if (dropzone) {
+      dropzone.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        dropzone.style.borderColor = '#38bdf8';
+      });
+      dropzone.addEventListener('dragleave', () => {
+        dropzone.style.borderColor = '';
+      });
+      dropzone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        dropzone.style.borderColor = '';
+        const f = e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files[0] : null;
+        if (f) setSelectedB3File(f);
+      });
+    }
 
     const uploadB3 = async (preview) => {
       if (!pfState.pendingB3File) { toast('Selecione um arquivo .xlsx ou .csv da B3 primeiro.'); return; }
+      const box = el('pfImportResult');
+      box.classList.remove('hidden');
+      box.innerHTML = '<span class="muted-note">Lendo planilha...</span>';
       const fd = new FormData();
       fd.append('file', pfState.pendingB3File);
       fd.append('preview', preview ? 'true' : 'false');
-      const resp = await fetch('/api/portfolio/import-b3', { method: 'POST', body: fd });
-      const res = await resp.json();
-      const box = el('pfImportResult');
-      box.classList.remove('hidden');
+      fd.append('skip_liquidacao', el('pfB3SkipLiq') && el('pfB3SkipLiq').checked ? 'true' : 'false');
+      let resp;
+      let res = {};
+      try {
+        resp = await fetch('/api/portfolio/import-b3', { method: 'POST', body: fd });
+        res = await resp.json().catch(() => ({}));
+      } catch (err) {
+        box.innerHTML = `<div class="txt-red"><strong>Erro de conexão ao enviar arquivo:</strong> ${esc(err.message)}</div>`;
+        el('pfBtnConfirmB3').disabled = true;
+        return;
+      }
+      if (!resp.ok || res.ok === false) {
+        box.innerHTML = `<div class="txt-red"><strong>Erro na importação:</strong> ${esc(res.detail || res.error || ('HTTP ' + resp.status))}</div>`;
+        el('pfBtnConfirmB3').disabled = true;
+        return;
+      }
+      const fmtTitle = res.formatLabel || res.formatDetected || 'Desconhecido';
+      const liqInfo = res.liquidacaoSkipped > 0 ? ` | Liquidações ignoradas: <strong>${res.liquidacaoSkipped}</strong>` : '';
+      const txSample = (res.sampleTransactions || []).slice(0, 5);
+      const divSample = (res.sampleDividends || []).slice(0, 5);
+      const previewTxHtml = preview && txSample.length
+        ? `<div style="margin-top:8px;font-size:12px;"><strong>Amostra de lançamentos:</strong><ul style="margin:4px 0 0 18px;padding:0;">${txSample.map(t => `<li>${esc(t.date)} • ${esc(t.operation)} • <strong>${esc(t.ticker)}</strong> <span class="pf-class-badge ${esc(t.assetClass)}">${esc(t.assetClass)}</span> • ${fmtNum(Number(t.quantity), Number(t.quantity) % 1 === 0 ? 0 : 4)} × ${fmtMoney(Number(t.unitPrice))}</li>`).join('')}</ul></div>`
+        : '';
+      const previewDivHtml = preview && divSample.length
+        ? `<div style="margin-top:8px;font-size:12px;"><strong>Amostra de proventos:</strong><ul style="margin:4px 0 0 18px;padding:0;">${divSample.map(d => `<li>${esc(d.payDate)} • ${esc(d.type)} • <strong>${esc(d.ticker)}</strong> <span class="pf-class-badge ${esc(d.assetClass)}">${esc(d.assetClass)}</span> • ${fmtMoney(Number(d.netValue))}</li>`).join('')}</ul></div>`
+        : '';
       box.innerHTML = `
-        <strong>${preview ? 'Pré-visualização' : 'Importação Concluída'}:</strong> formato <code>${esc(res.formatDetected)}</code><br/>
-        • Lançamentos novos: <strong>${res.txCount}</strong> | Proventos novos: <strong>${res.divCount}</strong> | Duplicados ignorados: <strong>${res.duplicatesSkipped}</strong>
+        <strong>${preview ? 'Pré-visualização' : 'Importação Concluída'}:</strong> <span>${esc(fmtTitle)}</span> <code>(${esc(res.formatDetected)})</code><br/>
+        • Linhas lidas: <strong>${res.totalRowsRead ?? 0}</strong> | Lançamentos novos: <strong>${res.txCount}</strong> | Proventos novos: <strong>${res.divCount}</strong> | Duplicados ignorados: <strong>${res.duplicatesSkipped}</strong>${liqInfo}
         ${res.warnings && res.warnings.length ? `<div class="txt-amber" style="margin-top:6px;">Avisos: ${esc(res.warnings.slice(0, 3).join(' | '))}</div>` : ''}
+        ${previewTxHtml}${previewDivHtml}
       `;
       el('pfBtnConfirmB3').disabled = !preview || (res.txCount + res.divCount === 0);
       if (!preview) {

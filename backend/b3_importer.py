@@ -6,6 +6,7 @@ import io
 import re
 import unicodedata
 import uuid
+import warnings
 from datetime import date, datetime
 from typing import Any
 
@@ -20,6 +21,8 @@ KNOWN_ETFS = {
     "WRLD11", "ACWI11", "BRAX11", "PIBB11", "ECOO11", "GOVE11", "FIND11", "MATB11",
     "USAL11", "USTK11", "EURP11", "ASIA11", "XINA11", "CHIP11", "GENB11", "LFTS11",
     "LFTB11", "DEBB11", "BDEF11", "IDIV11",
+    "ABTC11", "GPOS11", "BITH11", "DIVD11", "AUPO11", "NTNS11", "IMBB11", "SPXR11",
+    "SOLH11",
 }
 
 FIXED_INCOME_RE = re.compile(
@@ -28,6 +31,14 @@ FIXED_INCOME_RE = re.compile(
 )
 
 CRYPTO_RE = re.compile(r"\b(BTC|BITCOIN|ETH|ETHEREUM|SOL|SOLANA|USDT|USDC|XRP|ADA|DOT)\b", re.IGNORECASE)
+
+FORMAT_LABELS = {
+    "b3_negociacao": "Extrato de Negociação B3 (Compras e Vendas)",
+    "b3_movimentacao": "Extrato de Movimentação B3 (Proventos, Liquidações, Tesouro e Eventos)",
+    "generic": "Planilha Genérica (.xlsx / .csv)",
+    "empty": "Arquivo vazio",
+    "unknown": "Formato não reconhecido",
+}
 
 
 def _norm_header(val: Any) -> str:
@@ -74,31 +85,75 @@ def _clean_ticker(raw: str, strip_fractional: bool = True) -> str:
     return s
 
 
+def _infer_fixed_income_fields(name_or_ticker: str) -> dict[str, Any]:
+    s = str(name_or_ticker or "").strip()
+    norm = _norm_header(s).upper()
+    yr_m = re.search(r"\b(20\d{2})\b", norm)
+    yr = yr_m.group(1) if yr_m else ""
+
+    if "IPCA" in norm:
+        indexer = "IPCA"
+        rate = 6.0
+        maturity = f"{yr}-05-15" if yr else ""
+    elif "PREFIXADO" in norm or "PRE-FIXADO" in norm or "PRE FIXADO" in norm:
+        indexer = "PREFIXADO"
+        rate = 12.0
+        maturity = f"{yr}-01-01" if yr else ""
+    elif "SELIC" in norm:
+        indexer = "SELIC"
+        rate = 0.05
+        maturity = f"{yr}-03-01" if yr else ""
+    else:
+        indexer = "CDI"
+        rate = 100.0
+        maturity = ""
+
+    is_exempt = bool(re.search(r"\b(LCI|LCA|CRI|CRA|LCD|POUPANCA|POUPANÇA)\b", s, re.IGNORECASE))
+    return {
+        "indexer": indexer,
+        "rate": rate,
+        "maturityDate": maturity,
+        "isTaxExempt": is_exempt,
+    }
+
+
 def classify_asset_class(
     ticker: str,
     raw_name: str = "",
     fii_tickers: set[str] | None = None,
     stock_tickers: set[str] | None = None,
+    etf_tickers: set[str] | None = None,
+    brapi_names: dict[str, str] | None = None,
 ) -> str:
     tk = ticker.strip().upper()
-    combined = f"{tk} {raw_name or ''}".upper()
-    if FIXED_INCOME_RE.search(combined):
+    br_name = (brapi_names or {}).get(tk, "")
+    combined_raw = f"{tk} {raw_name or ''} {br_name}"
+    combined_norm = _norm_header(combined_raw)
+
+    if FIXED_INCOME_RE.search(combined_raw):
         return "renda_fixa"
     if CRYPTO_RE.search(tk) and not re.match(r"^[A-Z]{4}\d{1,2}$", tk):
         return "cripto"
-    if tk in KNOWN_ETFS or "ETF" in combined or "ISHARES" in combined or "INDEX" in combined:
+    if (
+        tk in KNOWN_ETFS
+        or (etf_tickers and tk in etf_tickers)
+        or re.search(r"\b(etf|ishares|index|fundo de indice|classe de indice)\b", combined_norm)
+    ):
         return "etf"
-    if fii_tickers and tk in fii_tickers:
+    if (
+        (fii_tickers and tk in fii_tickers)
+        or re.search(
+            r"\b(fii|fiagro|fi-infra|fundo imob|fdo inv imob|fundo de investimento imobiliario|imobiliario)\b",
+            combined_norm,
+        )
+    ):
         return "fii"
     if stock_tickers and tk in stock_tickers:
         return "acao"
-    if re.search(r"\b(FII|FIAGRO|FI-INFRA|FUNDO IMOB|FDO INV IMOB)\b", combined):
-        return "fii"
     if re.match(r"^[A-Z]{4}(32|33|34|35|39)$", tk):
         return "bdr"
     if tk.endswith("11"):
-        # Default *11 unknown ticker with FII cues -> fii, otherwise acao (Units)
-        if re.search(r"IMOB|LOG|SHOP|RECEB|REND|CRI|TITULO", combined):
+        if re.search(r"imob|log|shop|receb|rend|cri|titulo|real estate", combined_norm):
             return "fii"
         return "acao"
     return "acao"
@@ -107,47 +162,6 @@ def classify_asset_class(
 def _make_import_hash(*parts: Any) -> str:
     raw = "|".join(str(p if p is not None else "").strip().upper() for p in parts)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
-
-
-def _load_rows_from_bytes(file_bytes: bytes, filename: str) -> list[list[Any]]:
-    ext = (filename or "").lower().rsplit(".", 1)[-1] if "." in (filename or "") else ""
-    if ext in ("xlsx", "xlsm"):
-        wb = load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
-        ws = wb.active
-        rows = [list(r) for r in ws.iter_rows(values_only=True)]
-        wb.close()
-        return rows
-
-    # CSV fallback: try utf-8-sig then latin-1
-    text = ""
-    for enc in ("utf-8-sig", "utf-8", "latin-1"):
-        try:
-            text = file_bytes.decode(enc)
-            break
-        except UnicodeDecodeError:
-            continue
-    if not text.strip():
-        return []
-    sample = text[:4096]
-    try:
-        dialect = csv.Sniffer().sniff(sample, delimiters=";,\t")
-        delim = dialect.delimiter
-    except csv.Error:
-        delim = ";" if sample.count(";") >= sample.count(",") else ","
-    reader = csv.reader(io.StringIO(text), delimiter=delim)
-    return [row for row in reader]
-
-
-def _find_col(headers: list[str], candidates: list[str]) -> int | None:
-    for cand in candidates:
-        for i, h in enumerate(headers):
-            if h == cand:
-                return i
-    for cand in candidates:
-        for i, h in enumerate(headers):
-            if cand in h:
-                return i
-    return None
 
 
 def _detect_format_and_header(rows: list[list[Any]]) -> tuple[str, int, list[str]]:
@@ -167,6 +181,78 @@ def _detect_format_and_header(rows: list[list[Any]]) -> tuple[str, int, list[str
     return "unknown", 0, [_norm_header(c) for c in rows[0]] if rows else []
 
 
+def _load_best_sheet_rows(file_bytes: bytes, filename: str) -> tuple[list[list[Any]], str, int, list[str]]:
+    ext = (filename or "").lower().rsplit(".", 1)[-1] if "." in (filename or "") else ""
+    if ext in ("xlsx", "xlsm"):
+        # IMPORTANT: B3 official exports often omit/corrupt the <dimension> tag (e.g. A1:A1).
+        # Using read_only=False forces openpyxl to parse all actual worksheet cells.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=UserWarning, module="openpyxl")
+            wb = load_workbook(io.BytesIO(file_bytes), read_only=False, data_only=True)
+        try:
+            active_rows: list[list[Any]] = []
+            generic_candidate: tuple[list[list[Any]], str, int, list[str]] | None = None
+            for ws in wb.worksheets:
+                rows = [list(r) for r in ws.iter_rows(values_only=True)]
+                if ws is wb.active:
+                    active_rows = rows
+                if not rows:
+                    continue
+                fmt, hdr_idx, headers = _detect_format_and_header(rows)
+                if fmt in ("b3_negociacao", "b3_movimentacao"):
+                    return rows, fmt, hdr_idx, headers
+                if fmt == "generic" and generic_candidate is None:
+                    generic_candidate = (rows, fmt, hdr_idx, headers)
+            if generic_candidate is not None:
+                return generic_candidate
+            if not active_rows:
+                return [], "empty", 0, []
+            fmt, hdr_idx, headers = _detect_format_and_header(active_rows)
+            return active_rows, fmt, hdr_idx, headers
+        finally:
+            wb.close()
+
+    # CSV fallback: try utf-8-sig, utf-8, then latin-1
+    text = ""
+    for enc in ("utf-8-sig", "utf-8", "latin-1"):
+        try:
+            text = file_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if not text.strip():
+        return [], "empty", 0, []
+    sample = text[:4096]
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=";,\t")
+        delim = dialect.delimiter
+    except csv.Error:
+        delim = ";" if sample.count(";") >= sample.count(",") else ","
+    reader = csv.reader(io.StringIO(text), delimiter=delim)
+    rows = [row for row in reader]
+    if not rows:
+        return [], "empty", 0, []
+    fmt, hdr_idx, headers = _detect_format_and_header(rows)
+    return rows, fmt, hdr_idx, headers
+
+
+def _load_rows_from_bytes(file_bytes: bytes, filename: str) -> list[list[Any]]:
+    rows, _, _, _ = _load_best_sheet_rows(file_bytes, filename)
+    return rows
+
+
+def _find_col(headers: list[str], candidates: list[str]) -> int | None:
+    for cand in candidates:
+        for i, h in enumerate(headers):
+            if h == cand:
+                return i
+    for cand in candidates:
+        for i, h in enumerate(headers):
+            if cand in h:
+                return i
+    return None
+
+
 def _cell(row: list[Any], idx: int | None) -> Any:
     if idx is None or idx >= len(row):
         return None
@@ -180,28 +266,35 @@ def parse_b3_file(
     existing_div_hashes: set[str] | None = None,
     fii_tickers: set[str] | None = None,
     stock_tickers: set[str] | None = None,
+    etf_tickers: set[str] | None = None,
+    brapi_names: dict[str, str] | None = None,
+    skip_liquidacao: bool = False,
 ) -> dict[str, Any]:
     tx_hashes = set(existing_tx_hashes or set())
     div_hashes = set(existing_div_hashes or set())
 
-    rows = _load_rows_from_bytes(file_bytes, filename)
+    rows, fmt, hdr_idx, headers = _load_best_sheet_rows(file_bytes, filename)
     if not rows:
         return {
             "formatDetected": "empty",
+            "formatLabel": FORMAT_LABELS["empty"],
             "transactions": [],
             "dividends": [],
             "duplicatesSkipped": 0,
+            "liquidacaoSkipped": 0,
             "warnings": ["Arquivo vazio ou ilegível."],
             "totalRowsRead": 0,
         }
 
-    fmt, hdr_idx, headers = _detect_format_and_header(rows)
     data_rows = rows[hdr_idx + 1 :]
     transactions: list[dict[str, Any]] = []
     dividends: list[dict[str, Any]] = []
-    warnings: list[str] = []
+    warnings_list: list[str] = []
     duplicates_skipped = 0
+    liquidacao_skipped = 0
     total_read = 0
+    file_tx_occ: dict[str, int] = {}
+    file_div_occ: dict[str, int] = {}
 
     if fmt == "b3_negociacao":
         i_date = _find_col(headers, ["data do negocio", "data"])
@@ -228,15 +321,24 @@ def parse_b3_file(
             broker = str(_cell(row, i_inst) or "").strip()
 
             if not iso_dt or not tk or not qty or qty <= 0 or price is None or price < 0:
-                warnings.append(f"Linha ignorada (dados incompletos): {tk or '?'} {iso_dt or '?'}")
+                warnings_list.append(f"Linha ignorada (dados incompletos): {tk or '?'} {iso_dt or '?'}")
                 continue
 
-            h = _make_import_hash("b3_neg", iso_dt, op, tk, round(qty, 6), round(price, 4), broker)
+            base_key = f"b3_neg|{iso_dt}|{op}|{tk}|{round(qty, 6)}|{round(price, 4)}|{broker}"
+            occ = file_tx_occ.get(base_key, 0)
+            file_tx_occ[base_key] = occ + 1
+            h = _make_import_hash(base_key, occ)
             if h in tx_hashes:
                 duplicates_skipped += 1
                 continue
             tx_hashes.add(h)
-            asset_class = classify_asset_class(tk, fii_tickers=fii_tickers, stock_tickers=stock_tickers)
+            asset_class = classify_asset_class(
+                tk,
+                fii_tickers=fii_tickers,
+                stock_tickers=stock_tickers,
+                etf_tickers=etf_tickers,
+                brapi_names=brapi_names,
+            )
             transactions.append(
                 {
                     "id": str(uuid.uuid4()),
@@ -244,14 +346,15 @@ def parse_b3_file(
                     "operation": op,
                     "assetClass": asset_class,
                     "ticker": tk,
-                    "name": tk,
+                    "name": (brapi_names or {}).get(tk) or tk,
                     "quantity": round(qty, 8),
                     "unitPrice": round(price, 6),
                     "fees": 0.0,
                     "broker": broker,
                     "sector": "",
-                    "notes": f"Importado B3 ({filename})",
+                    "notes": f"Importado B3 Negociação ({filename})",
                     "source": "b3_import",
+                    "b3Origin": "b3_negociacao",
                     "importHash": h,
                 }
             )
@@ -284,10 +387,17 @@ def parse_b3_file(
             if not iso_dt or not tk:
                 continue
 
-            asset_class = classify_asset_class(tk, raw_name=prod_raw, fii_tickers=fii_tickers, stock_tickers=stock_tickers)
+            asset_class = classify_asset_class(
+                tk,
+                raw_name=prod_raw,
+                fii_tickers=fii_tickers,
+                stock_tickers=stock_tickers,
+                etf_tickers=etf_tickers,
+                brapi_names=brapi_names,
+            )
 
-            # Proventos (Dividendo / JCP / Rendimento)
-            if any(k in mov_norm for k in ("dividendo", "juros sobre capital", "jcp", "rendimento")):
+            # Proventos (Dividendo / JCP / Rendimento / Restituição de Capital)
+            if any(k in mov_norm for k in ("dividendo", "juros sobre capital", "jcp", "rendimento", "restituicao de capital")):
                 net_val = val if (val is not None and val > 0) else ((qty * price) if (qty and price) else None)
                 if not net_val or net_val <= 0:
                     continue
@@ -295,9 +405,14 @@ def parse_b3_file(
                     div_type = "jcp"
                 elif "rendimento" in mov_norm:
                     div_type = "rendimento"
+                elif "restituicao de capital" in mov_norm:
+                    div_type = "restituicao"
                 else:
                     div_type = "dividendo"
-                h = _make_import_hash("b3_div", iso_dt, div_type, tk, round(net_val, 2), broker)
+                base_key = f"b3_div|{iso_dt}|{div_type}|{tk}|{round(net_val, 2)}|{broker}"
+                occ = file_div_occ.get(base_key, 0)
+                file_div_occ[base_key] = occ + 1
+                h = _make_import_hash(base_key, occ)
                 if h in div_hashes:
                     duplicates_skipped += 1
                     continue
@@ -318,48 +433,74 @@ def parse_b3_file(
                 )
                 continue
 
-            # Eventos societários / liquidação
+            # Eventos societários / liquidação / Tesouro Direto
             op: str | None = None
+            is_liquidacao = False
             if "bonificacao" in mov_norm:
                 op = "bonificacao"
+            elif "incorporacao" in mov_norm and "credito" in io_dir:
+                op = "bonificacao"
+            elif "fracao em ativos" in mov_norm and "debito" in io_dir:
+                op = "fracao"
             elif "desdobro" in mov_norm or "desdobramento" in mov_norm:
                 op = "desdobramento"
             elif "grupamento" in mov_norm:
                 op = "grupamento"
-            elif "compra" in mov_norm or ("liquidacao" in mov_norm and "credito" in io_dir):
+            elif "liquidacao" in mov_norm:
+                is_liquidacao = True
+                if "credito" in io_dir:
+                    op = "compra"
+                elif "debito" in io_dir:
+                    op = "venda"
+            elif "compra" in mov_norm:
                 op = "compra"
-            elif "venda" in mov_norm or ("liquidacao" in mov_norm and "debito" in io_dir):
+            elif "venda" in mov_norm or "resgate" in mov_norm:
                 op = "venda"
 
             if not op or not qty or qty <= 0:
                 continue
+
+            if is_liquidacao and skip_liquidacao:
+                liquidacao_skipped += 1
+                continue
+
             unit_p = price if (price is not None and price >= 0) else ((val / qty) if (val and qty > 0) else 0.0)
             if op in ("compra", "venda") and unit_p <= 0:
                 continue
 
-            h = _make_import_hash("b3_mov", iso_dt, op, tk, round(qty, 6), round(unit_p, 4), broker)
+            base_key = f"b3_mov|{iso_dt}|{op}|{tk}|{round(qty, 6)}|{round(unit_p, 4)}|{broker}"
+            occ = file_tx_occ.get(base_key, 0)
+            file_tx_occ[base_key] = occ + 1
+            h = _make_import_hash(base_key, occ)
             if h in tx_hashes:
                 duplicates_skipped += 1
                 continue
             tx_hashes.add(h)
-            transactions.append(
-                {
-                    "id": str(uuid.uuid4()),
-                    "date": iso_dt,
-                    "operation": op,
-                    "assetClass": asset_class,
-                    "ticker": tk,
-                    "name": prod_raw,
-                    "quantity": round(qty, 8),
-                    "unitPrice": round(unit_p, 6),
-                    "fees": 0.0,
-                    "broker": broker,
-                    "sector": "",
-                    "notes": f"Importado B3 Mov. ({mov_raw})",
-                    "source": "b3_import",
-                    "importHash": h,
-                }
+            note = (
+                f"Importado B3 Mov. (Incorporação: {mov_raw})"
+                if "incorporacao" in mov_norm
+                else f"Importado B3 Mov. ({mov_raw})"
             )
+            tx: dict[str, Any] = {
+                "id": str(uuid.uuid4()),
+                "date": iso_dt,
+                "operation": op,
+                "assetClass": asset_class,
+                "ticker": tk,
+                "name": prod_raw,
+                "quantity": round(qty, 8),
+                "unitPrice": round(unit_p, 6),
+                "fees": 0.0,
+                "broker": broker,
+                "sector": "",
+                "notes": note,
+                "source": "b3_import",
+                "b3Origin": "b3_movimentacao",
+                "importHash": h,
+            }
+            if asset_class == "renda_fixa":
+                tx.update(_infer_fixed_income_fields(prod_raw or tk))
+            transactions.append(tx)
 
     elif fmt == "generic":
         i_date = _find_col(headers, ["data", "date", "data operacao", "data do negocio"])
@@ -411,9 +552,19 @@ def parse_b3_file(
             elif "acao" in cls_raw or "acoes" in cls_raw:
                 asset_class = "acao"
             else:
-                asset_class = classify_asset_class(tk, raw_name=tk_raw, fii_tickers=fii_tickers, stock_tickers=stock_tickers)
+                asset_class = classify_asset_class(
+                    tk,
+                    raw_name=tk_raw,
+                    fii_tickers=fii_tickers,
+                    stock_tickers=stock_tickers,
+                    etf_tickers=etf_tickers,
+                    brapi_names=brapi_names,
+                )
 
-            h = _make_import_hash("gen", iso_dt, op, asset_class, tk, round(qty, 6), round(price, 4), broker)
+            base_key = f"gen|{iso_dt}|{op}|{asset_class}|{tk}|{round(qty, 6)}|{round(price, 4)}|{broker}"
+            occ = file_tx_occ.get(base_key, 0)
+            file_tx_occ[base_key] = occ + 1
+            h = _make_import_hash(base_key, occ)
             if h in tx_hashes:
                 duplicates_skipped += 1
                 continue
@@ -435,21 +586,24 @@ def parse_b3_file(
                 "importHash": h,
             }
             if asset_class == "renda_fixa":
-                tx["indexer"] = str(_cell(row, i_idx) or "CDI").strip().upper()
-                tx["rate"] = parse_pt_number(_cell(row, i_rate)) or 100.0
-                tx["maturityDate"] = _parse_date_iso(_cell(row, i_mat)) or ""
-                tx["isTaxExempt"] = bool(re.search(r"\b(LCI|LCA|CRI|CRA|LCD|POUPANCA)\b", tk, re.IGNORECASE))
+                inferred = _infer_fixed_income_fields(tk_raw or tk)
+                tx["indexer"] = str(_cell(row, i_idx) or inferred["indexer"]).strip().upper()
+                tx["rate"] = parse_pt_number(_cell(row, i_rate)) or inferred["rate"]
+                tx["maturityDate"] = _parse_date_iso(_cell(row, i_mat)) or inferred["maturityDate"]
+                tx["isTaxExempt"] = inferred["isTaxExempt"]
             transactions.append(tx)
     else:
-        warnings.append(
+        warnings_list.append(
             "Formato não reconhecido. Envie uma planilha oficial da B3 ('Negociação' ou 'Movimentação' .xlsx/.csv) ou CSV com colunas Data, Ticker, Operação, Quantidade e Preço."
         )
 
     return {
         "formatDetected": fmt,
+        "formatLabel": FORMAT_LABELS.get(fmt, FORMAT_LABELS["unknown"]),
         "transactions": transactions,
         "dividends": dividends,
         "duplicatesSkipped": duplicates_skipped,
-        "warnings": warnings[:25],
+        "liquidacaoSkipped": liquidacao_skipped,
+        "warnings": warnings_list[:25],
         "totalRowsRead": total_read,
     }

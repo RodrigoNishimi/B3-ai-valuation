@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 from bs4 import BeautifulSoup
 
+from backend.b3_importer import KNOWN_ETFS, _norm_header
 from backend.market_data import BRT, create_async_client, get_bcb_selic
 from backend.storage import ensure_directory, read_json_file, write_json_file
 from backend.valuation import (
@@ -167,7 +168,13 @@ async def get_brapi_multi_catalog(root_dir: str | Path, force_refresh: bool = Fa
         if age_hours < 12.0:
             cached = read_json_file(cache_path)
             if isinstance(cached, dict) and len(cached) > 50:
-                return cached
+                # Auto-heal legacy cache poisoned by the old "INVEST" ETF keyword bug
+                poisoned = (
+                    (cached.get("MXRF11") or {}).get("assetClass") == "etf"
+                    or (cached.get("BTLG11") or {}).get("assetClass") == "etf"
+                )
+                if not poisoned:
+                    return cached
 
     catalog: dict[str, dict[str, Any]] = {}
     try:
@@ -186,11 +193,14 @@ async def get_brapi_multi_catalog(root_dir: str | Path, force_refresh: bool = Fa
                 if not tk:
                     continue
                 name = str(st.get("name") or tk).strip()
-                upper_n = name.upper()
+                norm_n = _norm_header(name)
                 if typ == "bdr":
                     ac = "bdr"
                     sector = str(st.get("sector") or "Internacional / BDR")
-                elif any(k in upper_n for k in ("ETF", "ISHARES", "INDEX", "TREND", "INVEST", "BOVA", "IVVB", "SMAL", "HASH", "QBTC", "WRLD")):
+                elif tk in KNOWN_ETFS or any(
+                    k in norm_n
+                    for k in ("fundo de indice", "classe de indice", "etf", "ishares", "index", "bova", "ivvb", "smal", "hash", "qbtc", "wrld")
+                ):
                     ac = "etf"
                     sector = "ETFs"
                 else:
@@ -628,6 +638,11 @@ def compute_holdings_from_ledger(
             elif op == "bonificacao":
                 qty += tx_q
                 cost += tx_q * tx_p
+            elif op == "fracao":
+                qty = max(0.0, qty - tx_q)
+                if qty < 1e-8:
+                    qty = 0.0
+                    cost = 0.0
             elif op in ("desdobramento", "grupamento"):
                 # quantity stores ratio/factor (e.g. 2.0 for 2:1 split, 0.1 for 10:1 reverse split)
                 if tx_q > 0 and qty > 0:
@@ -722,7 +737,7 @@ def _qty_held_on_date(tx_list: list[dict[str, Any]], target_date: date) -> float
         q = float(parse_pt_number(tx.get("quantity")) or 0.0)
         if op in ("compra", "aplicacao", "bonificacao"):
             qty += q
-        elif op in ("venda", "resgate"):
+        elif op in ("venda", "resgate", "fracao"):
             qty = max(0.0, qty - q)
         elif op in ("desdobramento", "grupamento") and q > 0:
             qty *= q

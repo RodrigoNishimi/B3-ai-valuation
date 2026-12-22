@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import io
+import re
+import zipfile
 from datetime import date
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -352,3 +354,149 @@ def test_portfolio_fastapi_crud_import_lock_and_export(tmp_path: Path, monkeypat
     good = client.post("/api/portfolio/vault/unlock", json={"password": "MinhaSenhaSegura!"})
     assert good.status_code == 200
     assert client.get("/api/portfolio/dashboard").status_code == 200
+
+
+def _corrupt_xlsx_dimension_to_a1(xlsx_bytes: bytes) -> bytes:
+    """Simulates B3 official exports where worksheet <dimension ref='A1:A1'/> is broken."""
+    src = zipfile.ZipFile(io.BytesIO(xlsx_bytes), "r")
+    dst_buf = io.BytesIO()
+    with zipfile.ZipFile(dst_buf, "w", zipfile.ZIP_DEFLATED) as dst:
+        for item in src.infolist():
+            data = src.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                xml = data.decode("utf-8")
+                xml = re.sub(r'<dimension\s+ref="[^"]*"\s*/>', '<dimension ref="A1:A1"/>', xml)
+                data = xml.encode("utf-8")
+            dst.writestr(item, data)
+    src.close()
+    return dst_buf.getvalue()
+
+
+def test_b3_importer_corrupted_dimension_a1_negociacao_and_movimentacao() -> None:
+    neg_raw = _make_xlsx_bytes(
+        ["Data do Negócio", "Tipo de Movimentação", "Mercado", "Prazo/Vencimento", "Instituição", "Código de Negociação", "Quantidade", "Preço", "Valor"],
+        [
+            ["30/11/2026", "Compra", "Mercado à Vista", "-", "INTER DTVM", "ABTC11", 10, 103.54, 1035.40],
+            ["23/11/2026", "Compra", "Renda Fixa", "-", "INTER DTVM", "GPOS11", 2, 25.29, 50.58],
+            ["14/12/2026", "Compra", "Mercado Fracionário", "-", "INTER DTVM", "PSSA3F", 8, 41.27, 330.16],
+        ],
+    )
+    neg_corrupt = _corrupt_xlsx_dimension_to_a1(neg_raw)
+    res_neg = parse_b3_file(neg_corrupt, "negociacao.xlsx", stock_tickers={"PSSA3"})
+    assert res_neg["formatDetected"] == "b3_negociacao"
+    assert len(res_neg["transactions"]) == 3
+    cls_map = {t["ticker"]: t["assetClass"] for t in res_neg["transactions"]}
+    assert cls_map == {"ABTC11": "etf", "GPOS11": "etf", "PSSA3": "acao"}
+
+    mov_raw = _make_xlsx_bytes(
+        ["Entrada/Saída", "Data", "Movimentação", "Produto", "Instituição", "Quantidade", "Preço unitário", "Valor da Operação"],
+        [
+            ["Credito", "16/12/2026", "Transferência - Liquidação", "PSSA3 - PORTO SEGURO S/A", "INTER DTVM", 8, 41.27, 330.16],
+            ["Credito", "21/12/2026", "Dividendo", "PETR4 - PETROBRAS", "INTER DTVM", 154, 0.472, 72.62],
+            ["Credito", "21/12/2026", "Juros Sobre Capital Próprio", "PETR4 - PETROBRAS", "INTER DTVM", 154, 0.203, 25.73],
+            ["Credito", "14/12/2026", "Rendimento", "MXRF11 - MAXI RENDA FII", "INTER DTVM", 305, 0.095, 28.97],
+            ["Credito", "14/07/2026", "Restituição de Capital", "VIVT3 - TELEFONICA BRASIL", "INTER DTVM", 9, 1.252, 11.26],
+            ["Credito", "04/11/2026", "Compra", "Tesouro IPCA+ 2032", "INTER DTVM", 0.26, 3062.14, 796.16],
+            ["Credito", "02/09/2022", "Compra", "Tesouro Prefixado 2025", "ITAU CV", 6.5, 770.27, 5006.76],
+            ["Debito", "02/01/2025", "Resgate", "Tesouro Prefixado 2025", "ITAU CV", 6.5, 1000.00, 6500.00],
+            ["Credito", "29/12/2025", "Bonificação em Ativos", "ITUB4 - ITAU UNIBANCO", "INTER DTVM", 0.99, "-", "-"],
+            ["Debito", "03/02/2026", "Fração em Ativos", "ITUB4 - ITAU UNIBANCO", "INTER DTVM", 0.99, "-", "-"],
+            ["Credito", "16/12/2026", "Incorporação", "HGLG11 - PATRIA LOG FII", "INTER DTVM", 5.12, "-", "-"],
+            ["Debito", "21/12/2026", "Fração em Ativos", "HGLG11 - PATRIA LOG FII", "INTER DTVM", 0.12, "-", "-"],
+        ],
+    )
+    mov_corrupt = _corrupt_xlsx_dimension_to_a1(mov_raw)
+    res_mov = parse_b3_file(mov_corrupt, "movimentacao.xlsx", fii_tickers={"MXRF11", "HGLG11"}, stock_tickers={"PSSA3", "PETR4", "VIVT3", "ITUB4"})
+    assert res_mov["formatDetected"] == "b3_movimentacao"
+    assert len(res_mov["dividends"]) == 4
+    assert {d["type"] for d in res_mov["dividends"]} == {"dividendo", "jcp", "rendimento", "restituicao"}
+
+    # Check Tesouro Direto fields inferred & Resgate mapped to venda
+    rf_txs = [t for t in res_mov["transactions"] if t["assetClass"] == "renda_fixa"]
+    assert len(rf_txs) == 3
+    ipca_tx = next(t for t in rf_txs if "IPCA+" in t["ticker"])
+    assert ipca_tx["indexer"] == "IPCA"
+    assert ipca_tx["maturityDate"] == "2032-05-15"
+    resgate_tx = next(t for t in rf_txs if t["operation"] == "venda")
+    assert resgate_tx["ticker"] == "TESOURO PREFIXADO 2025"
+
+    # Check corporate event balances via ledger (ITUB4=0, HGLG11=5, Prefixado 2025 closed)
+    holdings = compute_holdings_from_ledger(
+        res_mov["transactions"],
+        res_mov["dividends"],
+        {},
+        {"selic": 13.75, "cdi": 13.65, "ipca12m": 4.5},
+    )
+    qty_by_tk = {h["ticker"]: h["quantity"] for h in holdings}
+    assert qty_by_tk.get("HGLG11") == pytest.approx(5.0)
+    assert "ITUB4" not in qty_by_tk
+    assert "TESOURO PREFIXADO 2025" not in qty_by_tk
+    assert "TESOURO IPCA+ 2032" in qty_by_tk
+
+
+def test_b3_same_day_identical_fills_and_reupload_dedup() -> None:
+    raw = _make_xlsx_bytes(
+        ["Data do Negócio", "Tipo de Movimentação", "Instituição", "Código de Negociação", "Quantidade", "Preço", "Valor"],
+        [
+            ["10/10/2026", "Compra", "XP", "PETR4F", 10, 35.00, 350.00],
+            ["10/10/2026", "Compra", "XP", "PETR4F", 10, 35.00, 350.00],
+        ],
+    )
+    first = parse_b3_file(raw, "neg.xlsx", stock_tickers={"PETR4"})
+    assert len(first["transactions"]) == 2
+    assert first["duplicatesSkipped"] == 0
+
+    hashes = {t["importHash"] for t in first["transactions"]}
+    second = parse_b3_file(raw, "neg.xlsx", existing_tx_hashes=hashes, stock_tickers={"PETR4"})
+    assert len(second["transactions"]) == 0
+    assert second["duplicatesSkipped"] == 2
+
+
+def test_b3_combined_negociacao_then_movimentacao_auto_skips_liquidacao(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(app_mod, "ROOT_DIR", tmp_path)
+    monkeypatch.setattr(app_mod, "CACHE_PATH", tmp_path / "data" / "stocks_cache.json")
+    monkeypatch.setattr(app_mod, "get_fii_catalog", AsyncMock(return_value={"MXRF11": {"ticker": "MXRF11", "name": "Maxi Renda", "price": 9.5}}))
+    monkeypatch.setattr(app_mod, "get_brapi_multi_catalog", AsyncMock(return_value={"ABTC11": {"ticker": "ABTC11", "name": "BTG Bitcoin ETF", "assetClass": "etf"}}))
+
+    client = TestClient(app_mod.app)
+    neg_bytes = _corrupt_xlsx_dimension_to_a1(
+        _make_xlsx_bytes(
+            ["Data do Negócio", "Tipo de Movimentação", "Instituição", "Código de Negociação", "Quantidade", "Preço", "Valor"],
+            [
+                ["02/12/2026", "Compra", "INTER", "PSSA3F", 10, 40.0, 400.0],
+                ["30/11/2026", "Compra", "INTER", "ABTC11", 5, 100.0, 500.0],
+            ],
+        )
+    )
+    r1 = client.post(
+        "/api/portfolio/import-b3",
+        files={"file": ("neg.xlsx", neg_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        data={"preview": "false"},
+    )
+    assert r1.status_code == 200
+    assert r1.json()["formatDetected"] == "b3_negociacao"
+    assert r1.json()["txCount"] == 2
+
+    mov_bytes = _corrupt_xlsx_dimension_to_a1(
+        _make_xlsx_bytes(
+            ["Entrada/Saída", "Data", "Movimentação", "Produto", "Instituição", "Quantidade", "Preço unitário", "Valor da Operação"],
+            [
+                ["Credito", "04/12/2026", "Transferência - Liquidação", "PSSA3 - PORTO SEGURO", "INTER", 10, 40.0, 400.0],
+                ["Credito", "14/12/2026", "Rendimento", "MXRF11 - MAXI RENDA FII", "INTER", 100, 0.10, 10.0],
+                ["Credito", "04/11/2026", "Compra", "Tesouro IPCA+ 2032", "INTER", 0.5, 3000.0, 1500.0],
+            ],
+        )
+    )
+    r2 = client.post(
+        "/api/portfolio/import-b3",
+        files={"file": ("mov.xlsx", mov_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        data={"preview": "false"},
+    )
+    assert r2.status_code == 200
+    j2 = r2.json()
+    assert j2["formatDetected"] == "b3_movimentacao"
+    assert j2["liquidacaoSkipped"] == 1
+    assert j2["txCount"] == 1  # Only Tesouro Direto kept!
+    assert j2["divCount"] == 1
+    assert any("Transferência - Liquidação" in w for w in j2["warnings"])
+

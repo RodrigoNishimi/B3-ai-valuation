@@ -930,6 +930,10 @@
                   <p>Arraste ou selecione o arquivo <code>.xlsx</code> / <code>.csv</code> da B3</p>
                   <span id="pfSelectedFileName" class="muted-note">Nenhum arquivo selecionado</span>
                 </div>
+                <label class="pf-check-row" style="display:flex;align-items:flex-start;gap:8px;margin-top:10px;font-size:12.5px;color:#cbd5e1;cursor:pointer;">
+                  <input type="checkbox" id="pfB3SkipLiq" style="margin-top:2px;" />
+                  <span>Na planilha <strong>Movimentação</strong>, importar somente proventos, Tesouro e eventos (ignorar compras/vendas para não duplicar com Negociação)</span>
+                </label>
                 <div class="pf-inline-actions" style="margin-top:10px;">
                   <button type="button" id="pfBtnPreviewB3" class="btn btn-secondary">Pré-visualizar Importação</button>
                   <button type="button" id="pfBtnConfirmB3" class="btn btn-primary" disabled>Confirmar Importação</button>
