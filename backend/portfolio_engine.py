@@ -226,15 +226,119 @@ async def get_brapi_multi_catalog(root_dir: str | Path, force_refresh: bool = Fa
     return catalog
 
 
+TESOURO_CSV_URL = (
+    "https://www.tesourotransparente.gov.br/ckan/dataset/"
+    "df56aa42-484a-4a59-8184-7676580c81e3/resource/"
+    "796d2059-14e9-44e3-80c9-2d9e30b405c1/download/precotaxatesourodireto.csv"
+)
+
+
+def _normalize_tesouro_key(name: str) -> str:
+    return _norm_header(name).upper()
+
+
+def _lookup_tesouro_bond(
+    tesouro_catalog: dict[str, dict[str, Any]],
+    ticker: str,
+    name: str = "",
+) -> dict[str, Any] | None:
+    if not tesouro_catalog:
+        return None
+    for cand in (ticker, name):
+        key = _normalize_tesouro_key(cand)
+        if key and key in tesouro_catalog:
+            return tesouro_catalog[key]
+    return None
+
+
+async def get_tesouro_direto_catalog(
+    root_dir: str | Path,
+    force_refresh: bool = False,
+) -> dict[str, dict[str, Any]]:
+    cache_path = Path(root_dir) / "data" / "tesouro_cache.json"
+    if not force_refresh and cache_path.exists():
+        age_hours = (time.time() - cache_path.stat().st_mtime) / 3600.0
+        if age_hours < 6.0:
+            cached = read_json_file(cache_path)
+            if isinstance(cached, dict) and len(cached) > 10:
+                return cached
+
+    catalog: dict[str, dict[str, Any]] = {}
+    try:
+        async with create_async_client(timeout=15.0) as client:
+            async with client.stream("GET", TESOURO_CSV_URL) as resp:
+                resp.raise_for_status()
+                line_count = 0
+                async for raw_line in resp.aiter_lines():
+                    line = raw_line.strip().lstrip("\ufeff")
+                    if not line:
+                        continue
+                    line_count += 1
+                    if line_count == 1:
+                        continue  # header
+                    parts = line.split(";")
+                    if len(parts) < 8:
+                        if line_count >= 650:
+                            break
+                        continue
+                    tipo, venc, dt_base, tx_c_s, tx_v_s, pu_c_s, pu_v_s, _pu_b_s = [p.strip() for p in parts[:8]]
+                    venc_parts = venc.split("/")
+                    if len(venc_parts) != 3:
+                        continue
+                    yr_str = venc_parts[2]
+                    iso_venc = f"{yr_str}-{venc_parts[1]}-{venc_parts[0]}"
+                    key = _normalize_tesouro_key(f"{tipo} {yr_str}")
+                    if key not in catalog:
+                        pu_v = parse_pt_number(pu_v_s)
+                        if pu_v is None or pu_v <= 0:
+                            continue
+                        pu_c = parse_pt_number(pu_c_s)
+                        tx_c = parse_pt_number(tx_c_s)
+                        tx_v = parse_pt_number(tx_v_s)
+                        entry = {
+                            "name": f"{tipo} {yr_str}",
+                            "tipo": tipo,
+                            "maturityDate": iso_venc,
+                            "maturityLabel": venc,
+                            "baseDate": dt_base,
+                            "puCompra": round(pu_c, 2) if pu_c is not None else None,
+                            "puVenda": round(pu_v, 2),
+                            "taxaCompra": round(tx_c, 2) if tx_c is not None else None,
+                            "taxaVenda": round(tx_v, 2) if tx_v is not None else None,
+                        }
+                        catalog[key] = entry
+                        # Aliases for Renda+ (yr - 19) and Educa+ (yr - 4)
+                        if yr_str.isdigit():
+                            yr_num = int(yr_str)
+                            tipo_norm = _norm_header(tipo)
+                            if "renda+" in tipo_norm and "aposentadoria" in tipo_norm:
+                                alias_k = _normalize_tesouro_key(f"{tipo} {yr_num - 19}")
+                                catalog.setdefault(alias_k, entry)
+                            elif "educa+" in tipo_norm:
+                                alias_k = _normalize_tesouro_key(f"{tipo} {yr_num - 4}")
+                                catalog.setdefault(alias_k, entry)
+                    if line_count >= 650:
+                        break
+        if catalog:
+            write_json_file(cache_path, catalog)
+    except Exception:
+        if cache_path.exists():
+            fallback = read_json_file(cache_path)
+            if isinstance(fallback, dict):
+                return fallback
+    return catalog
+
+
 async def search_assets(root_dir: str | Path, query: str, limit: int = 15) -> list[dict[str, Any]]:
     q = str(query or "").strip().upper()
     if not q:
         return []
 
     stocks_cache = read_json_file(Path(root_dir) / "data" / "stocks_cache.json") or {}
-    fii_cat, brapi_cat = await asyncio.gather(
+    fii_cat, brapi_cat, td_cat = await asyncio.gather(
         get_fii_catalog(root_dir),
         get_brapi_multi_catalog(root_dir),
+        get_tesouro_direto_catalog(root_dir),
     )
 
     seen: set[str] = set()
@@ -252,6 +356,27 @@ async def search_assets(root_dir: str | Path, query: str, limit: int = 15) -> li
         seen.add(key)
         rank = 0 if tk == q else (1 if tk.startswith(q) else 2)
         matches.append((rank, item))
+
+    # Active Tesouro Direto bonds with official PU
+    seen_td_names: set[str] = set()
+    for info in td_cat.values():
+        nm = str(info.get("name") or "")
+        if not nm or nm in seen_td_names:
+            continue
+        seen_td_names.add(nm)
+        tipo_norm = _norm_header(info.get("tipo") or "")
+        idx = "IPCA" if ("ipca" in tipo_norm or "renda+" in tipo_norm or "educa+" in tipo_norm) else ("SELIC" if "selic" in tipo_norm else "PREFIXADO")
+        _score_add(
+            {
+                "ticker": nm.upper(),
+                "name": nm,
+                "assetClass": "renda_fixa",
+                "sector": f"Renda Fixa ({idx})",
+                "price": info.get("puVenda"),
+                "indexer": idx,
+                "rate": info.get("taxaVenda"),
+            }
+        )
 
     # Fixed income templates first when matching
     for tpl in FIXED_INCOME_TEMPLATES:
@@ -439,6 +564,9 @@ def compute_fixed_income_position(
     tx_list: list[dict[str, Any]],
     macro_rates: dict[str, Any],
     as_of: date | None = None,
+    market_pu: float | None = None,
+    market_rate: float | None = None,
+    market_base_date: str | None = None,
 ) -> dict[str, Any]:
     ref_date = as_of or date.today()
     ordered = sorted(tx_list, key=lambda t: (str(t.get("date") or ""), str(t.get("id") or "")))
@@ -463,6 +591,8 @@ def compute_fixed_income_position(
             lots.append(
                 {
                     "date": tx_date,
+                    "qty": qty,
+                    "unitPrice": unit_p,
                     "principal": amount,
                     "indexer": indexer,
                     "rate": rate,
@@ -472,34 +602,61 @@ def compute_fixed_income_position(
                 }
             )
         elif op in ("venda", "resgate"):
-            rem = qty * unit_p
-            while rem > 0.001 and lots:
-                lot = lots[0]
-                if lot["principal"] <= rem:
-                    rem -= lot["principal"]
-                    lots.pop(0)
-                else:
-                    lot["principal"] -= rem
-                    rem = 0.0
+            use_unit_fifo = (
+                (market_pu is not None)
+                or any("TESOURO" in str(t.get("ticker") or "").upper() for t in ordered)
+                or (abs(qty - 1.0) > 1e-6)
+            )
+            if use_unit_fifo:
+                rem_qty = qty
+                while rem_qty > 1e-8 and lots:
+                    lot = lots[0]
+                    if lot["qty"] <= 1e-8:
+                        lots.pop(0)
+                        continue
+                    sell_q = min(lot["qty"], rem_qty)
+                    sold_principal = lot["principal"] * (sell_q / lot["qty"])
+                    fee_share = fees * (sell_q / qty) if qty > 0 else 0.0
+                    realized_gain += (sell_q * unit_p - fee_share) - sold_principal
+                    lot["principal"] -= sold_principal
+                    lot["qty"] -= sell_q
+                    rem_qty -= sell_q
+                    if lot["qty"] <= 1e-8:
+                        lots.pop(0)
+            else:
+                rem = qty * unit_p
+                while rem > 0.001 and lots:
+                    lot = lots[0]
+                    if lot["principal"] <= rem:
+                        rem -= lot["principal"]
+                        lots.pop(0)
+                    else:
+                        lot["principal"] -= rem
+                        rem = 0.0
 
-    total_invested = 0.0
+    total_qty = sum(lot["qty"] for lot in lots)
+    total_invested = sum(lot["principal"] for lot in lots)
+    avg_price = (total_invested / total_qty) if total_qty > 1e-8 else total_invested
     total_gross = 0.0
     total_ir = 0.0
     label_indexer = ""
     label_rate = 0.0
     is_exempt_any = False
+    has_manual = any(lot["indexer"] == "MANUAL" and lot["manualCurrentValue"] is not None for lot in lots)
+    use_market_pu = (market_pu is not None and market_pu > 0) and not has_manual
 
     for lot in lots:
         end_date = min(ref_date, lot["maturityDate"]) if lot["maturityDate"] else ref_date
         days = max(0, (end_date - lot["date"]).days)
         principal = lot["principal"]
-        total_invested += principal
         label_indexer = lot["indexer"]
         label_rate = lot["rate"]
         is_exempt_any = lot["isTaxExempt"]
 
         if lot["indexer"] == "MANUAL" and lot["manualCurrentValue"] is not None:
             gross = float(lot["manualCurrentValue"])
+        elif use_market_pu:
+            gross = lot["qty"] * float(market_pu)
         else:
             ann_rate = _annual_rate_for_fixed_income(lot["indexer"], lot["rate"], macro_rates)
             gross = principal * math.pow(1.0 + ann_rate, days / 365.0)
@@ -509,7 +666,20 @@ def compute_fixed_income_position(
         total_ir += ir
 
     net_value = total_gross - total_ir
+    if use_market_pu:
+        unit_current_price = float(market_pu)
+        current_value = total_gross
+        market_source = "tesouro_direto"
+    else:
+        current_value = net_value
+        unit_current_price = (net_value / total_qty) if total_qty > 1e-8 else net_value
+        market_source = "compounding"
+
     return {
+        "quantity": round(total_qty, 6),
+        "avgPrice": round(avg_price, 2),
+        "currentPrice": round(unit_current_price, 2),
+        "currentValue": round(current_value, 2),
         "invested": round(total_invested, 2),
         "grossValue": round(total_gross, 2),
         "netValue": round(net_value, 2),
@@ -520,7 +690,10 @@ def compute_fixed_income_position(
         "indexer": label_indexer or "CDI",
         "rate": label_rate,
         "isTaxExempt": is_exempt_any,
-        "active": total_invested > 0.01,
+        "active": total_invested > 0.01 and total_qty > 1e-6,
+        "marketSource": market_source,
+        "marketBaseDate": market_base_date or "",
+        "marketRate": market_rate,
     }
 
 
@@ -531,8 +704,10 @@ def compute_holdings_from_ledger(
     macro_rates: dict[str, Any],
     stocks_by_ticker: dict[str, dict[str, Any]] | None = None,
     as_of: date | None = None,
+    tesouro_catalog: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     stocks_map = stocks_by_ticker or {}
+    td_map = tesouro_catalog or {}
     ref_date = as_of or date.today()
     cut_12m = ref_date - timedelta(days=365)
 
@@ -560,13 +735,24 @@ def compute_holdings_from_ledger(
     holdings: list[dict[str, Any]] = []
     for (ac, tk), tx_list in groups.items():
         if ac == "renda_fixa":
-            fi = compute_fixed_income_position(tx_list, macro_rates, as_of=ref_date)
+            last_tx = sorted(tx_list, key=lambda t: str(t.get("date") or ""))[-1]
+            td = _lookup_tesouro_bond(td_map, tk, str(last_tx.get("name") or ""))
+            fi = compute_fixed_income_position(
+                tx_list,
+                macro_rates,
+                as_of=ref_date,
+                market_pu=(td["puVenda"] if td else None),
+                market_rate=(td["taxaVenda"] if td else None),
+                market_base_date=(td["baseDate"] if td else None),
+            )
             if not fi["active"]:
                 continue
-            last_tx = sorted(tx_list, key=lambda t: str(t.get("date") or ""))[-1]
-            net_gain = fi["netGain"]
-            gain_pct = round((net_gain / fi["invested"]) * 100.0, 2) if fi["invested"] > 0 else 0.0
-            ann_rate = _annual_rate_for_fixed_income(fi["indexer"], fi["rate"], macro_rates)
+            cap_gain = round(fi["currentValue"] - fi["invested"], 2)
+            gain_pct = round((cap_gain / fi["invested"]) * 100.0, 2) if fi["invested"] > 0 else 0.0
+            total_ret = round(cap_gain + fi["realizedGain"], 2)
+            total_ret_pct = round((total_ret / fi["invested"]) * 100.0, 2) if fi["invested"] > 0 else 0.0
+            eff_rate = td["taxaVenda"] if (td and td.get("taxaVenda") is not None) else fi["rate"]
+            ann_rate = _annual_rate_for_fixed_income(fi["indexer"], eff_rate, macro_rates)
             proj_div = round(fi["netValue"] * ann_rate * (1.0 if fi["isTaxExempt"] else 0.85), 2)
             holdings.append(
                 {
@@ -575,27 +761,32 @@ def compute_holdings_from_ledger(
                     "assetClass": "renda_fixa",
                     "assetClassLabel": ASSET_CLASS_LABELS["renda_fixa"],
                     "sector": str(last_tx.get("sector") or f"Renda Fixa ({fi['indexer']})"),
-                    "quantity": 1.0,
-                    "avgPrice": fi["invested"],
-                    "currentPrice": fi["netValue"],
+                    "quantity": fi["quantity"],
+                    "avgPrice": fi["avgPrice"],
+                    "currentPrice": fi["currentPrice"],
                     "grossValue": fi["grossValue"],
+                    "netValue": fi["netValue"],
                     "invested": fi["invested"],
-                    "currentValue": fi["netValue"],
+                    "currentValue": fi["currentValue"],
                     "estimatedIr": fi["estimatedIr"],
-                    "capitalGain": net_gain,
+                    "capitalGain": cap_gain,
                     "capitalGainPct": gain_pct,
                     "realizedGain": fi["realizedGain"],
                     "dividendsTotal": 0.0,
                     "dividends12m": 0.0,
-                    "totalReturn": net_gain,
-                    "totalReturnPct": gain_pct,
+                    "totalReturn": total_ret,
+                    "totalReturnPct": total_ret_pct,
                     "yocPct": 0.0,
                     "dy": round(ann_rate * 100.0, 2),
                     "projectedAnnualDividend": proj_div,
                     "weightPct": 0.0,
                     "indexer": fi["indexer"],
-                    "rate": fi["rate"],
+                    "rate": eff_rate,
                     "isTaxExempt": fi["isTaxExempt"],
+                    "marketSource": fi["marketSource"],
+                    "marketBaseDate": fi["marketBaseDate"],
+                    "marketRate": fi["marketRate"],
+                    "maturityDate": (td["maturityLabel"] if td else str(last_tx.get("maturityDate") or "")),
                     "valuation": None,
                 }
             )
@@ -998,15 +1189,29 @@ async def compute_portfolio_dashboard(
         }
     )
 
-    macro_rates, quotes_map = await asyncio.gather(
+    has_tesouro = any(
+        str(tx.get("assetClass") or "").lower() == "renda_fixa"
+        and "TESOURO" in f"{tx.get('ticker', '')} {tx.get('name', '')}".upper()
+        for tx in txs
+    )
+
+    macro_rates, quotes_map, tesouro_catalog = await asyncio.gather(
         get_bcb_macro_rates(),
         fetch_live_quotes_for_tickers(root_dir, var_tickers, force_refresh=refresh_quotes) if var_tickers else asyncio.sleep(0, result={}),
+        get_tesouro_direto_catalog(root_dir, force_refresh=refresh_quotes) if has_tesouro else asyncio.sleep(0, result={}),
     )
 
     stocks_cache = read_json_file(Path(root_dir) / "data" / "stocks_cache.json") or {}
     stocks_by_tk = {s["ticker"]: s for s in (stocks_cache.get("stocks") or [])}
 
-    holdings = compute_holdings_from_ledger(txs, divs, quotes_map, macro_rates, stocks_by_tk)
+    holdings = compute_holdings_from_ledger(
+        txs,
+        divs,
+        quotes_map,
+        macro_rates,
+        stocks_by_tk,
+        tesouro_catalog=tesouro_catalog,
+    )
 
     total_value = round(sum(h["currentValue"] for h in holdings), 2)
     total_invested = round(sum(h["invested"] for h in holdings), 2)

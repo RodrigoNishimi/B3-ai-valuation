@@ -500,3 +500,95 @@ def test_b3_combined_negociacao_then_movimentacao_auto_skips_liquidacao(tmp_path
     assert j2["divCount"] == 1
     assert any("Transferência - Liquidação" in w for w in j2["warnings"])
 
+
+def test_tesouro_direto_market_pu_qty_avg_price_and_fifo_redemption() -> None:
+    from backend.portfolio_engine import _lookup_tesouro_bond, _normalize_tesouro_key
+
+    td_catalog = {
+        _normalize_tesouro_key("Tesouro IPCA+ 2035"): {
+            "name": "Tesouro IPCA+ 2035",
+            "tipo": "Tesouro IPCA+",
+            "maturityDate": "2035-05-15",
+            "maturityLabel": "15/05/2035",
+            "baseDate": "21/12/2026",
+            "puCompra": 2610.00,
+            "puVenda": 2606.07,
+            "taxaVenda": 7.59,
+        },
+        _normalize_tesouro_key("Tesouro Renda+ Aposentadoria Extra 2030"): {
+            "name": "Tesouro Renda+ Aposentadoria Extra 2049",
+            "tipo": "Tesouro Renda+ Aposentadoria Extra",
+            "maturityDate": "2049-12-15",
+            "maturityLabel": "15/12/2049",
+            "baseDate": "21/12/2026",
+            "puCompra": 2070.00,
+            "puVenda": 2069.81,
+            "taxaVenda": 7.39,
+        },
+        _normalize_tesouro_key("Tesouro Educa+ 2026"): {
+            "name": "Tesouro Educa+ 2030",
+            "tipo": "Tesouro Educa+",
+            "maturityDate": "2030-12-15",
+            "maturityLabel": "15/12/2030",
+            "baseDate": "21/12/2026",
+            "puCompra": 3360.00,
+            "puVenda": 3358.39,
+            "taxaVenda": 7.03,
+        },
+    }
+
+    assert _lookup_tesouro_bond(td_catalog, "TESOURO IPCA+ 2035") is not None
+    assert _lookup_tesouro_bond(td_catalog, "Tesouro Renda+ Aposentadoria Extra 2030") is not None
+    assert _lookup_tesouro_bond(td_catalog, "Tesouro Educa+ 2026") is not None
+
+    txs = [
+        {"id": "1", "date": "2022-09-01", "operation": "compra", "assetClass": "renda_fixa", "ticker": "TESOURO IPCA+ 2035", "name": "Tesouro IPCA+ 2035", "quantity": 2.62, "unitPrice": 1924.04},
+        {"id": "2", "date": "2022-09-05", "operation": "compra", "assetClass": "renda_fixa", "ticker": "TESOURO IPCA+ 2035", "name": "Tesouro IPCA+ 2035", "quantity": 2.56, "unitPrice": 1951.88},
+        {"id": "3", "date": "2022-09-06", "operation": "compra", "assetClass": "renda_fixa", "ticker": "TESOURO IPCA+ 2035", "name": "Tesouro IPCA+ 2035", "quantity": 2.56, "unitPrice": 1954.44},
+        {"id": "4", "date": "2022-09-08", "operation": "compra", "assetClass": "renda_fixa", "ticker": "TESOURO IPCA+ 2035", "name": "Tesouro IPCA+ 2035", "quantity": 2.58, "unitPrice": 1938.18},
+        {"id": "5", "date": "2022-09-09", "operation": "compra", "assetClass": "renda_fixa", "ticker": "TESOURO IPCA+ 2035", "name": "Tesouro IPCA+ 2035", "quantity": 2.57, "unitPrice": 1945.37},
+        # Fully redeemed Tesouro Prefixado 2025
+        {"id": "6", "date": "2022-09-02", "operation": "compra", "assetClass": "renda_fixa", "ticker": "TESOURO PREFIXADO 2025", "name": "Tesouro Prefixado 2025", "quantity": 6.5, "unitPrice": 770.27},
+        {"id": "7", "date": "2025-01-02", "operation": "venda", "assetClass": "renda_fixa", "ticker": "TESOURO PREFIXADO 2025", "name": "Tesouro Prefixado 2025", "quantity": 6.5, "unitPrice": 1000.00},
+    ]
+
+    holdings = compute_holdings_from_ledger(
+        txs,
+        [],
+        {},
+        {"selic": 13.75, "cdi": 13.65, "ipca12m": 4.82},
+        as_of=date(2026, 12, 22),
+        tesouro_catalog=td_catalog,
+    )
+    assert len(holdings) == 1
+    h = holdings[0]
+    assert h["ticker"] == "TESOURO IPCA+ 2035"
+    assert h["quantity"] == pytest.approx(12.89)
+    assert h["invested"] == pytest.approx(25041.27, abs=0.05)
+    assert h["avgPrice"] == pytest.approx(1942.69, abs=0.05)
+    assert h["currentPrice"] == pytest.approx(2606.07)
+    assert h["currentValue"] == pytest.approx(33592.24, abs=0.05)
+    assert h["capitalGain"] == pytest.approx(8550.97, abs=0.10)
+    assert h["estimatedIr"] == pytest.approx((33592.24 - 25041.27) * 0.15, abs=0.20)
+    assert h["netValue"] == pytest.approx(32309.59, abs=0.20)
+    assert h["marketSource"] == "tesouro_direto"
+    assert h["maturityDate"] == "15/05/2035"
+    assert h["marketBaseDate"] == "21/12/2026"
+
+    # Partial FIFO redemption test by quantity (sell 2.89 of 12.89 -> 10.00 left)
+    txs_partial = list(txs[:5]) + [
+        {"id": "8", "date": "2026-12-01", "operation": "venda", "assetClass": "renda_fixa", "ticker": "TESOURO IPCA+ 2035", "name": "Tesouro IPCA+ 2035", "quantity": 2.89, "unitPrice": 2600.00}
+    ]
+    fi_part = compute_fixed_income_position(
+        txs_partial,
+        {"selic": 13.75, "cdi": 13.65, "ipca12m": 4.82},
+        as_of=date(2026, 12, 22),
+        market_pu=2606.07,
+        market_rate=7.59,
+        market_base_date="21/12/2026",
+    )
+    assert fi_part["quantity"] == pytest.approx(10.00)
+    assert fi_part["currentValue"] == pytest.approx(26060.70, abs=0.05)
+    assert fi_part["realizedGain"] > 1800.0
+
+

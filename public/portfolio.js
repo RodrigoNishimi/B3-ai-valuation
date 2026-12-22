@@ -138,24 +138,44 @@
       tbody.innerHTML = '<tr><td colspan="12" style="padding:26px;color:#8b9bb4;">Nenhum ativo nesta categoria. Clique em "+ Novo Lançamento" ou importe sua planilha da B3.</td></tr>';
       return;
     }
+    const fmtQty = (raw) => {
+      const q = Number(raw) || 0;
+      if (Math.abs(q - Math.round(q)) < 1e-6) return fmtNum(q, 0);
+      if (Math.abs(q * 100 - Math.round(q * 100)) < 1e-4) return fmtNum(q, 2);
+      return fmtNum(q, 4);
+    };
     tbody.innerHTML = list.map(h => {
       const capCls = h.capitalGain >= 0 ? 'txt-green' : 'txt-red';
       const sign = h.capitalGain >= 0 ? '+' : '';
       const isStock = h.assetClass === 'acao';
+      const isTd = h.marketSource === 'tesouro_direto';
       const valBadge = h.valuation ? `<span class="muted-note" title="Consenso Valuation"> • ${h.valuation.consensusCount}/4</span>` : '';
+      let subLine = '';
+      if (isTd) {
+        const parts = [];
+        if (h.maturityDate) parts.push(`Venc.: ${h.maturityDate}`);
+        if (h.marketRate !== null && h.marketRate !== undefined) parts.push(`Taxa: ${fmtPct(h.marketRate)}`);
+        subLine = parts.join(' • ');
+      } else if (h.name && h.name.toUpperCase() !== h.ticker.toUpperCase()) {
+        subLine = h.name;
+      }
+      const priceSub = isTd && h.marketBaseDate ? `<div class="ticker-name-sub">PU Tesouro ${esc(h.marketBaseDate)}</div>` : '';
+      const netSub = isTd && Number(h.estimatedIr) > 0 && h.netValue !== undefined
+        ? `<div class="ticker-name-sub pf-money">Líq. est.: ${fmtMoney(h.netValue)}</div>`
+        : '';
       return `
         <tr class="${isStock ? 'clickable-stock' : ''}" data-pf-ticker="${esc(h.ticker)}" data-pf-class="${esc(h.assetClass)}">
           <td class="td-ticker">
             <span class="ticker-sym">${esc(h.ticker)}</span>${valBadge}
-            <div class="ticker-name-sub">${esc(h.name !== h.ticker ? h.name : '')}</div>
+            <div class="ticker-name-sub">${esc(subLine)}</div>
           </td>
           <td><span class="pf-class-badge ${esc(h.assetClass)}">${esc(h.assetClassLabel)}</span></td>
           <td>${esc(h.sector)}</td>
-          <td>${h.assetClass === 'renda_fixa' ? '1' : fmtNum(h.quantity, h.quantity % 1 === 0 ? 0 : 4)}</td>
+          <td>${fmtQty(h.quantity)}</td>
           <td class="pf-money">${fmtMoney(h.avgPrice)}</td>
-          <td class="pf-money">${fmtMoney(h.currentPrice)}</td>
+          <td class="pf-money">${fmtMoney(h.currentPrice)}${priceSub}</td>
           <td class="pf-money">${fmtMoney(h.invested)}</td>
-          <td class="pf-money"><strong>${fmtMoney(h.currentValue)}</strong></td>
+          <td class="pf-money"><strong>${fmtMoney(h.currentValue)}</strong>${netSub}</td>
           <td class="${capCls} pf-money">${sign}${fmtMoney(h.capitalGain)}<span class="val-upside-tag ${capCls}">${sign}${fmtPct(h.capitalGainPct)}</span></td>
           <td class="pf-money">${fmtMoney(h.dividends12m)}</td>
           <td>${fmtPct(h.yocPct)}</td>
