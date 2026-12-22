@@ -18,6 +18,26 @@
     autoFilledPrice: false
   };
 
+  const ASSET_CLASS_DISPLAY = {
+    acao: 'Ação',
+    fii: 'FII',
+    etf: 'ETF',
+    bdr: 'BDR',
+    renda_fixa: 'Renda Fixa',
+    cripto: 'Cripto'
+  };
+
+  function fmtAssetClass(ac) {
+    const key = String(ac || '').trim().toLowerCase();
+    if (ASSET_CLASS_DISPLAY[key]) return ASSET_CLASS_DISPLAY[key];
+    return key
+      .replace(/_/g, ' ')
+      .replace(/\b\w/g, (ch) => ch.toUpperCase()) || '—';
+  }
+
+  const ICON_EDIT = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+  const ICON_TRASH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>';
+
   function fmtQty(raw) {
     const q = Number(raw);
     if (!Number.isFinite(q)) return '0';
@@ -524,10 +544,10 @@
     const q = (el('pfTxSearch').value || '').trim().toLowerCase();
     const list = (pfState.dashboard.transactions || []).filter(t => {
       if (!q) return true;
-      return `${t.ticker} ${t.name || ''} ${t.broker || ''} ${t.operation}`.toLowerCase().includes(q);
+      return `${t.ticker} ${t.name || ''} ${fmtAssetClass(t.assetClass)} ${t.assetClass || ''} ${t.operation}`.toLowerCase().includes(q);
     });
     if (list.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="10" style="padding:24px;color:#8b9bb4;">Nenhum lançamento encontrado.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="9" style="padding:24px;color:#8b9bb4;">Nenhum lançamento encontrado.</td></tr>';
       return;
     }
     const OP_LABELS = { compra: 'Compra', venda: 'Venda', bonificacao: 'Bonificação', fracao: 'Fração', desdobramento: 'Desdobramento', grupamento: 'Grupamento', aplicacao: 'Aplicação', resgate: 'Resgate' };
@@ -538,15 +558,16 @@
           <td>${esc(t.date)}</td>
           <td>${esc(OP_LABELS[t.operation] || t.operation)}</td>
           <td class="td-ticker"><strong>${esc(t.ticker)}</strong><div class="ticker-name-sub">${esc(t.name && t.name !== t.ticker ? t.name : '')}</div></td>
-          <td><span class="pf-class-badge ${esc(t.assetClass)}">${esc(t.assetClass)}</span></td>
+          <td><span class="pf-class-badge ${esc(t.assetClass)}">${esc(fmtAssetClass(t.assetClass))}</span></td>
           <td>${fmtQty(t.quantity)}</td>
           <td class="pf-money">${fmtMoney(Number(t.unitPrice))}</td>
           <td class="pf-money">${fmtMoney(Number(t.fees) || 0)}</td>
           <td class="pf-money"><strong>${fmtMoney(tot)}</strong></td>
-          <td>${esc(t.broker || '—')}</td>
           <td>
-            <button type="button" class="btn-link" data-tx-edit="${esc(t.id)}">Editar</button>
-            <button type="button" class="btn-link txt-red" data-tx-del="${esc(t.id)}" style="margin-left:6px;">Excluir</button>
+            <div class="pf-row-actions">
+              <button type="button" class="pf-action-btn edit" data-tx-edit="${esc(t.id)}" title="Editar lançamento">${ICON_EDIT}<span>Editar</span></button>
+              <button type="button" class="pf-action-btn delete" data-tx-del="${esc(t.id)}" title="Excluir lançamento">${ICON_TRASH}<span>Excluir</span></button>
+            </div>
           </td>
         </tr>
       `;
@@ -566,13 +587,17 @@
       <tr>
         <td>${esc(d.payDate)}</td>
         <td class="td-ticker"><strong>${esc(d.ticker)}</strong></td>
-        <td><span class="pf-class-badge ${esc(d.assetClass)}">${esc(d.assetClass)}</span></td>
+        <td><span class="pf-class-badge ${esc(d.assetClass)}">${esc(fmtAssetClass(d.assetClass))}</span></td>
         <td>${esc(DIV_LABELS[d.type] || d.type)}</td>
         <td>${d.quantity ? fmtNum(Number(d.quantity), 0) : '—'}</td>
         <td class="pf-money">${d.unitValue ? fmtMoney(Number(d.unitValue)) : '—'}</td>
         <td class="pf-money txt-green"><strong>${fmtMoney(Number(d.netValue))}</strong></td>
         <td>${esc(d.source || 'manual')}</td>
-        <td><button type="button" class="btn-link txt-red" data-div-del="${esc(d.id)}">Excluir</button></td>
+        <td>
+          <div class="pf-row-actions">
+            <button type="button" class="pf-action-btn delete" data-div-del="${esc(d.id)}" title="Excluir provento">${ICON_TRASH}<span>Excluir</span></button>
+          </div>
+        </td>
       </tr>
     `).join('');
   }
@@ -837,7 +862,7 @@
         box.innerHTML = items.map((it, idx) => `
           <div class="pf-ac-item" data-ac-idx="${idx}">
             <span><strong>${esc(it.ticker)}</strong> — ${esc(it.name)}</span>
-            <span class="pf-class-badge ${esc(it.assetClass)}">${esc(it.assetClass)}${it.price ? ' • ' + fmtMoney(it.price) : ''}</span>
+            <span class="pf-class-badge ${esc(it.assetClass)}">${esc(fmtAssetClass(it.assetClass))}${it.price ? ' • ' + fmtMoney(it.price) : ''}</span>
           </div>
         `).join('');
         box.querySelectorAll('.pf-ac-item').forEach(row => {

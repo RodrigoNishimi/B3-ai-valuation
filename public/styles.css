@@ -1982,10 +1982,11 @@ a.intel-item-title:hover {
 
 .pf-class-badge {
   display: inline-block;
-  padding: 2px 8px;
+  padding: 2px 9px;
   border-radius: 999px;
   font-size: 10.5px;
   font-weight: 700;
+  white-space: nowrap;
   background: rgba(56, 189, 248, 0.16);
   color: #bae6fd;
   border: 1px solid rgba(56, 189, 248, 0.35);
@@ -1996,6 +1997,63 @@ a.intel-item-title:hover {
 .pf-class-badge.bdr { background: rgba(245, 158, 11, 0.16); color: #fde68a; border-color: rgba(245, 158, 11, 0.4); }
 .pf-class-badge.renda_fixa { background: rgba(96, 165, 250, 0.16); color: #dbeafe; border-color: rgba(96, 165, 250, 0.4); }
 .pf-class-badge.cripto { background: rgba(244, 114, 182, 0.16); color: #fbcfe8; border-color: rgba(244, 114, 182, 0.4); }
+
+.pf-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.pf-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  border: 1px solid transparent;
+  background: transparent;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.12s ease;
+}
+
+.pf-action-btn svg {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+
+.pf-action-btn:active {
+  transform: translateY(1px);
+}
+
+.pf-action-btn.edit {
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.12);
+  border-color: rgba(59, 130, 246, 0.32);
+}
+
+.pf-action-btn.edit:hover {
+  color: #dbeafe;
+  background: rgba(59, 130, 246, 0.24);
+  border-color: rgba(96, 165, 250, 0.6);
+}
+
+.pf-action-btn.delete {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.11);
+  border-color: rgba(239, 68, 68, 0.3);
+}
+
+.pf-action-btn.delete:hover {
+  color: #fee2e2;
+  background: rgba(239, 68, 68, 0.24);
+  border-color: rgba(248, 113, 113, 0.62);
+}
 
 .pf-table tbody tr.clickable-stock { cursor: pointer; }
 .pf-table tbody tr:not(.clickable-stock) { cursor: default; }
