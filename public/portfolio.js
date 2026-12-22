@@ -10,11 +10,75 @@
     dashboard: null,
     activeTab: 'assets',
     classFilter: 'all',
+    expandedGroups: new Set(),
     privacy: false,
     pendingB3File: null,
     lastWebPrompt: '',
     acTimer: null
   };
+
+  const GROUP_META = [
+    {
+      key: 'acao',
+      label: 'Ações',
+      targetKey: 'acao',
+      fixed: false,
+      icon: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4v6c0 5-3.5 7.5-8 9-4.5-1.5-8-4-8-9V7l8-4z"/><path d="M9.5 14.5c0 1 .9 1.5 2.5 1.5s2.5-.6 2.5-1.6c0-2.4-5-1.4-5-3.8 0-1 .9-1.6 2.5-1.6s2.3.5 2.4 1.4"/><path d="M12 7.5v9"/></svg>'
+    },
+    {
+      key: 'fii',
+      label: 'FIIs',
+      targetKey: 'fii',
+      fixed: false,
+      icon: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="10" height="18" rx="1.5"/><path d="M14 9h6v12h-6"/><path d="M8 7h2M8 11h2M8 15h2M17 13h1M17 17h1"/><path d="M2 21h20"/></svg>'
+    },
+    {
+      key: 'etf',
+      label: 'ETFs',
+      targetKey: 'etf',
+      fixed: false,
+      icon: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"/></svg>'
+    },
+    {
+      key: 'bdr',
+      label: 'BDRs',
+      targetKey: 'bdr',
+      fixed: false,
+      icon: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18M7 15h4"/></svg>'
+    },
+    {
+      key: 'tesouro_direto',
+      label: 'Tesouro Direto',
+      targetKey: 'renda_fixa',
+      fixed: true,
+      icon: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10l9-6 9 6"/><path d="M5 10v8M9 10v8M15 10v8M19 10v8"/><path d="M3 18h18M2 21h20"/></svg>'
+    },
+    {
+      key: 'renda_fixa',
+      label: 'Renda Fixa',
+      targetKey: 'renda_fixa',
+      fixed: true,
+      icon: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>'
+    },
+    {
+      key: 'cripto',
+      label: 'Criptomoedas',
+      targetKey: 'cripto',
+      fixed: false,
+      icon: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 20 7 20 17 12 22 4 17 4 7 12 2"/><path d="M9.5 10.5l2.5-2 2.5 2-2.5 2-2.5-2zM9.5 13.5l2.5 2 2.5-2"/></svg>'
+    }
+  ];
+
+  function getHoldingGroupKey(h) {
+    if (h.assetClass === 'renda_fixa') {
+      const hay = `${h.ticker || ''} ${h.name || ''}`.toUpperCase();
+      if (h.marketSource === 'tesouro_direto' || hay.includes('TESOURO')) {
+        return 'tesouro_direto';
+      }
+      return 'renda_fixa';
+    }
+    return h.assetClass || 'acao';
+  }
 
   function el(id) { return document.getElementById(id); }
 
@@ -130,21 +194,37 @@
   }
 
   function renderAssetsTable() {
-    const tbody = el('pfAssetsTbody');
-    if (!tbody || !pfState.dashboard) return;
+    const container = el('pfAssetGroups');
+    if (!container || !pfState.dashboard) return;
     const all = pfState.dashboard.holdings || [];
-    const list = pfState.classFilter === 'all' ? all : all.filter(h => h.assetClass === pfState.classFilter);
-    if (list.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="12" style="padding:26px;color:#8b9bb4;">Nenhum ativo nesta categoria. Clique em "+ Novo Lançamento" ou importe sua planilha da B3.</td></tr>';
-      return;
-    }
+    const totalCountEl = el('pfAssetsTotalCount');
+    if (totalCountEl) totalCountEl.textContent = `(${all.length})`;
+
+    const portfolioTotal = Number((pfState.dashboard.kpis || {}).totalValue) || all.reduce((acc, h) => acc + (Number(h.currentValue) || 0), 0);
+    const targetsByClass = ((pfState.dashboard.targets || {}).byClass) || {};
+
     const fmtQty = (raw) => {
       const q = Number(raw) || 0;
       if (Math.abs(q - Math.round(q)) < 1e-6) return fmtNum(q, 0);
       if (Math.abs(q * 100 - Math.round(q * 100)) < 1e-4) return fmtNum(q, 2);
       return fmtNum(q, 4);
     };
-    tbody.innerHTML = list.map(h => {
+
+    const grouped = new Map();
+    for (const h of all) {
+      const gk = getHoldingGroupKey(h);
+      if (pfState.classFilter !== 'all' && gk !== pfState.classFilter) continue;
+      if (!grouped.has(gk)) grouped.set(gk, []);
+      grouped.get(gk).push(h);
+    }
+
+    const activeGroups = GROUP_META.filter(m => grouped.has(m.key));
+    if (activeGroups.length === 0) {
+      container.innerHTML = '<div class="muted-note" style="padding:26px;text-align:center;background:#111827;border:1px solid #243047;border-radius:12px;">Nenhum ativo nesta categoria. Clique em "+ Novo Lançamento" ou importe sua planilha da B3.</div>';
+      return;
+    }
+
+    const renderRow = (h, isFixedGroup) => {
       const capCls = h.capitalGain >= 0 ? 'txt-green' : 'txt-red';
       const sign = h.capitalGain >= 0 ? '+' : '';
       const isStock = h.assetClass === 'acao';
@@ -163,13 +243,15 @@
       const netSub = isTd && Number(h.estimatedIr) > 0 && h.netValue !== undefined
         ? `<div class="ticker-name-sub pf-money">Líq. est.: ${fmtMoney(h.netValue)}</div>`
         : '';
+      const divCols = isFixedGroup
+        ? ''
+        : `<td class="pf-money">${fmtMoney(h.dividends12m)}</td><td>${fmtPct(h.yocPct)}</td>`;
       return `
         <tr class="${isStock ? 'clickable-stock' : ''}" data-pf-ticker="${esc(h.ticker)}" data-pf-class="${esc(h.assetClass)}">
           <td class="td-ticker">
             <span class="ticker-sym">${esc(h.ticker)}</span>${valBadge}
             <div class="ticker-name-sub">${esc(subLine)}</div>
           </td>
-          <td><span class="pf-class-badge ${esc(h.assetClass)}">${esc(h.assetClassLabel)}</span></td>
           <td>${esc(h.sector)}</td>
           <td>${fmtQty(h.quantity)}</td>
           <td class="pf-money">${fmtMoney(h.avgPrice)}</td>
@@ -177,10 +259,94 @@
           <td class="pf-money">${fmtMoney(h.invested)}</td>
           <td class="pf-money"><strong>${fmtMoney(h.currentValue)}</strong>${netSub}</td>
           <td class="${capCls} pf-money">${sign}${fmtMoney(h.capitalGain)}<span class="val-upside-tag ${capCls}">${sign}${fmtPct(h.capitalGainPct)}</span></td>
-          <td class="pf-money">${fmtMoney(h.dividends12m)}</td>
-          <td>${fmtPct(h.yocPct)}</td>
+          ${divCols}
           <td><strong>${fmtPct(h.weightPct)}</strong></td>
         </tr>
+      `;
+    };
+
+    container.innerHTML = activeGroups.map(meta => {
+      const items = grouped.get(meta.key) || [];
+      const totalValue = items.reduce((acc, h) => acc + (Number(h.currentValue) || 0), 0);
+      const totalInvested = items.reduce((acc, h) => acc + (Number(h.invested) || 0), 0);
+      const totalRet = items.reduce((acc, h) => acc + (Number(h.totalReturn) || 0), 0);
+      const varPct = totalInvested > 0 ? ((totalValue - totalInvested) / totalInvested) * 100 : 0;
+      const rentPct = totalInvested > 0 ? (totalRet / totalInvested) * 100 : 0;
+      const weightPct = portfolioTotal > 0 ? (totalValue / portfolioTotal) * 100 : 0;
+      const targetPct = Number(targetsByClass[meta.targetKey] ?? 0);
+
+      const varCls = varPct > 0.005 ? 'txt-green' : (varPct < -0.005 ? 'txt-red' : '');
+      const varArrow = varPct > 0.005 ? '▲' : (varPct < -0.005 ? '▼' : '•');
+      const rentCls = rentPct > 0.005 ? 'pos' : (rentPct < -0.005 ? 'neg' : 'flat');
+      const rentArrow = rentPct > 0.005 ? '↗' : (rentPct < -0.005 ? '↘' : '→');
+
+      const isOpen = pfState.classFilter !== 'all' || pfState.expandedGroups.has(meta.key);
+      const theadHtml = meta.fixed
+        ? `<tr>
+            <th class="text-left">Ativo</th>
+            <th>Setor</th>
+            <th>Qtd.</th>
+            <th>Preço Médio</th>
+            <th>Cotação / PU</th>
+            <th>Valor Aplicado</th>
+            <th>Saldo Atual</th>
+            <th>Lucro / Prej.</th>
+            <th>% Carteira</th>
+          </tr>`
+        : `<tr>
+            <th class="text-left">Ativo</th>
+            <th>Setor</th>
+            <th>Qtd.</th>
+            <th>Preço Médio</th>
+            <th>Cotação</th>
+            <th>Valor Aplicado</th>
+            <th>Saldo Atual</th>
+            <th>Lucro / Prej.</th>
+            <th>Proventos (12M)</th>
+            <th>YoC</th>
+            <th>% Carteira</th>
+          </tr>`;
+
+      return `
+        <div class="pf-group-card${isOpen ? ' open' : ''}" data-group-key="${esc(meta.key)}">
+          <button type="button" class="pf-group-hdr" data-group-toggle="${esc(meta.key)}" aria-expanded="${isOpen ? 'true' : 'false'}">
+            <div class="pf-group-title-wrap">
+              <span class="pf-group-icon ${esc(meta.key)}">${meta.icon}</span>
+              <span class="pf-group-name">${esc(meta.label)}</span>
+            </div>
+            <div class="pf-group-metric pf-group-metric-hide-sm">
+              <span class="pf-group-lbl">Ativos</span>
+              <span class="pf-group-val">${items.length}</span>
+            </div>
+            <div class="pf-group-metric">
+              <span class="pf-group-lbl">Valor total</span>
+              <span class="pf-group-val pf-money">${fmtMoney(totalValue)}</span>
+            </div>
+            <div class="pf-group-metric pf-group-metric-hide-sm">
+              <span class="pf-group-lbl" title="Variação de preço frente ao custo aplicado">Variação</span>
+              <span class="pf-group-val ${varCls}">${fmtPct(varPct)} ${varArrow}</span>
+            </div>
+            <div class="pf-group-metric">
+              <span class="pf-group-lbl" title="Rentabilidade total incluindo proventos e vendas realizadas">Rentabilidade</span>
+              <span class="pf-rent-pill ${rentCls}">${fmtPct(rentPct)} ${rentArrow}</span>
+            </div>
+            <div class="pf-group-metric pf-group-metric-hide-sm">
+              <span class="pf-group-lbl" title="Peso atual na carteira / Meta definida em Rebalanceamento">% na carteira</span>
+              <span class="pf-group-val" title="Atual: ${fmtPct(weightPct)} | Meta da classe: ${fmtPct(targetPct)}">${Math.round(weightPct)}% / ${Math.round(targetPct)}%</span>
+            </div>
+            <span class="pf-group-chevron" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+            </span>
+          </button>
+          <div class="pf-group-body">
+            <div class="table-scroll">
+              <table class="ranking-table pf-table">
+                <thead>${theadHtml}</thead>
+                <tbody>${items.map(h => renderRow(h, meta.fixed)).join('')}</tbody>
+              </table>
+            </div>
+          </div>
+        </div>
       `;
     }).join('');
   }
@@ -432,13 +598,50 @@
     document.querySelectorAll('.pf-pill').forEach(btn => {
       btn.addEventListener('click', () => {
         pfState.classFilter = btn.dataset.pfClass;
+        if (pfState.classFilter !== 'all') {
+          pfState.expandedGroups.add(pfState.classFilter);
+        }
         document.querySelectorAll('.pf-pill').forEach(p => p.classList.toggle('active', p === btn));
         renderAssetsTable();
       });
     });
 
-    // Click stock row -> open Valuation Detail
-    el('pfAssetsTbody').addEventListener('click', (e) => {
+    // Expand / Collapse all accordion groups
+    el('pfBtnExpandAll').addEventListener('click', () => {
+      document.querySelectorAll('#pfAssetGroups .pf-group-card').forEach(card => {
+        const key = card.dataset.groupKey;
+        pfState.expandedGroups.add(key);
+        card.classList.add('open');
+        const hdr = card.querySelector('.pf-group-hdr');
+        if (hdr) hdr.setAttribute('aria-expanded', 'true');
+      });
+    });
+    el('pfBtnCollapseAll').addEventListener('click', () => {
+      pfState.expandedGroups.clear();
+      document.querySelectorAll('#pfAssetGroups .pf-group-card').forEach(card => {
+        card.classList.remove('open');
+        const hdr = card.querySelector('.pf-group-hdr');
+        if (hdr) hdr.setAttribute('aria-expanded', 'false');
+      });
+    });
+
+    // Accordion toggle & click stock row -> open Valuation Detail
+    el('pfAssetGroups').addEventListener('click', (e) => {
+      const hdr = e.target.closest('.pf-group-hdr[data-group-toggle]');
+      if (hdr) {
+        const key = hdr.dataset.groupToggle;
+        const card = hdr.closest('.pf-group-card');
+        if (!card) return;
+        const willOpen = !card.classList.contains('open');
+        if (willOpen) {
+          pfState.expandedGroups.add(key);
+        } else {
+          pfState.expandedGroups.delete(key);
+        }
+        card.classList.toggle('open', willOpen);
+        hdr.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+        return;
+      }
       const tr = e.target.closest('tr[data-pf-ticker]');
       if (!tr || tr.dataset.pfClass !== 'acao') return;
       const tk = tr.dataset.pfTicker;

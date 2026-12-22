@@ -793,6 +793,14 @@
 
           <!-- Tab: Assets -->
           <div id="pfTabAssets" class="pf-tab-pane">
+            <div class="pf-assets-top-row">
+              <h3 class="pf-assets-heading">Meus Ativos <span id="pfAssetsTotalCount" class="muted-note">(0)</span></h3>
+              <div class="pf-inline-actions">
+                <button type="button" id="pfBtnExpandAll" class="btn btn-secondary btn-sm">Expandir todos</button>
+                <button type="button" id="pfBtnCollapseAll" class="btn btn-secondary btn-sm">Recolher todos</button>
+                <a href="/api/portfolio/export.csv" class="btn btn-secondary btn-sm">Exportar CSV</a>
+              </div>
+            </div>
             <div class="pf-pane-toolbar">
               <div class="pf-class-pills" id="pfClassFilterPills">
                 <button type="button" class="pf-pill active" data-pf-class="all">Todos</button>
@@ -800,32 +808,12 @@
                 <button type="button" class="pf-pill" data-pf-class="fii">FIIs</button>
                 <button type="button" class="pf-pill" data-pf-class="etf">ETFs</button>
                 <button type="button" class="pf-pill" data-pf-class="bdr">BDRs</button>
+                <button type="button" class="pf-pill" data-pf-class="tesouro_direto">Tesouro Direto</button>
                 <button type="button" class="pf-pill" data-pf-class="renda_fixa">Renda Fixa</button>
                 <button type="button" class="pf-pill" data-pf-class="cripto">Cripto</button>
               </div>
-              <a href="/api/portfolio/export.csv" class="btn btn-secondary btn-sm">Exportar CSV</a>
             </div>
-            <div class="table-scroll">
-              <table class="ranking-table pf-table">
-                <thead>
-                  <tr>
-                    <th class="text-left">Ativo</th>
-                    <th>Tipo</th>
-                    <th>Setor</th>
-                    <th>Qtd.</th>
-                    <th>Preço Médio</th>
-                    <th>Cotação / Saldo</th>
-                    <th>Valor Aplicado</th>
-                    <th>Saldo Atual</th>
-                    <th>Lucro / Prej.</th>
-                    <th>Proventos (12M)</th>
-                    <th>YoC</th>
-                    <th>% Carteira</th>
-                  </tr>
-                </thead>
-                <tbody id="pfAssetsTbody"></tbody>
-              </table>
-            </div>
+            <div id="pfAssetGroups" class="pf-groups-stack"></div>
           </div>
 
           <!-- Tab: Transactions -->
