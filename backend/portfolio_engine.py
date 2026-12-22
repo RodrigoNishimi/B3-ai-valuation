@@ -1068,10 +1068,12 @@ def compute_holdings_from_ledger(
     as_of: date | None = None,
     tesouro_catalog: dict[str, dict[str, Any]] | None = None,
     price_history: dict[str, dict[str, float]] | None = None,
+    saved_projections: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     stocks_map = stocks_by_ticker or {}
     td_map = tesouro_catalog or {}
     hist_map = price_history or {}
+    proj_map = saved_projections or {}
     ref_date = as_of or date.today()
     cut_12m = ref_date - timedelta(days=365)
 
@@ -1238,10 +1240,47 @@ def compute_holdings_from_ledger(
             st = stocks_map[tk]
             dv = compute_default_stock_valuations(st)
             qa = get_quant_ai_assessment(st, selic=float(macro_rates.get("selic") or 13.75), valuations=dv)
+
+            # Preço Teto Projetivo (Barsi) — respeita premissas salvas em user_state.json
+            saved_p = proj_map.get(tk) if isinstance(proj_map.get(tk), dict) else None
+            shares = float(parse_pt_number(st.get("numeroPapeis")) or 0.0)
+            lpa = float(parse_pt_number(st.get("lpa")) or 0.0)
+            st_price = float(parse_pt_number(st.get("price")) or cur_price or 0.0)
+            if saved_p:
+                dy_target = float(parse_pt_number(saved_p.get("dyTarget")) or 9.0)
+                payout = float(parse_pt_number(saved_p.get("payout")) or 80.0)
+                growth = float(parse_pt_number(saved_p.get("growth")) or 0.0)
+                lucro_proj = float(parse_pt_number(saved_p.get("lucroProj")) or 0.0)
+                proj_saved = True
+            else:
+                dy_target = 9.0
+                payout = 80.0
+                growth = 0.0
+                lucro_proj = round(shares * lpa) if (shares > 0 and lpa > 0) else 0.0
+                proj_saved = False
+
+            if shares > 0 and lucro_proj > 0:
+                proj_dpa: float | None = ((lucro_proj * (1.0 + growth / 100.0)) * (payout / 100.0)) / shares
+            elif not proj_saved and lpa > 0:
+                proj_dpa = (lpa * (1.0 + growth / 100.0)) * (payout / 100.0)
+            else:
+                proj_dpa = None
+
+            proj_price = round(proj_dpa / (dy_target / 100.0), 2) if (proj_dpa is not None and proj_dpa > 0 and dy_target > 0) else None
+            proj_margin = (
+                round(((proj_price - st_price) / st_price) * 100.0, 2)
+                if (proj_price is not None and st_price > 0)
+                else None
+            )
+
             val_info = {
                 "bazinPrice": dv.get("bazinPrice"),
                 "grahamPrice": dv.get("grahamPrice"),
                 "dcfPrice": dv.get("dcfPrice"),
+                "dcfUpside": dv.get("dcfUpside"),
+                "projectivePrice": proj_price,
+                "projectiveMargin": proj_margin,
+                "projectiveSaved": proj_saved,
                 "lynchRatio": dv.get("lynchRatio"),
                 "aiScore": qa["score"],
                 "consensusCount": qa["consensusCount"],
@@ -1580,6 +1619,8 @@ async def compute_portfolio_dashboard(
 
     stocks_cache = read_json_file(Path(root_dir) / "data" / "stocks_cache.json") or {}
     stocks_by_tk = {s["ticker"]: s for s in (stocks_cache.get("stocks") or [])}
+    user_state = read_json_file(Path(root_dir) / "data" / "user_state.json") or {}
+    saved_projections = user_state.get("projections") if isinstance(user_state.get("projections"), dict) else {}
 
     holdings = compute_holdings_from_ledger(
         txs,
@@ -1589,6 +1630,7 @@ async def compute_portfolio_dashboard(
         stocks_by_tk,
         tesouro_catalog=tesouro_catalog,
         price_history=price_history,
+        saved_projections=saved_projections,
     )
 
     # Group-level TWR (Sistema de Cotas)

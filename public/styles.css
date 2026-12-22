@@ -2000,6 +2000,10 @@ a.intel-item-title:hover {
 .pf-table tbody tr.clickable-stock { cursor: pointer; }
 .pf-table tbody tr:not(.clickable-stock) { cursor: default; }
 
+.pf-table .ticker-name-sub {
+  max-width: 220px;
+}
+
 .pf-var-cell {
   font-weight: 600;
   line-height: 1.35;

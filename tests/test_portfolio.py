@@ -637,3 +637,43 @@ def test_twr_invariance_to_contributions_withdrawals_and_dividends() -> None:
     assert 35.0 <= grp_twr <= 39.0
 
 
+def test_holdings_valuation_dcf_and_projective_target() -> None:
+    txs = [
+        {"id": "1", "date": "2026-01-10", "operation": "compra", "assetClass": "acao", "ticker": "PETR4", "quantity": 100, "unitPrice": 35.0},
+    ]
+    stocks_by_tk = {
+        "PETR4": {
+            "ticker": "PETR4",
+            "companyName": "Petrobras",
+            "segmentoLabel": "Petrolífera/Biocomb.",
+            "price": 40.0,
+            "dy": 11.5,
+            "pl": 3.8,
+            "lpa": 10.0,
+            "vpa": 32.0,
+            "dpa12m": 4.6,
+            "fclPerShare": 8.0,
+            "numeroPapeis": 10_000_000_000,
+        }
+    }
+    quotes = {"PETR4": {"price": 40.0, "name": "Petrobras", "sector": "Petrolífera/Biocomb.", "dy": 11.5}}
+
+    # Default projective: DY 9%, Payout 80%, Growth 0%, Profit = shares * lpa => DPA = 8.0 => target = 8.0 / 0.09 = 88.89
+    h_def = compute_holdings_from_ledger(txs, [], quotes, {"selic": 13.75}, stocks_by_ticker=stocks_by_tk)
+    val_def = h_def[0]["valuation"]
+    assert val_def["dcfPrice"] is not None and val_def["dcfUpside"] is not None
+    assert val_def["projectivePrice"] == pytest.approx(88.89, abs=0.05)
+    assert val_def["projectiveMargin"] == pytest.approx(((88.89 - 40.0) / 40.0) * 100.0, abs=0.1)
+    assert val_def["projectiveSaved"] is False
+
+    # Saved custom projection: DY 10%, Payout 50%, Growth 10%, Lucro 100B => DPA = 5.5 => target = 55.00
+    saved = {"PETR4": {"dyTarget": 10.0, "payout": 50.0, "growth": 10.0, "lucroProj": 100_000_000_000}}
+    h_sav = compute_holdings_from_ledger(
+        txs, [], quotes, {"selic": 13.75}, stocks_by_ticker=stocks_by_tk, saved_projections=saved
+    )
+    val_sav = h_sav[0]["valuation"]
+    assert val_sav["projectivePrice"] == pytest.approx(55.00, abs=0.05)
+    assert val_sav["projectiveMargin"] == pytest.approx(37.50, abs=0.1)
+    assert val_sav["projectiveSaved"] is True
+
+
