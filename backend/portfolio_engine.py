@@ -1227,6 +1227,7 @@ def compute_holdings_from_ledger(
         yoc_pct = (div_12m / cost) * 100.0 if cost > 0 else 0.0
 
         dy_val = parse_pt_number(q_info.get("dy"))
+        pvp_val = parse_pt_number(q_info.get("pvp"))
         proj_div = (current_val * (dy_val / 100.0)) if (dy_val is not None and dy_val > 0) else div_12m
 
         default_sector = (
@@ -1309,6 +1310,7 @@ def compute_holdings_from_ledger(
                 "twrPct": compute_asset_twr(ordered, divs_by_tk.get(tk, []), hist_map.get(tk), cur_price, as_of=ref_date),
                 "yocPct": round(yoc_pct, 2),
                 "dy": round(dy_val, 2) if dy_val is not None else None,
+                "pvp": round(pvp_val, 2) if pvp_val is not None else None,
                 "projectedAnnualDividend": round(proj_div, 2),
                 "weightPct": 0.0,
                 "valuation": val_info,

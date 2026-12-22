@@ -676,4 +676,11 @@ def test_holdings_valuation_dcf_and_projective_target() -> None:
     assert val_sav["projectiveMargin"] == pytest.approx(37.50, abs=0.1)
     assert val_sav["projectiveSaved"] is True
 
+    # FII exposes pvp from quotes_map
+    fii_txs = [{"id": "f1", "date": "2026-01-10", "operation": "compra", "assetClass": "fii", "ticker": "KNCR11", "quantity": 10, "unitPrice": 100.0}]
+    fii_quotes = {"KNCR11": {"price": 102.3, "name": "Kinea Rendimentos", "sector": "FII - Multicategoria", "dy": 13.12, "pvp": 0.98}}
+    h_fii = compute_holdings_from_ledger(fii_txs, [], fii_quotes, {"selic": 13.75})
+    assert h_fii[0]["pvp"] == pytest.approx(0.98)
+    assert h_fii[0]["dy"] == pytest.approx(13.12)
+
 

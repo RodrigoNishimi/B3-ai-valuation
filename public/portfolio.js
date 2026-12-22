@@ -217,6 +217,26 @@
       return;
     }
 
+    const fmtQty = (raw) => {
+      const q = Number(raw) || 0;
+      if (Math.abs(q - Math.round(q)) < 1e-6) return fmtNum(q, 0);
+      if (Math.abs(q * 100 - Math.round(q * 100)) < 1e-4) return fmtNum(q, 2);
+      return fmtNum(q, 4);
+    };
+
+    const fmtFixedRate = (h) => {
+      const idx = String(h.indexer || 'CDI').toUpperCase();
+      const rate = (h.marketSource === 'tesouro_direto' && h.marketRate !== null && h.marketRate !== undefined)
+        ? Number(h.marketRate)
+        : Number(h.rate || 0);
+      if (idx === 'IPCA') return `IPCA + ${fmtPct(rate)}`;
+      if (idx === 'SELIC') return `Selic + ${fmtPct(rate)}`;
+      if (idx === 'CDI') return `${fmtNum(rate, rate % 1 === 0 ? 0 : 2)}% CDI`;
+      if (idx === 'PREFIXADO') return `${fmtPct(rate)} a.a.`;
+      if (idx === 'MANUAL') return 'Manual';
+      return `${idx} ${fmtPct(rate)}`;
+    };
+
     const fmtValUpsideCell = (price, upside, title = '') => {
       if (price === null || price === undefined || !Number.isFinite(Number(price)) || Number(price) <= 0) {
         return '<td>—</td>';
@@ -231,61 +251,192 @@
       return `<td class="pf-money"${tAttr}>${fmtMoney(p)}${upHtml}</td>`;
     };
 
-    const renderRow = (h) => {
+    const getTheadHtml = (groupKey) => {
+      if (groupKey === 'acao') {
+        return `<tr>
+          <th class="text-left">Ativo</th>
+          <th>Preço Médio</th>
+          <th>Cotação</th>
+          <th>Valor Aplicado</th>
+          <th>Saldo Atual</th>
+          <th>Variação</th>
+          <th title="Rentabilidade ponderada pelo tempo (TWR / Sistema de Cotas)">Rentabilidade</th>
+          <th title="Dividend Yield 12M">DY</th>
+          <th title="Fluxo de Caixa Descontado (DCF)">Fluxo de Caixa<br/>Descontado</th>
+          <th title="Preço Teto Projetivo (Barsi)">Preço Teto<br/>Projetivo</th>
+          <th>% Carteira</th>
+        </tr>`;
+      }
+      if (groupKey === 'fii') {
+        return `<tr>
+          <th class="text-left">Ativo</th>
+          <th>Preço Médio</th>
+          <th>Cotação</th>
+          <th>Valor Aplicado</th>
+          <th>Saldo Atual</th>
+          <th>Variação</th>
+          <th title="Rentabilidade ponderada pelo tempo (TWR / Sistema de Cotas)">Rentabilidade</th>
+          <th title="Dividend Yield 12M">DY</th>
+          <th title="Preço sobre Valor Patrimonial (abaixo de 1,00 = desconto)">P/VP</th>
+          <th title="Proventos recebidos nos últimos 12 meses e Yield on Cost">Proventos (12M)</th>
+          <th>% Carteira</th>
+        </tr>`;
+      }
+      if (groupKey === 'tesouro_direto') {
+        return `<tr>
+          <th class="text-left">Ativo</th>
+          <th>Qtd.</th>
+          <th>Preço Médio</th>
+          <th>Cotação / PU</th>
+          <th>Valor Aplicado</th>
+          <th>Saldo Atual</th>
+          <th>Variação</th>
+          <th title="Rentabilidade ponderada pelo tempo (TWR / Sistema de Cotas)">Rentabilidade</th>
+          <th>Taxa / Venc.</th>
+          <th>% Carteira</th>
+        </tr>`;
+      }
+      if (groupKey === 'renda_fixa') {
+        return `<tr>
+          <th class="text-left">Ativo</th>
+          <th>Valor Aplicado</th>
+          <th>Saldo Atual</th>
+          <th>Variação</th>
+          <th title="Rentabilidade ponderada pelo tempo (TWR / Sistema de Cotas)">Rentabilidade</th>
+          <th>Indexador / Taxa</th>
+          <th>Vencimento</th>
+          <th>% Carteira</th>
+        </tr>`;
+      }
+      // ETFs, BDRs, Criptomoedas
+      return `<tr>
+        <th class="text-left">Ativo</th>
+        <th>Qtd.</th>
+        <th>Preço Médio</th>
+        <th>Cotação</th>
+        <th>Valor Aplicado</th>
+        <th>Saldo Atual</th>
+        <th>Variação</th>
+        <th title="Rentabilidade ponderada pelo tempo (TWR / Sistema de Cotas)">Rentabilidade</th>
+        <th>% Carteira</th>
+      </tr>`;
+    };
+
+    const renderRow = (h, groupKey) => {
       const capCls = h.capitalGain >= 0 ? 'txt-green' : 'txt-red';
       const sign = h.capitalGain >= 0 ? '+' : '';
-      const isStock = h.assetClass === 'acao';
-      const isTd = h.marketSource === 'tesouro_direto';
+      const isStock = groupKey === 'acao';
+      const isTd = groupKey === 'tesouro_direto';
       const valBadge = h.valuation ? `<span class="muted-note" title="Consenso Valuation"> • ${h.valuation.consensusCount}/4</span>` : '';
-      let subLine = h.sector || '';
-      if (isTd) {
-        const parts = [];
-        if (h.sector) parts.push(h.sector);
-        if (h.maturityDate) parts.push(`Venc. ${h.maturityDate}`);
-        if (h.marketRate !== null && h.marketRate !== undefined) parts.push(fmtPct(h.marketRate));
-        subLine = parts.join(' • ');
-      }
-      const priceSub = isTd && h.marketBaseDate ? `<div class="ticker-name-sub">PU Tesouro ${esc(h.marketBaseDate)}</div>` : '';
-      const netSub = isTd && Number(h.estimatedIr) > 0 && h.netValue !== undefined
-        ? `<div class="ticker-name-sub pf-money">Líq. est.: ${fmtMoney(h.netValue)}</div>`
-        : '';
+      const subLine = h.sector || '';
       const twr = Number(h.twrPct ?? h.totalReturnPct ?? 0);
       const twrCls = twr > 0.005 ? 'pos' : (twr < -0.005 ? 'neg' : 'flat');
       const twrArrow = twr > 0.005 ? '↗' : (twr < -0.005 ? '↘' : '→');
-      const dyHtml = (h.assetClass !== 'renda_fixa' && h.dy !== null && h.dy !== undefined && Number.isFinite(Number(h.dy)))
-        ? fmtPct(Number(h.dy))
-        : '—';
-      const v = h.valuation || null;
-      const dcfCell = v
-        ? fmtValUpsideCell(v.dcfPrice, v.dcfUpside, 'Fluxo de Caixa Descontado (DCF padrão)')
-        : '<td>—</td>';
-      const projTitle = v
-        ? (v.projectiveSaved ? 'Preço Teto Projetivo (premissa salva)' : 'Preço Teto Projetivo (padrão: DY 9%, Payout 80%, Cresc. 0%)')
-        : '';
-      const projCell = v
-        ? fmtValUpsideCell(v.projectivePrice, v.projectiveMargin, projTitle)
-        : '<td>—</td>';
-      return `
-        <tr class="${isStock ? 'clickable-stock' : ''}" data-pf-ticker="${esc(h.ticker)}" data-pf-class="${esc(h.assetClass)}">
-          <td class="td-ticker" title="${esc(h.name || h.ticker)}">
-            <span class="ticker-sym">${esc(h.ticker)}</span>${valBadge}
-            <div class="ticker-name-sub">${esc(subLine)}</div>
-          </td>
+
+      const ativoCell = `<td class="td-ticker" title="${esc(h.name || h.ticker)}">
+          <span class="ticker-sym">${esc(h.ticker)}</span>${valBadge}
+          <div class="ticker-name-sub">${esc(subLine)}</div>
+        </td>`;
+      const varCell = `<td class="${capCls} pf-var-cell">
+          <div class="pf-money">${sign}${fmtMoney(h.capitalGain)}</div>
+          <div class="pf-var-pct">${sign}${fmtPct(h.capitalGainPct)}</div>
+        </td>`;
+      const twrCell = `<td><span class="pf-rent-pill ${twrCls}" title="Rentabilidade ponderada pelo tempo (TWR / Sistema de Cotas), incluindo proventos e sem distorção de aportes/retiradas">${fmtPct(twr)} ${twrArrow}</span></td>`;
+      const weightCell = `<td><strong>${fmtPct(h.weightPct)}</strong></td>`;
+
+      if (groupKey === 'acao') {
+        const dyHtml = (h.dy !== null && h.dy !== undefined && Number.isFinite(Number(h.dy))) ? fmtPct(Number(h.dy)) : '—';
+        const v = h.valuation || null;
+        const dcfCell = v ? fmtValUpsideCell(v.dcfPrice, v.dcfUpside, 'Fluxo de Caixa Descontado (DCF padrão)') : '<td>—</td>';
+        const projTitle = v
+          ? (v.projectiveSaved ? 'Preço Teto Projetivo (premissa salva)' : 'Preço Teto Projetivo (padrão: DY 9%, Payout 80%, Cresc. 0%)')
+          : '';
+        const projCell = v ? fmtValUpsideCell(v.projectivePrice, v.projectiveMargin, projTitle) : '<td>—</td>';
+        return `<tr class="clickable-stock" data-pf-ticker="${esc(h.ticker)}" data-pf-class="${esc(h.assetClass)}">
+          ${ativoCell}
+          <td class="pf-money">${fmtMoney(h.avgPrice)}</td>
+          <td class="pf-money">${fmtMoney(h.currentPrice)}</td>
+          <td class="pf-money">${fmtMoney(h.invested)}</td>
+          <td class="pf-money"><strong>${fmtMoney(h.currentValue)}</strong></td>
+          ${varCell}
+          ${twrCell}
+          <td>${dyHtml}</td>
+          ${dcfCell}
+          ${projCell}
+          ${weightCell}
+        </tr>`;
+      }
+
+      if (groupKey === 'fii') {
+        const dyHtml = (h.dy !== null && h.dy !== undefined && Number.isFinite(Number(h.dy))) ? fmtPct(Number(h.dy)) : '—';
+        const hasPvp = h.pvp !== null && h.pvp !== undefined && Number.isFinite(Number(h.pvp));
+        const pvpVal = hasPvp ? Number(h.pvp) : null;
+        const pvpCls = hasPvp ? (pvpVal <= 1.00 ? 'txt-green' : (pvpVal > 1.05 ? 'txt-amber' : '')) : '';
+        const pvpHtml = hasPvp ? `<span class="${pvpCls}"><strong>${fmtNum(pvpVal, 2)}</strong></span>` : '—';
+        return `<tr data-pf-ticker="${esc(h.ticker)}" data-pf-class="${esc(h.assetClass)}">
+          ${ativoCell}
+          <td class="pf-money">${fmtMoney(h.avgPrice)}</td>
+          <td class="pf-money">${fmtMoney(h.currentPrice)}</td>
+          <td class="pf-money">${fmtMoney(h.invested)}</td>
+          <td class="pf-money"><strong>${fmtMoney(h.currentValue)}</strong></td>
+          ${varCell}
+          ${twrCell}
+          <td>${dyHtml}</td>
+          <td>${pvpHtml}</td>
+          <td class="pf-money">${fmtMoney(h.dividends12m)}<div class="ticker-name-sub">YoC: ${fmtPct(h.yocPct)}</div></td>
+          ${weightCell}
+        </tr>`;
+      }
+
+      if (isTd) {
+        const priceSub = h.marketBaseDate ? `<div class="ticker-name-sub">PU Tesouro ${esc(h.marketBaseDate)}</div>` : '';
+        const netSub = Number(h.estimatedIr) > 0 && h.netValue !== undefined
+          ? `<div class="ticker-name-sub pf-money">Líq. est.: ${fmtMoney(h.netValue)}</div>`
+          : '';
+        const vencSub = h.maturityDate ? `<div class="ticker-name-sub">Venc. ${esc(h.maturityDate)}</div>` : '';
+        return `<tr data-pf-ticker="${esc(h.ticker)}" data-pf-class="${esc(h.assetClass)}">
+          ${ativoCell}
+          <td>${fmtQty(h.quantity)}</td>
           <td class="pf-money">${fmtMoney(h.avgPrice)}</td>
           <td class="pf-money">${fmtMoney(h.currentPrice)}${priceSub}</td>
           <td class="pf-money">${fmtMoney(h.invested)}</td>
           <td class="pf-money"><strong>${fmtMoney(h.currentValue)}</strong>${netSub}</td>
-          <td class="${capCls} pf-var-cell">
-            <div class="pf-money">${sign}${fmtMoney(h.capitalGain)}</div>
-            <div class="pf-var-pct">${sign}${fmtPct(h.capitalGainPct)}</div>
-          </td>
-          <td><span class="pf-rent-pill ${twrCls}" title="Rentabilidade ponderada pelo tempo (TWR / Sistema de Cotas), incluindo proventos e sem distorção de aportes/retiradas">${fmtPct(twr)} ${twrArrow}</span></td>
-          <td>${dyHtml}</td>
-          ${dcfCell}
-          ${projCell}
-          <td><strong>${fmtPct(h.weightPct)}</strong></td>
-        </tr>
-      `;
+          ${varCell}
+          ${twrCell}
+          <td><strong>${esc(fmtFixedRate(h))}</strong>${vencSub}</td>
+          ${weightCell}
+        </tr>`;
+      }
+
+      if (groupKey === 'renda_fixa') {
+        const grossSub = Number(h.estimatedIr) > 0 && h.grossValue !== undefined
+          ? `<div class="ticker-name-sub pf-money">Bruto: ${fmtMoney(h.grossValue)}</div>`
+          : '';
+        const exemptSub = h.isTaxExempt ? '<div class="ticker-name-sub txt-green">Isento IR</div>' : '';
+        return `<tr data-pf-ticker="${esc(h.ticker)}" data-pf-class="${esc(h.assetClass)}">
+          ${ativoCell}
+          <td class="pf-money">${fmtMoney(h.invested)}</td>
+          <td class="pf-money"><strong>${fmtMoney(h.currentValue)}</strong>${grossSub}</td>
+          ${varCell}
+          ${twrCell}
+          <td><strong>${esc(fmtFixedRate(h))}</strong>${exemptSub}</td>
+          <td>${esc(h.maturityDate || '—')}</td>
+          ${weightCell}
+        </tr>`;
+      }
+
+      // ETFs, BDRs, Criptomoedas
+      return `<tr data-pf-ticker="${esc(h.ticker)}" data-pf-class="${esc(h.assetClass)}">
+        ${ativoCell}
+        <td>${fmtQty(h.quantity)}</td>
+        <td class="pf-money">${fmtMoney(h.avgPrice)}</td>
+        <td class="pf-money">${fmtMoney(h.currentPrice)}</td>
+        <td class="pf-money">${fmtMoney(h.invested)}</td>
+        <td class="pf-money"><strong>${fmtMoney(h.currentValue)}</strong></td>
+        ${varCell}
+        ${twrCell}
+        ${weightCell}
+      </tr>`;
     };
 
     container.innerHTML = activeGroups.map(meta => {
@@ -306,19 +457,7 @@
       const rentArrow = rentPct > 0.005 ? '↗' : (rentPct < -0.005 ? '↘' : '→');
 
       const isOpen = pfState.classFilter !== 'all' || pfState.expandedGroups.has(meta.key);
-      const theadHtml = `<tr>
-          <th class="text-left">Ativo</th>
-          <th>Preço Médio</th>
-          <th>${meta.fixed ? 'Cotação / PU' : 'Cotação'}</th>
-          <th>Valor Aplicado</th>
-          <th>Saldo Atual</th>
-          <th>Variação</th>
-          <th title="Rentabilidade ponderada pelo tempo (TWR / Sistema de Cotas)">Rentabilidade</th>
-          <th title="Dividend Yield 12M">DY</th>
-          <th title="Fluxo de Caixa Descontado (DCF)">Fluxo de Caixa<br/>Descontado</th>
-          <th title="Preço Teto Projetivo (Barsi)">Preço Teto<br/>Projetivo</th>
-          <th>% Carteira</th>
-        </tr>`;
+      const theadHtml = getTheadHtml(meta.key);
 
       return `
         <div class="pf-group-card${isOpen ? ' open' : ''}" data-group-key="${esc(meta.key)}">
@@ -355,7 +494,7 @@
             <div class="table-scroll">
               <table class="ranking-table pf-table">
                 <thead>${theadHtml}</thead>
-                <tbody>${items.map(h => renderRow(h, meta.fixed)).join('')}</tbody>
+                <tbody>${items.map(h => renderRow(h, meta.key)).join('')}</tbody>
               </table>
             </div>
           </div>
