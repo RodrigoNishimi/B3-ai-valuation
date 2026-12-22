@@ -18,7 +18,7 @@
     s = s.replace(/R\$/gi, '').replace(/%/g, '').replace(/\s+/g, '');
     if (s.includes(',')) {
       s = s.replace(/\./g, '').replace(',', '.');
-    } else if (/^-?\d{1,3}(\.\d{3})+$/.test(s)) {
+    } else if (/^-?[1-9]\d{0,2}(\.\d{3})+$/.test(s)) {
       s = s.replace(/\./g, '');
     }
     const n = Number(s);

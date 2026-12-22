@@ -993,7 +993,7 @@
           <div class="form-row-2">
             <div class="form-group pf-ac-wrap">
               <label for="txTicker">Ticker / Título</label>
-              <input type="text" id="txTicker" class="inp-full" placeholder="Ex: PETR4, HGLG11, IVVB11, CDB 110% CDI" autocomplete="off" />
+              <input type="text" id="txTicker" class="inp-full" placeholder="Ex: PETR4, HGLG11, IVVB11, BTC, CDB 110% CDI" autocomplete="off" />
               <div id="txAutocomplete" class="pf-autocomplete hidden"></div>
             </div>
             <div class="form-group">
@@ -1009,7 +1009,7 @@
             </div>
             <div class="form-group">
               <label for="txQty">Quantidade</label>
-              <input type="text" id="txQty" class="inp-full" value="1" />
+              <input type="text" id="txQty" class="inp-full" value="1" inputmode="decimal" placeholder="Ex: 10 ou 0,00050000" title="Aceita frações muito pequenas (até 10 casas decimais, ex: 0,00005000 BTC)" />
             </div>
             <div class="form-group">
               <label for="txPrice">Preço Unit. / Valor (R$)</label>
@@ -1017,14 +1017,10 @@
             </div>
           </div>
 
-          <div class="form-row-3">
+          <div class="form-row-2">
             <div class="form-group">
               <label for="txFees">Taxas / Corretagem (R$)</label>
               <input type="text" id="txFees" class="inp-full" value="0,00" />
-            </div>
-            <div class="form-group">
-              <label for="txBroker">Corretora / Banco</label>
-              <input type="text" id="txBroker" class="inp-full" placeholder="Ex: BTG, Inter, XP, NuInvest" />
             </div>
             <div class="form-group">
               <label for="txSector">Setor (opcional)</label>

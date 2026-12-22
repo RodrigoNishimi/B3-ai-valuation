@@ -50,6 +50,18 @@ FIXED_INCOME_TEMPLATES = [
     {"ticker": "LCA 90% CDI", "name": "LCA Isenta IR 90% CDI", "assetClass": "renda_fixa", "sector": "Renda Fixa", "indexer": "CDI", "rate": 90.0, "isTaxExempt": True},
 ]
 
+CRYPTO_TEMPLATES = [
+    {"ticker": "BTC", "name": "Bitcoin", "assetClass": "cripto", "sector": "Criptomoedas", "binanceSymbol": "BTCBRL"},
+    {"ticker": "ETH", "name": "Ethereum", "assetClass": "cripto", "sector": "Criptomoedas", "binanceSymbol": "ETHBRL"},
+    {"ticker": "SOL", "name": "Solana", "assetClass": "cripto", "sector": "Criptomoedas", "binanceSymbol": "SOLBRL"},
+    {"ticker": "USDT", "name": "Tether (Dólar Digital)", "assetClass": "cripto", "sector": "Criptomoedas", "binanceSymbol": "USDTBRL"},
+    {"ticker": "BNB", "name": "BNB", "assetClass": "cripto", "sector": "Criptomoedas", "binanceSymbol": "BNBBRL"},
+    {"ticker": "XRP", "name": "XRP (Ripple)", "assetClass": "cripto", "sector": "Criptomoedas", "binanceSymbol": "XRPBRL"},
+    {"ticker": "ADA", "name": "Cardano", "assetClass": "cripto", "sector": "Criptomoedas", "binanceSymbol": "ADABRL"},
+    {"ticker": "DOGE", "name": "Dogecoin", "assetClass": "cripto", "sector": "Criptomoedas", "binanceSymbol": "DOGEBRL"},
+]
+CRYPTO_SYMBOLS: dict[str, dict[str, Any]] = {item["ticker"]: item for item in CRYPTO_TEMPLATES}
+
 _SECTOR_PALETTE = [
     "#38bdf8", "#a78bfa", "#10b981", "#f59e0b", "#60a5fa", "#fb7185",
     "#2dd4bf", "#facc15", "#818cf8", "#34d399", "#fb923c", "#94a3b8",
@@ -330,9 +342,171 @@ async def get_tesouro_direto_catalog(
     return catalog
 
 
-async def search_assets(root_dir: str | Path, query: str, limit: int = 15) -> list[dict[str, Any]]:
+def _round_asset_price(val: float) -> float:
+    return round(val, 4 if 0.0 < abs(val) < 1.0 else 2)
+
+
+async def get_crypto_quotes_brl(
+    root_dir: str | Path,
+    symbols: list[str] | None = None,
+    force_refresh: bool = False,
+) -> dict[str, dict[str, Any]]:
+    cache_path = Path(root_dir) / "data" / "crypto_quotes_cache.json"
+    raw_cache = read_json_file(cache_path)
+    cache: dict[str, Any] = raw_cache if isinstance(raw_cache, dict) else {}
+    now = time.time()
+    ttl_sec = 300.0  # 5 min
+
+    req_syms = [s.strip().upper() for s in (symbols or list(CRYPTO_SYMBOLS.keys())) if s and s.strip()]
+    req_syms = list(dict.fromkeys(req_syms))
+    cached_items: dict[str, dict[str, Any]] = cache.get("items") if isinstance(cache.get("items"), dict) else {}
+    cache_fresh = (not force_refresh) and ((now - float(cache.get("fetchedAt") or 0.0)) < ttl_sec)
+
+    out: dict[str, dict[str, Any]] = {}
+    missing: list[str] = []
+    for sym in req_syms:
+        ent = cached_items.get(sym)
+        if cache_fresh and isinstance(ent, dict) and float(ent.get("price") or 0.0) > 0:
+            out[sym] = ent
+        else:
+            missing.append(sym)
+
+    if not missing:
+        return out
+
+    fetched: dict[str, dict[str, Any]] = {}
+    async with create_async_client(timeout=8.0) as client:
+        # 1) Primary: Binance batch BRL pairs (single fast zero-key request)
+        binance_pairs = [f"{s}BRL" for s in missing]
+        if binance_pairs:
+            try:
+                import json as _json
+                from urllib.parse import quote as _url_quote
+
+                url = "https://api.binance.com/api/v3/ticker/price?symbols=" + _url_quote(
+                    _json.dumps(binance_pairs, separators=(",", ":"))
+                )
+                resp = await client.get(url, timeout=8.0)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if isinstance(data, list):
+                        for row in data:
+                            pair = str(row.get("symbol") or "").upper()
+                            if not pair.endswith("BRL"):
+                                continue
+                            tk = pair[:-3]
+                            price = parse_pt_number(row.get("price"))
+                            if price is None or price <= 0:
+                                continue
+                            meta = CRYPTO_SYMBOLS.get(tk) or {}
+                            fetched[tk] = {
+                                "ticker": tk,
+                                "name": str(meta.get("name") or tk),
+                                "price": _round_asset_price(price),
+                                "sector": "Criptomoedas",
+                                "dy": None,
+                                "pvp": None,
+                                "logo": "",
+                                "source": "binance_brl",
+                            }
+            except Exception:
+                pass
+
+        # 2) Fallback per missing symbol: Mercado Bitcoin -> AwesomeAPI
+        still_missing = [s for s in missing if s not in fetched]
+
+        async def _fallback_one(tk: str) -> tuple[str, dict[str, Any] | None]:
+            meta = CRYPTO_SYMBOLS.get(tk) or {}
+            name = str(meta.get("name") or tk)
+            # Mercado Bitcoin
+            try:
+                r = await client.get(f"https://www.mercadobitcoin.net/api/{tk}/ticker/", timeout=6.0)
+                if r.status_code == 200:
+                    price = parse_pt_number(((r.json() or {}).get("ticker") or {}).get("last"))
+                    if price is not None and price > 0:
+                        return tk, {
+                            "ticker": tk,
+                            "name": name,
+                            "price": _round_asset_price(price),
+                            "sector": "Criptomoedas",
+                            "dy": None,
+                            "pvp": None,
+                            "logo": "",
+                            "source": "mercado_bitcoin",
+                        }
+            except Exception:
+                pass
+            # AwesomeAPI
+            try:
+                r = await client.get(f"https://economia.awesomeapi.com.br/json/last/{tk}-BRL", timeout=6.0)
+                if r.status_code == 200:
+                    key = f"{tk}BRL"
+                    price = parse_pt_number(((r.json() or {}).get(key) or {}).get("bid"))
+                    if price is not None and price > 0:
+                        return tk, {
+                            "ticker": tk,
+                            "name": name,
+                            "price": _round_asset_price(price),
+                            "sector": "Criptomoedas",
+                            "dy": None,
+                            "pvp": None,
+                            "logo": "",
+                            "source": "awesomeapi",
+                        }
+            except Exception:
+                pass
+            return tk, None
+
+        if still_missing:
+            fb_results = await asyncio.gather(*[_fallback_one(tk) for tk in still_missing])
+            for tk, info in fb_results:
+                if info:
+                    fetched[tk] = info
+
+    if fetched:
+        merged_items = dict(cached_items)
+        merged_items.update(fetched)
+        write_json_file(cache_path, {"fetchedAt": now, "items": merged_items})
+        out.update(fetched)
+
+    # Return stale cached entries if network failed completely for any symbol
+    for sym in missing:
+        if sym not in out and isinstance(cached_items.get(sym), dict) and float(cached_items[sym].get("price") or 0.0) > 0:
+            out[sym] = cached_items[sym]
+    return out
+
+
+async def search_assets(
+    root_dir: str | Path,
+    query: str,
+    limit: int = 15,
+    asset_class: str | None = None,
+) -> list[dict[str, Any]]:
     q = str(query or "").strip().upper()
+    ac_filter = str(asset_class or "").strip().lower()
+
     if not q:
+        if ac_filter == "cripto":
+            try:
+                c_quotes = await get_crypto_quotes_brl(root_dir)
+            except Exception:
+                c_quotes = {}
+            items = []
+            for tpl in CRYPTO_TEMPLATES:
+                tk = tpl["ticker"]
+                qinfo = c_quotes.get(tk) or {}
+                items.append(
+                    {
+                        "ticker": tk,
+                        "name": tpl["name"],
+                        "assetClass": "cripto",
+                        "sector": tpl.get("sector") or "Criptomoedas",
+                        "price": qinfo.get("price"),
+                    }
+                )
+            return items[:limit]
+        if ac_filter == "renda_fixa":
+            return list(FIXED_INCOME_TEMPLATES[:limit])
         return []
 
     stocks_cache = read_json_file(Path(root_dir) / "data" / "stocks_cache.json") or {}
@@ -357,6 +531,34 @@ async def search_assets(root_dir: str | Path, query: str, limit: int = 15) -> li
         seen.add(key)
         rank = 0 if tk == q else (1 if tk.startswith(q) else 2)
         matches.append((rank, item))
+
+    # Cryptocurrencies (BTC, ETH, SOL, etc.) with live BRL price when matching
+    matched_cryptos = [
+        tpl
+        for tpl in CRYPTO_TEMPLATES
+        if q in f"{tpl['ticker']} {tpl['name'].upper()}"
+    ]
+    crypto_quotes: dict[str, dict[str, Any]] = {}
+    if matched_cryptos:
+        try:
+            crypto_quotes = await get_crypto_quotes_brl(
+                root_dir,
+                symbols=[t["ticker"] for t in matched_cryptos],
+            )
+        except Exception:
+            crypto_quotes = {}
+    for tpl in matched_cryptos:
+        tk = tpl["ticker"]
+        qinfo = crypto_quotes.get(tk) or {}
+        _score_add(
+            {
+                "ticker": tk,
+                "name": tpl["name"],
+                "assetClass": "cripto",
+                "sector": tpl.get("sector") or "Criptomoedas",
+                "price": qinfo.get("price"),
+            }
+        )
 
     # Active Tesouro Direto bonds with official PU
     seen_td_names: set[str] = set()
@@ -423,7 +625,14 @@ async def search_assets(root_dir: str | Path, query: str, limit: int = 15) -> li
             }
         )
 
-    matches.sort(key=lambda pair: (pair[0], len(pair[1]["ticker"]), pair[1]["ticker"]))
+    matches.sort(
+        key=lambda pair: (
+            pair[0],
+            0 if (ac_filter and pair[1].get("assetClass") == ac_filter) else 1,
+            len(pair[1]["ticker"]),
+            pair[1]["ticker"],
+        )
+    )
     return [pair[1] for pair in matches[:limit]]
 
 
@@ -449,6 +658,7 @@ async def fetch_live_quotes_for_tickers(
     root_dir: str | Path,
     tickers: list[str],
     force_refresh: bool = False,
+    crypto_tickers: set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     stocks_cache = read_json_file(Path(root_dir) / "data" / "stocks_cache.json") or {}
     stocks_by_tk = {s["ticker"]: s for s in (stocks_cache.get("stocks") or [])}
@@ -457,10 +667,16 @@ async def fetch_live_quotes_for_tickers(
         get_brapi_multi_catalog(root_dir, force_refresh=force_refresh),
     )
 
+    crypto_set = {c.strip().upper() for c in (crypto_tickers or set()) if c and c.strip()}
     quotes: dict[str, dict[str, Any]] = {}
     need_yahoo: list[str] = []
+    need_crypto: list[str] = []
 
     for raw_tk in set(t.strip().upper() for t in tickers if t and t.strip()):
+        if raw_tk in CRYPTO_SYMBOLS or raw_tk in crypto_set:
+            need_crypto.append(raw_tk)
+            continue
+
         st = stocks_by_tk.get(raw_tk)
         fii = fii_cat.get(raw_tk)
         br = brapi_cat.get(raw_tk)
@@ -506,6 +722,10 @@ async def fetch_live_quotes_for_tickers(
                 need_yahoo.append(raw_tk)
         else:
             need_yahoo.append(raw_tk)
+
+    if need_crypto:
+        crypto_res = await get_crypto_quotes_brl(root_dir, symbols=need_crypto, force_refresh=force_refresh)
+        quotes.update(crypto_res)
 
     if need_yahoo:
         async with create_async_client(timeout=8.0) as client:
@@ -750,11 +970,13 @@ async def get_portfolio_price_history(
     tickers: list[str],
     earliest_date: date | None = None,
     force_refresh: bool = False,
+    crypto_tickers: set[str] | None = None,
 ) -> dict[str, dict[str, float]]:
     clean_tks = sorted({str(t or "").strip().upper() for t in tickers if str(t or "").strip()})
     if not clean_tks:
         return {}
 
+    crypto_set = {c.strip().upper() for c in (crypto_tickers or set()) if c and c.strip()}
     cache_path = Path(root_dir) / "data" / "portfolio_history_cache.json"
     raw_cache = read_json_file(cache_path)
     cache: dict[str, Any] = raw_cache if isinstance(raw_cache, dict) else {}
@@ -765,36 +987,81 @@ async def get_portfolio_price_history(
 
     to_fetch: list[str] = []
     for tk in clean_tks:
+        is_crypto = tk in CRYPTO_SYMBOLS or tk in crypto_set
         entry = cache.get(tk)
         if (
             force_refresh
             or not isinstance(entry, dict)
             or (now - float(entry.get("fetchedAt") or 0.0)) >= ttl_sec
             or not isinstance(entry.get("series"), dict)
-            or (use_10y and entry.get("range") != "10y")
+            or (not is_crypto and use_10y and entry.get("range") != "10y")
         ):
             to_fetch.append(tk)
 
     if to_fetch:
+        async def _fetch_yahoo_series(client: httpx.AsyncClient, symbol: str, y_rng: str) -> dict[str, float]:
+            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range={y_rng}"
+            resp = await client.get(url, timeout=10.0)
+            resp.raise_for_status()
+            res = resp.json()["chart"]["result"][0]
+            ts = res.get("timestamp") or []
+            closes = ((res.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
+            series: dict[str, float] = {}
+            for t_val, c_val in zip(ts, closes):
+                if c_val is None:
+                    continue
+                try:
+                    fv = float(c_val)
+                except (TypeError, ValueError):
+                    continue
+                if fv > 0 and not math.isnan(fv):
+                    dt_s = datetime.fromtimestamp(int(t_val), tz=timezone.utc).strftime("%Y-%m-%d")
+                    series[dt_s] = round(fv, 4)
+            return series
+
         async def _fetch_one(client: httpx.AsyncClient, tk: str) -> tuple[str, dict[str, float]]:
+            if tk in CRYPTO_SYMBOLS or tk in crypto_set:
+                # 1) Primary: Binance daily klines in BRL
+                try:
+                    url = f"https://api.binance.com/api/v3/klines?symbol={tk}BRL&interval=1d&limit=1000"
+                    resp = await client.get(url, timeout=10.0)
+                    if resp.status_code == 200:
+                        rows = resp.json()
+                        if isinstance(rows, list) and rows:
+                            series: dict[str, float] = {}
+                            for row in rows:
+                                if not isinstance(row, list) or len(row) < 5:
+                                    continue
+                                fv = parse_pt_number(row[4])
+                                if fv is not None and fv > 0:
+                                    dt_s = datetime.fromtimestamp(int(row[0]) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+                                    series[dt_s] = round(fv, 4)
+                            if series:
+                                return tk, series
+                except Exception:
+                    pass
+                # 2) Fallback: Yahoo {tk}-USD * BRL=X
+                try:
+                    usd_s, fx_s = await asyncio.gather(
+                        _fetch_yahoo_series(client, f"{tk}-USD", rng),
+                        _fetch_yahoo_series(client, "BRL=X", rng),
+                    )
+                    if usd_s and fx_s:
+                        last_fx = 0.0
+                        series = {}
+                        for dt_s in sorted(usd_s.keys()):
+                            fx = fx_s.get(dt_s) or _lookup_price_on_date(fx_s, dt_s, last_fx)
+                            if fx > 0:
+                                last_fx = fx
+                                series[dt_s] = round(usd_s[dt_s] * fx, 4)
+                        if series:
+                            return tk, series
+                except Exception:
+                    pass
+                return tk, {}
+
             try:
-                url = f"https://query1.finance.yahoo.com/v8/finance/chart/{tk}.SA?interval=1d&range={rng}"
-                resp = await client.get(url, timeout=10.0)
-                resp.raise_for_status()
-                res = resp.json()["chart"]["result"][0]
-                ts = res.get("timestamp") or []
-                closes = ((res.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
-                series: dict[str, float] = {}
-                for t_val, c_val in zip(ts, closes):
-                    if c_val is None:
-                        continue
-                    try:
-                        fv = float(c_val)
-                    except (TypeError, ValueError):
-                        continue
-                    if fv > 0 and not math.isnan(fv):
-                        dt_s = datetime.fromtimestamp(int(t_val), tz=timezone.utc).strftime("%Y-%m-%d")
-                        series[dt_s] = round(fv, 4)
+                series = await _fetch_yahoo_series(client, f"{tk}.SA", rng)
                 return tk, series
             except Exception:
                 return tk, {}
@@ -883,7 +1150,7 @@ def compute_asset_twr(
 
         # 1) Mark-to-market before cashflows + include dividends paid on dt_s
         div_val = float(ev["div"])
-        if quotas > 1e-9 and qty > 1e-9 and p > 0:
+        if quotas > 1e-12 and qty > 1e-12 and p > 0:
             equity_before = qty * p + div_val
             quota_price = equity_before / quotas
             if div_val > 0 and quota_price > 0:
@@ -903,7 +1170,7 @@ def compute_asset_twr(
             elif op in ("venda", "resgate"):
                 sell_q = min(qty, q)
                 qty -= sell_q
-                if qty <= 1e-7:
+                if qty <= 1e-12:
                     qty = 0.0
                     quotas = 0.0
                 elif quota_price > 0 and p > 0:
@@ -914,7 +1181,7 @@ def compute_asset_twr(
                     quotas += (q * up) / quota_price
             elif op == "fracao":
                 qty = max(0.0, qty - q)
-                if qty <= 1e-7:
+                if qty <= 1e-12:
                     qty = 0.0
                     quotas = 0.0
             elif op in ("desdobramento", "grupamento") and q > 0:
@@ -1000,7 +1267,7 @@ def compute_group_twr(
         # 1) Mark-to-market group equity BEFORE cashflows + add dividends
         eq = 0.0
         for tk, q in qtys.items():
-            if q <= 1e-8:
+            if q <= 1e-12:
                 continue
             if dt_s == today_str and tk in current_prices and current_prices[tk] > 0:
                 p = float(current_prices[tk])
@@ -1018,7 +1285,7 @@ def compute_group_twr(
                 eq += q * p
 
         div_val = float(ev["div"])
-        if quotas > 1e-9 and eq > 0:
+        if quotas > 1e-12 and eq > 0:
             quota_price = (eq + div_val) / quotas
             if div_val > 0 and quota_price > 0:
                 quotas = max(0.0, eq / quota_price)
@@ -1041,7 +1308,7 @@ def compute_group_twr(
                 sell_q = min(qtys[tk], q)
                 cf = sell_q * (up if up > 0 else last_p.get(tk, 0.0)) - fees
                 qtys[tk] -= sell_q
-                if sum(v for v in qtys.values() if v > 1e-8) <= 1e-7:
+                if sum(v for v in qtys.values() if v > 1e-12) <= 1e-12:
                     quotas = 0.0
                 elif quota_price > 0 and cf > 0:
                     quotas = max(0.0, quotas - cf / quota_price)
@@ -1192,7 +1459,7 @@ def compute_holdings_from_ledger(
                     realized += (sell_q * tx_p - tx_f) - (sell_q * avg_p)
                     cost -= sell_q * avg_p
                     qty -= sell_q
-                    if qty < 1e-8:
+                    if qty < 1e-12:
                         qty = 0.0
                         cost = 0.0
             elif op == "bonificacao":
@@ -1200,7 +1467,7 @@ def compute_holdings_from_ledger(
                 cost += tx_q * tx_p
             elif op == "fracao":
                 qty = max(0.0, qty - tx_q)
-                if qty < 1e-8:
+                if qty < 1e-12:
                     qty = 0.0
                     cost = 0.0
             elif op in ("desdobramento", "grupamento"):
@@ -1208,7 +1475,7 @@ def compute_holdings_from_ledger(
                 if tx_q > 0 and qty > 0:
                     qty *= tx_q
 
-        if qty <= 1e-6:
+        if qty <= 1e-12:
             continue
 
         avg_price = cost / qty if qty > 0 else 0.0
@@ -1295,9 +1562,9 @@ def compute_holdings_from_ledger(
                 "assetClassLabel": ASSET_CLASS_LABELS.get(ac, ac),
                 "sector": sector,
                 "logo": q_info.get("logo") or "",
-                "quantity": round(qty, 6),
-                "avgPrice": round(avg_price, 2),
-                "currentPrice": round(cur_price, 2),
+                "quantity": round(qty, 10),
+                "avgPrice": _round_asset_price(avg_price),
+                "currentPrice": _round_asset_price(cur_price),
                 "invested": round(cost, 2),
                 "currentValue": round(current_val, 2),
                 "capitalGain": round(cap_gain, 2),
@@ -1597,6 +1864,11 @@ async def compute_portfolio_dashboard(
             if str(tx.get("assetClass") or "").lower() != "renda_fixa" and tx.get("ticker")
         }
     )
+    crypto_tickers = {
+        str(tx.get("ticker") or "").strip().upper()
+        for tx in txs
+        if str(tx.get("assetClass") or "").lower() == "cripto" and tx.get("ticker")
+    }
 
     has_tesouro = any(
         str(tx.get("assetClass") or "").lower() == "renda_fixa"
@@ -1614,9 +1886,9 @@ async def compute_portfolio_dashboard(
 
     macro_rates, quotes_map, tesouro_catalog, price_history = await asyncio.gather(
         get_bcb_macro_rates(),
-        fetch_live_quotes_for_tickers(root_dir, var_tickers, force_refresh=refresh_quotes) if var_tickers else asyncio.sleep(0, result={}),
+        fetch_live_quotes_for_tickers(root_dir, var_tickers, force_refresh=refresh_quotes, crypto_tickers=crypto_tickers) if var_tickers else asyncio.sleep(0, result={}),
         get_tesouro_direto_catalog(root_dir, force_refresh=refresh_quotes) if has_tesouro else asyncio.sleep(0, result={}),
-        get_portfolio_price_history(root_dir, var_tickers, earliest_date=earliest_dt, force_refresh=refresh_quotes) if var_tickers else asyncio.sleep(0, result={}),
+        get_portfolio_price_history(root_dir, var_tickers, earliest_date=earliest_dt, force_refresh=refresh_quotes, crypto_tickers=crypto_tickers) if var_tickers else asyncio.sleep(0, result={}),
     )
 
     stocks_cache = read_json_file(Path(root_dir) / "data" / "stocks_cache.json") or {}
@@ -1861,6 +2133,9 @@ def export_portfolio_csv(holdings: list[dict[str, Any]]) -> bytes:
     def _fmt(v: Any) -> str:
         if v is None:
             return ""
+        if isinstance(v, float):
+            s = f"{v:.10f}".rstrip("0").rstrip(".") or "0"
+            return s.replace(".", ",")
         return str(v).replace(".", ",")
 
     lines = [

@@ -371,8 +371,8 @@ async def api_pf_dashboard(refresh_quotes: str = "0"):
 
 
 @app.get("/api/portfolio/asset-lookup")
-async def api_pf_asset_lookup(q: str = "") -> dict[str, Any]:
-    items = await search_assets(ROOT_DIR, q, limit=15)
+async def api_pf_asset_lookup(q: str = "", asset_class: str = "") -> dict[str, Any]:
+    items = await search_assets(ROOT_DIR, q, limit=15, asset_class=(asset_class or None))
     return {"items": items}
 
 
@@ -400,7 +400,7 @@ async def api_pf_add_tx(request: Request):
         "assetClass": str(body.get("assetClass") or "acao").lower(),
         "ticker": ticker,
         "name": str(body.get("name") or ticker).strip(),
-        "quantity": round(qty, 8),
+        "quantity": round(qty, 10),
         "unitPrice": round(unit_p, 6),
         "fees": round(parse_pt_number(body.get("fees")) or 0.0, 2),
         "broker": str(body.get("broker") or "").strip(),
@@ -449,8 +449,17 @@ async def api_pf_update_tx(tx_id: str, request: Request):
     for num_field in ("quantity", "unitPrice", "fees", "rate", "manualCurrentValue"):
         if num_field in body:
             parsed = parse_pt_number(body[num_field])
-            if parsed is not None:
-                found[num_field] = parsed
+            if num_field == "quantity":
+                if parsed is None or parsed <= 0:
+                    raise HTTPException(status_code=400, detail="Quantidade deve ser maior que zero.")
+                found[num_field] = round(parsed, 10)
+            elif parsed is not None:
+                if num_field == "unitPrice":
+                    found[num_field] = round(parsed, 6)
+                elif num_field == "fees":
+                    found[num_field] = round(parsed, 2)
+                else:
+                    found[num_field] = parsed
     if "isTaxExempt" in body:
         found["isTaxExempt"] = bool(body["isTaxExempt"])
 

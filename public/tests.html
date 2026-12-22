@@ -88,10 +88,14 @@
       }
 
       // 1. Parsers & Formatters
-      test('Parser/Format', 'parsePt converte valores monetários, percentuais e inteiros pt-BR', () => {
+      test('Parser/Format', 'parsePt converte valores monetários, percentuais, inteiros pt-BR e decimais pequenos', () => {
         assertClose(C.parsePt('R$ 35,60'), 35.6, 0.001, 'R$ 35,60');
         assertClose(C.parsePt('12,52%'), 12.52, 0.001, '12,52%');
         assertClose(C.parsePt('1.941.400.000'), 1941400000, 0.1, 'milhar sem decimal');
+        assertClose(C.parsePt('1.000'), 1000, 0.001, 'milhar 1.000');
+        assertClose(C.parsePt('0.001'), 0.001, 1e-9, 'decimal com ponto 0.001');
+        assertClose(C.parsePt('0.00000001'), 1e-8, 1e-12, 'satoshi com ponto');
+        assertClose(C.parsePt('0,00000001'), 1e-8, 1e-12, 'satoshi com virgula');
         assertClose(C.parsePt('-0,46'), -0.46, 0.001, 'negativo');
         assert(C.parsePt('-') === null, 'hífen -> null');
         assert(C.parsePt('N/A') === null, 'N/A -> null');

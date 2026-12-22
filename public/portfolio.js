@@ -14,8 +14,30 @@
     privacy: false,
     pendingB3File: null,
     lastWebPrompt: '',
-    acTimer: null
+    acTimer: null,
+    autoFilledPrice: false
   };
+
+  function fmtQty(raw) {
+    const q = Number(raw);
+    if (!Number.isFinite(q)) return '0';
+    if (Math.abs(q - Math.round(q)) < 1e-10) return fmtNum(q, 0);
+    const maxDec = Math.abs(q) > 0 && Math.abs(q) < 1e-6 ? 10 : 8;
+    return q.toLocaleString('pt-BR', { minimumFractionDigits: 0, maximumFractionDigits: maxDec });
+  }
+
+  function fmtQtyInput(raw) {
+    const q = Number(raw);
+    if (!Number.isFinite(q) || q === 0) return '1';
+    if (Math.abs(q - Math.round(q)) < 1e-10) return String(Math.round(q));
+    return q.toFixed(10).replace(/\.?0+$/, '').replace('.', ',');
+  }
+
+  function fmtPriceInput(raw) {
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return '';
+    return fmtNum(n, Math.abs(n) > 0 && Math.abs(n) < 1 ? 4 : 2);
+  }
 
   const GROUP_META = [
     {
@@ -216,13 +238,6 @@
       container.innerHTML = '<div class="muted-note" style="padding:26px;text-align:center;background:#111827;border:1px solid #243047;border-radius:12px;">Nenhum ativo nesta categoria. Clique em "+ Novo Lançamento" ou importe sua planilha da B3.</div>';
       return;
     }
-
-    const fmtQty = (raw) => {
-      const q = Number(raw) || 0;
-      if (Math.abs(q - Math.round(q)) < 1e-6) return fmtNum(q, 0);
-      if (Math.abs(q * 100 - Math.round(q * 100)) < 1e-4) return fmtNum(q, 2);
-      return fmtNum(q, 4);
-    };
 
     const fmtFixedRate = (h) => {
       const idx = String(h.indexer || 'CDI').toUpperCase();
@@ -524,7 +539,7 @@
           <td>${esc(OP_LABELS[t.operation] || t.operation)}</td>
           <td class="td-ticker"><strong>${esc(t.ticker)}</strong><div class="ticker-name-sub">${esc(t.name && t.name !== t.ticker ? t.name : '')}</div></td>
           <td><span class="pf-class-badge ${esc(t.assetClass)}">${esc(t.assetClass)}</span></td>
-          <td>${fmtNum(Number(t.quantity), Number(t.quantity) % 1 === 0 ? 0 : 4)}</td>
+          <td>${fmtQty(t.quantity)}</td>
           <td class="pf-money">${fmtMoney(Number(t.unitPrice))}</td>
           <td class="pf-money">${fmtMoney(Number(t.fees) || 0)}</td>
           <td class="pf-money"><strong>${fmtMoney(tot)}</strong></td>
@@ -698,11 +713,11 @@
     el('txTicker').value = tx ? tx.ticker : '';
     el('txName').value = tx ? (tx.name || '') : '';
     el('txDate').value = tx ? tx.date : new Date().toISOString().slice(0, 10);
-    el('txQty').value = tx ? String(tx.quantity).replace('.', ',') : '1';
-    el('txPrice').value = tx ? fmtNum(Number(tx.unitPrice), 2) : '';
+    el('txQty').value = tx ? fmtQtyInput(tx.quantity) : '1';
+    el('txPrice').value = tx ? fmtPriceInput(tx.unitPrice) : '';
     el('txFees').value = tx ? fmtNum(Number(tx.fees) || 0, 2) : '0,00';
-    el('txBroker').value = tx ? (tx.broker || '') : '';
     el('txSector').value = tx ? (tx.sector || '') : '';
+    pfState.autoFilledPrice = false;
     el('txFiIndexer').value = tx ? (tx.indexer || 'CDI') : 'CDI';
     el('txFiRate').value = tx && tx.rate !== undefined ? fmtNum(Number(tx.rate), 2) : '100,00';
     el('txFiMaturity').value = tx ? (tx.maturityDate || '') : '';
@@ -723,7 +738,13 @@
     el('pfBtnAddTxInline').addEventListener('click', () => openTxModal(null));
     el('closeTxModal').addEventListener('click', () => el('txModal').classList.add('hidden'));
     el('txClass').addEventListener('change', () => {
-      el('txFixedIncomeWrap').classList.toggle('hidden', el('txClass').value !== 'renda_fixa');
+      const ac = el('txClass').value;
+      el('txFixedIncomeWrap').classList.toggle('hidden', ac !== 'renda_fixa');
+      if (ac === 'cripto' && !el('txTicker').value.trim()) {
+        runAssetLookup('', 'cripto');
+      } else if (ac !== 'cripto') {
+        el('txAutocomplete').classList.add('hidden');
+      }
     });
 
     el('pfBtnGoImport').addEventListener('click', () => switchPfTab('import'));
@@ -805,42 +826,72 @@
     });
 
     // Autocomplete
+    async function runAssetLookup(q, assetClass) {
+      const box = el('txAutocomplete');
+      try {
+        const resp = await fetch(`/api/portfolio/asset-lookup?q=${encodeURIComponent(q)}&asset_class=${encodeURIComponent(assetClass || '')}`);
+        if (!resp.ok) return;
+        const data = await resp.json();
+        const items = data.items || [];
+        if (items.length === 0) { box.classList.add('hidden'); return; }
+        box.innerHTML = items.map((it, idx) => `
+          <div class="pf-ac-item" data-ac-idx="${idx}">
+            <span><strong>${esc(it.ticker)}</strong> — ${esc(it.name)}</span>
+            <span class="pf-class-badge ${esc(it.assetClass)}">${esc(it.assetClass)}${it.price ? ' • ' + fmtMoney(it.price) : ''}</span>
+          </div>
+        `).join('');
+        box.querySelectorAll('.pf-ac-item').forEach(row => {
+          row.addEventListener('click', () => {
+            const it = items[Number(row.dataset.acIdx)];
+            el('txTicker').value = it.ticker;
+            el('txName').value = it.name || '';
+            el('txClass').value = it.assetClass || 'acao';
+            el('txSector').value = it.sector || '';
+            if (it.price && (!el('txPrice').value.trim() || pfState.autoFilledPrice)) {
+              el('txPrice').value = fmtPriceInput(it.price);
+              pfState.autoFilledPrice = true;
+            }
+            el('txFixedIncomeWrap').classList.toggle('hidden', it.assetClass !== 'renda_fixa');
+            if (it.indexer) el('txFiIndexer').value = it.indexer;
+            if (it.rate !== undefined) el('txFiRate').value = fmtNum(it.rate, 2);
+            if (it.isTaxExempt) el('txFiExempt').checked = true;
+            box.classList.add('hidden');
+          });
+        });
+        box.classList.remove('hidden');
+      } catch {}
+    }
+
+    el('txPrice').addEventListener('input', () => {
+      pfState.autoFilledPrice = false;
+    });
+
     el('txTicker').addEventListener('input', () => {
       clearTimeout(pfState.acTimer);
       const q = el('txTicker').value.trim();
+      const ac = el('txClass').value;
       const box = el('txAutocomplete');
-      if (q.length < 2) { box.classList.add('hidden'); return; }
-      pfState.acTimer = setTimeout(async () => {
-        try {
-          const resp = await fetch(`/api/portfolio/asset-lookup?q=${encodeURIComponent(q)}`);
-          if (!resp.ok) return;
-          const data = await resp.json();
-          const items = data.items || [];
-          if (items.length === 0) { box.classList.add('hidden'); return; }
-          box.innerHTML = items.map((it, idx) => `
-            <div class="pf-ac-item" data-ac-idx="${idx}">
-              <span><strong>${esc(it.ticker)}</strong> — ${esc(it.name)}</span>
-              <span class="pf-class-badge ${esc(it.assetClass)}">${esc(it.assetClass)}${it.price ? ' • ' + fmtMoney(it.price) : ''}</span>
-            </div>
-          `).join('');
-          box.querySelectorAll('.pf-ac-item').forEach(row => {
-            row.addEventListener('click', () => {
-              const it = items[Number(row.dataset.acIdx)];
-              el('txTicker').value = it.ticker;
-              el('txName').value = it.name || '';
-              el('txClass').value = it.assetClass || 'acao';
-              el('txSector').value = it.sector || '';
-              if (it.price && !el('txPrice').value) el('txPrice').value = fmtNum(it.price, 2);
-              el('txFixedIncomeWrap').classList.toggle('hidden', it.assetClass !== 'renda_fixa');
-              if (it.indexer) el('txFiIndexer').value = it.indexer;
-              if (it.rate !== undefined) el('txFiRate').value = fmtNum(it.rate, 2);
-              if (it.isTaxExempt) el('txFiExempt').checked = true;
-              box.classList.add('hidden');
-            });
-          });
-          box.classList.remove('hidden');
-        } catch {}
-      }, 220);
+      const allowShort = ac === 'cripto' || (ac === 'renda_fixa' && q.length >= 1);
+      if (q.length < 2 && !allowShort) { box.classList.add('hidden'); return; }
+      pfState.acTimer = setTimeout(() => runAssetLookup(q, ac), 200);
+    });
+
+    el('txTicker').addEventListener('focus', () => {
+      const q = el('txTicker').value.trim();
+      const ac = el('txClass').value;
+      if (ac === 'cripto' || (ac === 'renda_fixa' && q.length === 0)) {
+        runAssetLookup(q, ac);
+      }
+    });
+
+    el('txTicker').addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') el('txAutocomplete').classList.add('hidden');
+    });
+
+    document.addEventListener('click', (e) => {
+      const box = el('txAutocomplete');
+      if (!box || box.classList.contains('hidden')) return;
+      if (!e.target.closest('.pf-ac-wrap')) box.classList.add('hidden');
     });
 
     // Save Transaction
@@ -855,14 +906,13 @@
         quantity: parsePt(el('txQty').value) ?? 0,
         unitPrice: parsePt(el('txPrice').value) ?? 0,
         fees: parsePt(el('txFees').value) ?? 0,
-        broker: el('txBroker').value.trim(),
         sector: el('txSector').value.trim(),
         indexer: el('txFiIndexer').value,
         rate: parsePt(el('txFiRate').value) ?? 100,
         maturityDate: el('txFiMaturity').value,
         isTaxExempt: el('txFiExempt').checked
       };
-      if (!payload.ticker || payload.quantity <= 0) {
+      if (!payload.ticker || !(payload.quantity > 0)) {
         toast('Preencha ticker e quantidade válida.');
         return;
       }

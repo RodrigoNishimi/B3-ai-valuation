@@ -684,3 +684,131 @@ def test_holdings_valuation_dcf_and_projective_target() -> None:
     assert h_fii[0]["dy"] == pytest.approx(13.12)
 
 
+def test_parse_small_decimals_and_thousands() -> None:
+    from backend.valuation import parse_pt_number
+
+    assert parse_pt_number("0.001") == pytest.approx(0.001, rel=1e-9)
+    assert parse_pt_number("0.00000001") == pytest.approx(1e-8, rel=1e-9)
+    assert parse_pt_number("0,00000001") == pytest.approx(1e-8, rel=1e-9)
+    assert parse_pt_number("0,0005") == pytest.approx(0.0005, rel=1e-9)
+    assert parse_pt_number("1.000") == 1000.0
+    assert parse_pt_number("1.941.400.000") == 1941400000.0
+    assert parse_pt_number("1.234,56") == pytest.approx(1234.56)
+
+
+def test_crypto_lookup_and_tiny_btc_quantities(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import backend.portfolio_engine as pe_mod
+    from backend.portfolio_engine import export_portfolio_csv, search_assets
+
+    fake_quotes = {
+        "BTC": {
+            "ticker": "BTC",
+            "name": "Bitcoin",
+            "price": 270000.0,
+            "sector": "Criptomoedas",
+            "dy": None,
+            "pvp": None,
+            "logo": "",
+            "source": "binance_brl",
+        },
+        "ETH": {
+            "ticker": "ETH",
+            "name": "Ethereum",
+            "price": 9000.0,
+            "sector": "Criptomoedas",
+            "dy": None,
+            "pvp": None,
+            "logo": "",
+            "source": "binance_brl",
+        },
+    }
+    monkeypatch.setattr(pe_mod, "get_crypto_quotes_brl", AsyncMock(return_value=fake_quotes))
+    monkeypatch.setattr(pe_mod, "get_fii_catalog", AsyncMock(return_value={}))
+    monkeypatch.setattr(pe_mod, "get_brapi_multi_catalog", AsyncMock(return_value={}))
+    monkeypatch.setattr(pe_mod, "get_tesouro_direto_catalog", AsyncMock(return_value={}))
+
+    # 1) Lookup by query "BTC" and by empty query + asset_class="cripto"
+    res_q = asyncio.run(search_assets(tmp_path, "BTC"))
+    assert len(res_q) >= 1
+    assert res_q[0]["ticker"] == "BTC"
+    assert res_q[0]["name"] == "Bitcoin"
+    assert res_q[0]["assetClass"] == "cripto"
+    assert res_q[0]["price"] == 270000.0
+
+    res_list = asyncio.run(search_assets(tmp_path, "", asset_class="cripto"))
+    assert res_list[0]["ticker"] == "BTC"
+    assert any(it["ticker"] == "ETH" for it in res_list)
+
+    # 2) FastAPI POST without broker & tiny satoshi quantity + PUT preserving old broker
+    monkeypatch.setattr(app_mod, "ROOT_DIR", tmp_path)
+    monkeypatch.setattr(app_mod, "CACHE_PATH", tmp_path / "data" / "stocks_cache.json")
+    client = TestClient(app_mod.app)
+
+    r_add = client.post(
+        "/api/portfolio/transactions",
+        json={
+            "assetClass": "cripto",
+            "operation": "compra",
+            "ticker": "BTC",
+            "name": "Bitcoin",
+            "date": "2026-01-15",
+            "quantity": "0,00000050",
+            "unitPrice": "250000,00",
+            "fees": "0,00",
+            "sector": "Criptomoedas",
+        },
+    )
+    assert r_add.status_code == 200
+    tx1 = r_add.json()["transaction"]
+    assert tx1["quantity"] == pytest.approx(0.0000005, rel=1e-9)
+    assert tx1["broker"] == ""
+
+    r_add2 = client.post(
+        "/api/portfolio/transactions",
+        json={
+            "assetClass": "cripto",
+            "operation": "compra",
+            "ticker": "BTC",
+            "name": "Bitcoin",
+            "date": "2026-02-15",
+            "quantity": "0.00001234",
+            "unitPrice": "260000,00",
+            "fees": "0,00",
+            "broker": "CorretoraX",
+        },
+    )
+    assert r_add2.status_code == 200
+    tx2_id = r_add2.json()["transaction"]["id"]
+
+    # PUT without broker preserves existing broker & keeps precision
+    r_upd = client.put(
+        f"/api/portfolio/transactions/{tx2_id}",
+        json={"quantity": "0.00001234", "unitPrice": "255000,00"},
+    )
+    assert r_upd.status_code == 200
+    tx2_upd = r_upd.json()["transaction"]
+    assert tx2_upd["quantity"] == pytest.approx(0.00001234, rel=1e-9)
+    assert tx2_upd["broker"] == "CorretoraX"
+
+    # Invalid quantity on PUT returns 400
+    r_bad = client.put(f"/api/portfolio/transactions/{tx2_id}", json={"quantity": "0"})
+    assert r_bad.status_code == 400
+
+    # 3) Holdings & TWR MUST NOT drop tiny BTC quantities (<= 1e-6)
+    tiny_txs = [
+        {"id": "b1", "date": "2026-01-10", "operation": "compra", "assetClass": "cripto", "ticker": "BTC", "name": "Bitcoin", "quantity": 0.00000050, "unitPrice": 200000.0},
+    ]
+    h_tiny = compute_holdings_from_ledger(tiny_txs, [], {"BTC": fake_quotes["BTC"]}, {"selic": 13.75}, as_of=date(2026, 12, 22))
+    assert len(h_tiny) == 1
+    assert h_tiny[0]["quantity"] == pytest.approx(0.0000005, rel=1e-9)
+    assert h_tiny[0]["currentValue"] == pytest.approx(0.135, abs=0.01)
+    assert h_tiny[0]["twrPct"] == pytest.approx(35.0, abs=0.1)
+
+    # 4) CSV export must NOT emit scientific notation like 5e-07
+    csv_text = export_portfolio_csv(h_tiny).decode("utf-8-sig")
+    assert "0,0000005" in csv_text
+    assert "e-07" not in csv_text.lower()
+
+
+

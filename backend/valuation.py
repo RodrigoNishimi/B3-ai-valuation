@@ -28,10 +28,10 @@ def parse_pt_number(value: Any) -> float | None:
     if not s:
         return None
 
-    # pt-BR: 1.234,56 -> 1234.56 ou 1.941.400.000 -> 1941400000
+    # pt-BR: 1.234,56 -> 1234.56 ou 1.941.400.000 -> 1941400000 (nao confundir 0.001 com milhar)
     if "," in s:
         s = s.replace(".", "").replace(",", ".")
-    elif re.match(r"^-?\d{1,3}(\.\d{3})+$", s):
+    elif re.match(r"^-?[1-9]\d{0,2}(\.\d{3})+$", s):
         s = s.replace(".", "")
 
     try:
