@@ -57,8 +57,35 @@ Ferramenta completa e 100% gratuita para **Valuation de ações brasileiras (B3)
 
 - **Testes Backend + Validação Cruzada de APIs (`pytest`)**:
   ```powershell
-  .venv\Scripts\python.exe -m pytest tests/test_backend.py -v
+  .venv\Scripts\python.exe -m pytest tests/ -v
   ```
   *(Use `-k "not live"` para rodar apenas os testes unitários/offline.)*
 - **Testes Frontend (JS)**: com o servidor ativo, acesse **`http://localhost:8787/tests.html`**.
 - **Endpoint de Auditoria**: `GET /api/validate` (ou `GET /api/validate?live=1` para checagem ao vivo no Yahoo Finance e BCB).
+
+---
+
+## Consolidador de Investimentos (`Minha Carteira`)
+
+A aba **Minha Carteira** transforma o app em um consolidador estilo **Investidor10**, reunindo:
+
+- **Multi-ativos**: **Ações**, **FIIs** (Fundamentus `fii_resultado.php` + Brapi), **ETFs**, **BDRs**, **Renda Fixa** (`CDI`, `IPCA+`, `Selic`, `Prefixado` ou `Manual`, com cálculo de **IR regressivo** / isenção para LCI/LCA) e **Cripto/Outros**.
+- **Dashboard & Gráficos SVG**: KPIs (Patrimônio Total, Valor Aplicado, Lucro/Prejuízo, Proventos 12M/Total, YoC, Renda Passiva Projetada), insights automáticos, gráficos de alocação por **Tipo** e **Setor/Segmento**, **Proventos 12M** e **Evolução Patrimonial**.
+- **Proventos Automáticos**: sincronização gratuita via **Yahoo Finance** com base nas posições históricas do livro-razão (além de lançamento manual e importação B3).
+- **Rebalanceamento & Metas**: calculadora de aporte sugerido por classe, priorizando ações com melhor consenso/Score IA.
+- **Diagnóstico IA da Carteira**: análise via API Gemini (ou cópia de **Prompt p/ Gemini Web** com 0 RPD).
+- **Privacidade & Exportação**: botão **Ocultar Valores**, autocomplete multi-ativos, clique direto no ticker para abrir o Valuation detalhado e exportação **CSV**.
+
+### Importador Oficial B3 (`.xlsx`/`.csv`)
+
+> **Transparência sobre a API Oficial da B3:** a API oficial da B3 (*Área do Investidor*) exige contrato comercial com **CNPJ** e certificado **mTLS e-CNPJ A1**, não sendo gratuita nem aberta para Pessoa Física.
+
+Para manter o app 100% gratuito e seguro, use o importador **Importar B3 & Segurança**:
+- Aceita as planilhas oficiais exportadas da Área do Investidor da B3 (**`Negociação`** e **`Movimentação`** em `.xlsx`/`.csv`) além de CSV genérico.
+- Pré-visualização antes de gravar, remoção automática do sufixo fracionário (`PETR4F` → `PETR4`), classificação de ativo e deduplicação via hash **SHA-256**.
+
+### Cofre Local Criptografado
+
+Todos os lançamentos, proventos e metas ficam armazenados exclusivamente no seu computador em `data/portfolio_vault.enc` (ignorado pelo Git):
+- **Criptografia**: `AES-128-CBC + HMAC-SHA256` (**Fernet**).
+- **Proteção da chave**: **Windows DPAPI** por padrão (sem exigir digitação) ou **Senha Mestra opcional** derivada via **PBKDF2-HMAC-SHA256** (`390.000` iterações) com bloqueio/desbloqueio na interface (`HTTP 423` quando bloqueado).

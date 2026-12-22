@@ -1,0 +1,721 @@
+/* ValuationIA • B3 — Portfolio Consolidator (Investidor10-style) */
+(function () {
+  'use strict';
+
+  const { parsePt, fmtMoney, fmtPct, fmtNum } = window.ValuationCore;
+  const esc = (s) => (window.ValuationApp ? window.ValuationApp.escapeHtml(s) : String(s ?? ''));
+  const toast = (m) => (window.ValuationApp ? window.ValuationApp.showToast(m) : console.log(m));
+
+  const pfState = {
+    dashboard: null,
+    activeTab: 'assets',
+    classFilter: 'all',
+    privacy: false,
+    pendingB3File: null,
+    lastWebPrompt: '',
+    acTimer: null
+  };
+
+  function el(id) { return document.getElementById(id); }
+
+  function renderDonutChart(containerId, items, emptyText) {
+    const wrap = el(containerId);
+    if (!wrap) return;
+    if (!items || items.length === 0) {
+      wrap.innerHTML = `<div class="muted-note" style="padding:24px;">${esc(emptyText)}</div>`;
+      return;
+    }
+    const top = items.slice(0, 7);
+    if (items.length > 7) {
+      const restVal = items.slice(7).reduce((a, b) => a + b.value, 0);
+      const restPct = items.slice(7).reduce((a, b) => a + b.pct, 0);
+      top.push({ label: 'Outros', value: restVal, pct: restPct, color: '#64748b' });
+    }
+    const r = 60;
+    const circ = 2 * Math.PI * r;
+    let offset = 0;
+    const total = top.reduce((a, b) => a + b.value, 0) || 1;
+    const slices = top.map(it => {
+      const frac = Math.max(0, it.value / total);
+      const dash = frac * circ;
+      const seg = `<circle r="${r}" cx="80" cy="80" fill="transparent" stroke="${esc(it.color)}" stroke-width="22" stroke-dasharray="${dash.toFixed(2)} ${circ.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 80 80)"></circle>`;
+      offset += dash;
+      return seg;
+    }).join('');
+
+    const legend = top.map(it => `
+      <div class="pf-legend-row">
+        <span class="pf-legend-left"><span class="pf-dot" style="background:${esc(it.color)}"></span>${esc(it.label)}</span>
+        <span><strong>${fmtPct(it.pct)}</strong> <span class="muted-note pf-money">(${fmtMoney(it.value)})</span></span>
+      </div>
+    `).join('');
+
+    wrap.innerHTML = `
+      <svg viewBox="0 0 160 160" width="152" height="152">
+        <circle r="${r}" cx="80" cy="80" fill="transparent" stroke="#182235" stroke-width="22"></circle>
+        ${slices}
+        <text x="80" y="77" text-anchor="middle" fill="#94a3b8" font-size="10">${top.length} grupos</text>
+        <text x="80" y="92" text-anchor="middle" fill="#f8fafc" font-size="11.5" font-weight="700">100%</text>
+      </svg>
+      <div class="pf-legend">${legend}</div>
+    `;
+  }
+
+  function renderMonthlyDividendsChart(monthly) {
+    const wrap = el('pfChartDividends');
+    if (!wrap) return;
+    if (!monthly || monthly.length === 0 || monthly.every(m => m.total <= 0)) {
+      wrap.innerHTML = '<div class="muted-note" style="padding:36px;text-align:center;">Sem proventos registrados nos últimos 12 meses. Use "Sincronizar Proventos (Yahoo)" ou importe da B3.</div>';
+      return;
+    }
+    const maxV = Math.max(...monthly.map(m => m.total), 1);
+    const w = 520, h = 185, baseLine = 148, barW = 24;
+    const gap = (w - 40) / monthly.length;
+    const bars = monthly.map((m, i) => {
+      const x = 22 + i * gap + (gap - barW) / 2;
+      const segs = [
+        { k: 'acao', c: '#38bdf8' },
+        { k: 'fii', c: '#10b981' },
+        { k: 'bdr', c: '#f59e0b' },
+        { k: 'etf', c: '#a78bfa' },
+        { k: 'outros', c: '#94a3b8' }
+      ];
+      let y = baseLine;
+      const rects = segs.map(s => {
+        const v = m[s.k] || 0;
+        if (v <= 0) return '';
+        const bh = Math.max(2, (v / maxV) * 116);
+        y -= bh;
+        return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW}" height="${bh.toFixed(1)}" fill="${s.c}"></rect>`;
+      }).join('');
+      const topLbl = m.total > 0 ? `<text x="${(x + barW / 2).toFixed(1)}" y="${Math.max(12, y - 5).toFixed(1)}" text-anchor="middle" fill="#cbd5e1" font-size="9">${fmtNum(m.total, 0)}</text>` : '';
+      return `${rects}${topLbl}<text x="${(x + barW / 2).toFixed(1)}" y="168" text-anchor="middle" fill="#94a3b8" font-size="9.5">${esc(m.label)}</text>`;
+    }).join('');
+
+    wrap.innerHTML = `<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}">${bars}</svg>`;
+  }
+
+  function renderEvolutionChart(evo) {
+    const wrap = el('pfChartEvolution');
+    if (!wrap) return;
+    if (!evo || evo.length === 0 || evo.every(e => e.equity <= 0 && e.invested <= 0)) {
+      wrap.innerHTML = '<div class="muted-note" style="padding:36px;text-align:center;">Adicione lançamentos para acompanhar a evolução patrimonial.</div>';
+      return;
+    }
+    const maxV = Math.max(...evo.map(e => Math.max(e.equity, e.invested)), 1);
+    const w = 520, h = 185, padL = 22, padR = 16, padT = 18, padB = 34;
+    const iw = w - padL - padR;
+    const ih = h - padT - padB;
+    const xPos = (i) => padL + (evo.length > 1 ? (i / (evo.length - 1)) * iw : iw / 2);
+    const yPos = (v) => padT + ih - (Math.max(0, v) / maxV) * ih;
+
+    const eqPts = evo.map((e, i) => `${xPos(i).toFixed(1)},${yPos(e.equity).toFixed(1)}`).join(' ');
+    const invPts = evo.map((e, i) => `${xPos(i).toFixed(1)},${yPos(e.invested).toFixed(1)}`).join(' ');
+    const areaPts = `${xPos(0).toFixed(1)},${(padT + ih).toFixed(1)} ${eqPts} ${xPos(evo.length - 1).toFixed(1)},${(padT + ih).toFixed(1)}`;
+    const labels = evo.map((e, i) => (i % 2 === 0 || i === evo.length - 1)
+      ? `<text x="${xPos(i).toFixed(1)}" y="${h - 10}" text-anchor="middle" fill="#94a3b8" font-size="9.5">${esc(e.label)}</text>`
+      : ''
+    ).join('');
+
+    wrap.innerHTML = `
+      <svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}">
+        <polygon points="${areaPts}" fill="rgba(56,189,248,0.14)"></polygon>
+        <polyline points="${invPts}" fill="none" stroke="#94a3b8" stroke-width="2" stroke-dasharray="4 3"></polyline>
+        <polyline points="${eqPts}" fill="none" stroke="#38bdf8" stroke-width="2.5"></polyline>
+        ${labels}
+        <text x="${padL}" y="12" fill="#38bdf8" font-size="9.5" font-weight="600">— Patrimônio</text>
+        <text x="${padL + 92}" y="12" fill="#94a3b8" font-size="9.5">-- Aplicado</text>
+      </svg>
+    `;
+  }
+
+  function renderAssetsTable() {
+    const tbody = el('pfAssetsTbody');
+    if (!tbody || !pfState.dashboard) return;
+    const all = pfState.dashboard.holdings || [];
+    const list = pfState.classFilter === 'all' ? all : all.filter(h => h.assetClass === pfState.classFilter);
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="12" style="padding:26px;color:#8b9bb4;">Nenhum ativo nesta categoria. Clique em "+ Novo Lançamento" ou importe sua planilha da B3.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = list.map(h => {
+      const capCls = h.capitalGain >= 0 ? 'txt-green' : 'txt-red';
+      const sign = h.capitalGain >= 0 ? '+' : '';
+      const isStock = h.assetClass === 'acao';
+      const valBadge = h.valuation ? `<span class="muted-note" title="Consenso Valuation"> • ${h.valuation.consensusCount}/4</span>` : '';
+      return `
+        <tr class="${isStock ? 'clickable-stock' : ''}" data-pf-ticker="${esc(h.ticker)}" data-pf-class="${esc(h.assetClass)}">
+          <td class="td-ticker">
+            <span class="ticker-sym">${esc(h.ticker)}</span>${valBadge}
+            <div class="ticker-name-sub">${esc(h.name !== h.ticker ? h.name : '')}</div>
+          </td>
+          <td><span class="pf-class-badge ${esc(h.assetClass)}">${esc(h.assetClassLabel)}</span></td>
+          <td>${esc(h.sector)}</td>
+          <td>${h.assetClass === 'renda_fixa' ? '1' : fmtNum(h.quantity, h.quantity % 1 === 0 ? 0 : 4)}</td>
+          <td class="pf-money">${fmtMoney(h.avgPrice)}</td>
+          <td class="pf-money">${fmtMoney(h.currentPrice)}</td>
+          <td class="pf-money">${fmtMoney(h.invested)}</td>
+          <td class="pf-money"><strong>${fmtMoney(h.currentValue)}</strong></td>
+          <td class="${capCls} pf-money">${sign}${fmtMoney(h.capitalGain)}<span class="val-upside-tag ${capCls}">${sign}${fmtPct(h.capitalGainPct)}</span></td>
+          <td class="pf-money">${fmtMoney(h.dividends12m)}</td>
+          <td>${fmtPct(h.yocPct)}</td>
+          <td><strong>${fmtPct(h.weightPct)}</strong></td>
+        </tr>
+      `;
+    }).join('');
+  }
+
+  function renderTxTable() {
+    const tbody = el('pfTxTbody');
+    if (!tbody || !pfState.dashboard) return;
+    const q = (el('pfTxSearch').value || '').trim().toLowerCase();
+    const list = (pfState.dashboard.transactions || []).filter(t => {
+      if (!q) return true;
+      return `${t.ticker} ${t.name || ''} ${t.broker || ''} ${t.operation}`.toLowerCase().includes(q);
+    });
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="10" style="padding:24px;color:#8b9bb4;">Nenhum lançamento encontrado.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = list.map(t => {
+      const tot = (Number(t.quantity) || 0) * (Number(t.unitPrice) || 0) + (Number(t.fees) || 0);
+      return `
+        <tr>
+          <td>${esc(t.date)}</td>
+          <td>${esc(t.operation)}</td>
+          <td class="td-ticker"><strong>${esc(t.ticker)}</strong><div class="ticker-name-sub">${esc(t.name && t.name !== t.ticker ? t.name : '')}</div></td>
+          <td><span class="pf-class-badge ${esc(t.assetClass)}">${esc(t.assetClass)}</span></td>
+          <td>${fmtNum(Number(t.quantity), Number(t.quantity) % 1 === 0 ? 0 : 4)}</td>
+          <td class="pf-money">${fmtMoney(Number(t.unitPrice))}</td>
+          <td class="pf-money">${fmtMoney(Number(t.fees) || 0)}</td>
+          <td class="pf-money"><strong>${fmtMoney(tot)}</strong></td>
+          <td>${esc(t.broker || '—')}</td>
+          <td>
+            <button type="button" class="btn-link" data-tx-edit="${esc(t.id)}">Editar</button>
+            <button type="button" class="btn-link txt-red" data-tx-del="${esc(t.id)}" style="margin-left:6px;">Excluir</button>
+          </td>
+        </tr>
+      `;
+    }).join('');
+  }
+
+  function renderDivTable() {
+    const tbody = el('pfDivTbody');
+    if (!tbody || !pfState.dashboard) return;
+    const list = pfState.dashboard.dividends || [];
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="9" style="padding:24px;color:#8b9bb4;">Nenhum provento registrado ainda.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = list.map(d => `
+      <tr>
+        <td>${esc(d.payDate)}</td>
+        <td class="td-ticker"><strong>${esc(d.ticker)}</strong></td>
+        <td><span class="pf-class-badge ${esc(d.assetClass)}">${esc(d.assetClass)}</span></td>
+        <td>${esc(d.type)}</td>
+        <td>${d.quantity ? fmtNum(Number(d.quantity), 0) : '—'}</td>
+        <td class="pf-money">${d.unitValue ? fmtMoney(Number(d.unitValue)) : '—'}</td>
+        <td class="pf-money txt-green"><strong>${fmtMoney(Number(d.netValue))}</strong></td>
+        <td>${esc(d.source || 'manual')}</td>
+        <td><button type="button" class="btn-link txt-red" data-div-del="${esc(d.id)}">Excluir</button></td>
+      </tr>
+    `).join('');
+  }
+
+  function renderVaultStatusUI(vs) {
+    if (!vs) return;
+    const pill = el('pfVaultBadge');
+    if (pill) {
+      pill.textContent = vs.locked
+        ? `🔐 Cofre Bloqueado • ${vs.keyProtection}`
+        : `🔒 Cofre AES • ${vs.keyProtection}`;
+    }
+    const secBox = el('pfSecStatusBox');
+    if (secBox) {
+      secBox.innerHTML = `
+        <strong>Status:</strong> ${vs.locked ? 'Bloqueado' : 'Ativo e Desbloqueado'}<br/>
+        <strong>Criptografia:</strong> ${esc(vs.algorithm)}<br/>
+        <strong>Proteção da Chave:</strong> ${esc(vs.keyProtection)}<br/>
+        <strong>Arquivo Local:</strong> <code>data/portfolio_vault.enc</code> ${vs.hasVaultFile ? '(criado)' : '(será criado no 1º lançamento)'}
+      `;
+    }
+    const lockBtn = el('pfBtnLockVault');
+    if (lockBtn) lockBtn.classList.toggle('hidden', vs.mode !== 'password');
+  }
+
+  function populateTargetsInputs(targets) {
+    const bc = (targets && targets.byClass) || {};
+    el('tgAcao').value = bc.acao ?? 40;
+    el('tgFii').value = bc.fii ?? 30;
+    el('tgRendaFixa').value = bc.renda_fixa ?? 20;
+    el('tgEtf').value = bc.etf ?? 5;
+    el('tgBdr').value = bc.bdr ?? 5;
+    el('tgCripto').value = bc.cripto ?? 0;
+    updateTargetSumHint();
+  }
+
+  function readTargetsInputs() {
+    return {
+      acao: Number(el('tgAcao').value) || 0,
+      fii: Number(el('tgFii').value) || 0,
+      renda_fixa: Number(el('tgRendaFixa').value) || 0,
+      etf: Number(el('tgEtf').value) || 0,
+      bdr: Number(el('tgBdr').value) || 0,
+      cripto: Number(el('tgCripto').value) || 0
+    };
+  }
+
+  function updateTargetSumHint() {
+    const t = readTargetsInputs();
+    const sum = Object.values(t).reduce((a, b) => a + b, 0);
+    const hint = el('pfTargetSumHint');
+    hint.textContent = `Soma das metas: ${sum.toFixed(0)}%${sum !== 100 ? ' (será normalizada automaticamente)' : ' ✓'}`;
+    hint.className = sum === 100 ? 'txt-green' : 'txt-amber';
+  }
+
+  function renderDashboard(dash) {
+    pfState.dashboard = dash;
+    el('vaultLockCard').classList.add('hidden');
+    el('portfolioContent').classList.remove('hidden');
+
+    const k = dash.kpis || {};
+    const m = dash.macro || {};
+    el('pfMacroLine').textContent = `Ações • FIIs • ETFs • BDRs • Renda Fixa • Cripto — BCB: Selic ${fmtPct(m.selic)} | CDI ${fmtPct(m.cdi)} | IPCA 12M ${fmtPct(m.ipca12m)}`;
+    renderVaultStatusUI(dash.vaultStatus);
+
+    el('pfKpiTotal').textContent = fmtMoney(k.totalValue);
+    el('pfKpiCount').textContent = `${k.assetsCount || 0} ativos consolidados`;
+    el('pfKpiInvested').textContent = fmtMoney(k.totalInvested);
+
+    const pCls = k.totalProfit >= 0 ? 'txt-green' : 'txt-red';
+    el('pfKpiProfit').textContent = `${k.totalProfit >= 0 ? '+' : ''}${fmtMoney(k.totalProfit)}`;
+    el('pfKpiProfit').className = `pf-kpi-val pf-money ${pCls}`;
+    el('pfKpiProfitPct').textContent = `${k.totalProfitPct >= 0 ? '+' : ''}${fmtPct(k.totalProfitPct)} (c/ proventos)`;
+
+    const cCls = k.capitalGain >= 0 ? 'txt-green' : 'txt-red';
+    el('pfKpiCapGain').textContent = `${k.capitalGain >= 0 ? '+' : ''}${fmtMoney(k.capitalGain)}`;
+    el('pfKpiCapGain').className = `pf-kpi-val pf-money ${cCls}`;
+    el('pfKpiCapGainPct').textContent = `${k.capitalGainPct >= 0 ? '+' : ''}${fmtPct(k.capitalGainPct)}`;
+
+    el('pfKpiDiv12m').textContent = fmtMoney(k.dividends12m);
+    el('pfKpiYoc').textContent = `YoC: ${fmtPct(k.yocPct)} • Total: ${fmtMoney(k.dividendsTotal)}`;
+    el('pfKpiProjMonthly').textContent = `${fmtMoney(k.projectedMonthlyDividend)}/mês`;
+    el('pfKpiProjAnnual').textContent = `${fmtMoney(k.projectedAnnualDividend)}/ano estimado`;
+
+    const strip = el('pfInsightsStrip');
+    strip.innerHTML = (dash.insights || []).map(ins => `
+      <div class="pf-insight-chip ${esc(ins.level)}">
+        <strong>${esc(ins.title)}:</strong> ${esc(ins.text)}
+      </div>
+    `).join('');
+
+    renderDonutChart('pfChartClass', dash.allocationByClass, 'Adicione ativos para ver a distribuição por classe.');
+    renderDonutChart('pfChartSector', dash.allocationBySector, 'Adicione ativos para ver a distribuição por setor.');
+    renderMonthlyDividendsChart(dash.monthlyDividends12m);
+    renderEvolutionChart(dash.evolution12m);
+    populateTargetsInputs(dash.targets);
+    renderAssetsTable();
+    renderTxTable();
+    renderDivTable();
+  }
+
+  async function loadPortfolioDashboard(refreshQuotes = false) {
+    try {
+      const resp = await fetch(`/api/portfolio/dashboard${refreshQuotes ? '?refresh_quotes=1' : ''}`);
+      if (resp.status === 423) {
+        el('portfolioContent').classList.add('hidden');
+        el('vaultLockCard').classList.remove('hidden');
+        const vs = await fetch('/api/portfolio/vault-status').then(r => r.json());
+        renderVaultStatusUI(vs);
+        return;
+      }
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const dash = await resp.json();
+      renderDashboard(dash);
+    } catch (err) {
+      toast('Erro ao carregar carteira: ' + err.message);
+    }
+  }
+
+  function switchPfTab(tabName) {
+    pfState.activeTab = tabName;
+    document.querySelectorAll('.pf-subtab').forEach(b => b.classList.toggle('active', b.dataset.pfTab === tabName));
+    const map = {
+      assets: 'pfTabAssets',
+      transactions: 'pfTabTransactions',
+      dividends: 'pfTabDividends',
+      rebalance: 'pfTabRebalance',
+      import: 'pfTabImport'
+    };
+    Object.entries(map).forEach(([k, id]) => el(id).classList.toggle('hidden', k !== tabName));
+  }
+
+  function openTxModal(tx = null) {
+    el('txEditId').value = tx ? tx.id : '';
+    el('txModalTitle').textContent = tx ? `Editar Lançamento — ${tx.ticker}` : 'Novo Lançamento';
+    el('txClass').value = tx ? tx.assetClass : 'acao';
+    el('txOp').value = tx ? tx.operation : 'compra';
+    el('txTicker').value = tx ? tx.ticker : '';
+    el('txName').value = tx ? (tx.name || '') : '';
+    el('txDate').value = tx ? tx.date : new Date().toISOString().slice(0, 10);
+    el('txQty').value = tx ? String(tx.quantity).replace('.', ',') : '1';
+    el('txPrice').value = tx ? fmtNum(Number(tx.unitPrice), 2) : '';
+    el('txFees').value = tx ? fmtNum(Number(tx.fees) || 0, 2) : '0,00';
+    el('txBroker').value = tx ? (tx.broker || '') : '';
+    el('txSector').value = tx ? (tx.sector || '') : '';
+    el('txFiIndexer').value = tx ? (tx.indexer || 'CDI') : 'CDI';
+    el('txFiRate').value = tx && tx.rate !== undefined ? fmtNum(Number(tx.rate), 2) : '100,00';
+    el('txFiMaturity').value = tx ? (tx.maturityDate || '') : '';
+    el('txFiExempt').checked = Boolean(tx && tx.isTaxExempt);
+    el('txAutocomplete').classList.add('hidden');
+    el('txFixedIncomeWrap').classList.toggle('hidden', el('txClass').value !== 'renda_fixa');
+    el('txModal').classList.remove('hidden');
+  }
+
+  function bindPortfolioEvents() {
+    el('navRanking').addEventListener('click', () => window.ValuationApp.switchMainView('ranking'));
+    el('navPortfolio').addEventListener('click', () => {
+      window.ValuationApp.switchMainView('portfolio');
+      loadPortfolioDashboard(false);
+    });
+
+    el('pfBtnAddTx').addEventListener('click', () => openTxModal(null));
+    el('pfBtnAddTxInline').addEventListener('click', () => openTxModal(null));
+    el('closeTxModal').addEventListener('click', () => el('txModal').classList.add('hidden'));
+    el('txClass').addEventListener('change', () => {
+      el('txFixedIncomeWrap').classList.toggle('hidden', el('txClass').value !== 'renda_fixa');
+    });
+
+    el('pfBtnGoImport').addEventListener('click', () => switchPfTab('import'));
+    el('pfBtnRefreshQuotes').addEventListener('click', async () => {
+      const btn = el('pfBtnRefreshQuotes');
+      btn.disabled = true; btn.textContent = 'Sincronizando...';
+      await loadPortfolioDashboard(true);
+      btn.disabled = false; btn.textContent = 'Sincronizar Cotações';
+      toast('Cotações da carteira atualizadas!');
+    });
+
+    el('pfBtnPrivacy').addEventListener('click', () => {
+      pfState.privacy = !pfState.privacy;
+      el('portfolioView').classList.toggle('privacy-on', pfState.privacy);
+      el('pfBtnPrivacy').textContent = pfState.privacy ? '👁 Mostrar' : '👁 Ocultar';
+    });
+
+    // Sub-tabs
+    document.querySelectorAll('.pf-subtab').forEach(btn => {
+      btn.addEventListener('click', () => switchPfTab(btn.dataset.pfTab));
+    });
+
+    // Asset class filter pills
+    document.querySelectorAll('.pf-pill').forEach(btn => {
+      btn.addEventListener('click', () => {
+        pfState.classFilter = btn.dataset.pfClass;
+        document.querySelectorAll('.pf-pill').forEach(p => p.classList.toggle('active', p === btn));
+        renderAssetsTable();
+      });
+    });
+
+    // Click stock row -> open Valuation Detail
+    el('pfAssetsTbody').addEventListener('click', (e) => {
+      const tr = e.target.closest('tr[data-pf-ticker]');
+      if (!tr || tr.dataset.pfClass !== 'acao') return;
+      const tk = tr.dataset.pfTicker;
+      if (window.ValuationApp.state.stocks.some(s => s.ticker === tk)) {
+        window.ValuationApp.openStockDetail(tk);
+      } else {
+        toast(`Ativo ${tk} não está na lista principal de valuation.`);
+      }
+    });
+
+    // Autocomplete
+    el('txTicker').addEventListener('input', () => {
+      clearTimeout(pfState.acTimer);
+      const q = el('txTicker').value.trim();
+      const box = el('txAutocomplete');
+      if (q.length < 2) { box.classList.add('hidden'); return; }
+      pfState.acTimer = setTimeout(async () => {
+        try {
+          const resp = await fetch(`/api/portfolio/asset-lookup?q=${encodeURIComponent(q)}`);
+          if (!resp.ok) return;
+          const data = await resp.json();
+          const items = data.items || [];
+          if (items.length === 0) { box.classList.add('hidden'); return; }
+          box.innerHTML = items.map((it, idx) => `
+            <div class="pf-ac-item" data-ac-idx="${idx}">
+              <span><strong>${esc(it.ticker)}</strong> — ${esc(it.name)}</span>
+              <span class="pf-class-badge ${esc(it.assetClass)}">${esc(it.assetClass)}${it.price ? ' • ' + fmtMoney(it.price) : ''}</span>
+            </div>
+          `).join('');
+          box.querySelectorAll('.pf-ac-item').forEach(row => {
+            row.addEventListener('click', () => {
+              const it = items[Number(row.dataset.acIdx)];
+              el('txTicker').value = it.ticker;
+              el('txName').value = it.name || '';
+              el('txClass').value = it.assetClass || 'acao';
+              el('txSector').value = it.sector || '';
+              if (it.price && !el('txPrice').value) el('txPrice').value = fmtNum(it.price, 2);
+              el('txFixedIncomeWrap').classList.toggle('hidden', it.assetClass !== 'renda_fixa');
+              if (it.indexer) el('txFiIndexer').value = it.indexer;
+              if (it.rate !== undefined) el('txFiRate').value = fmtNum(it.rate, 2);
+              if (it.isTaxExempt) el('txFiExempt').checked = true;
+              box.classList.add('hidden');
+            });
+          });
+          box.classList.remove('hidden');
+        } catch {}
+      }, 220);
+    });
+
+    // Save Transaction
+    el('btnSaveTx').addEventListener('click', async () => {
+      const editId = el('txEditId').value;
+      const payload = {
+        assetClass: el('txClass').value,
+        operation: el('txOp').value,
+        ticker: el('txTicker').value.trim().toUpperCase(),
+        name: el('txName').value.trim(),
+        date: el('txDate').value,
+        quantity: parsePt(el('txQty').value) ?? 0,
+        unitPrice: parsePt(el('txPrice').value) ?? 0,
+        fees: parsePt(el('txFees').value) ?? 0,
+        broker: el('txBroker').value.trim(),
+        sector: el('txSector').value.trim(),
+        indexer: el('txFiIndexer').value,
+        rate: parsePt(el('txFiRate').value) ?? 100,
+        maturityDate: el('txFiMaturity').value,
+        isTaxExempt: el('txFiExempt').checked
+      };
+      if (!payload.ticker || payload.quantity <= 0) {
+        toast('Preencha ticker e quantidade válida.');
+        return;
+      }
+      const url = editId ? `/api/portfolio/transactions/${encodeURIComponent(editId)}` : '/api/portfolio/transactions';
+      const method = editId ? 'PUT' : 'POST';
+      const resp = await fetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (resp.ok) {
+        el('txModal').classList.add('hidden');
+        toast(editId ? 'Lançamento atualizado!' : 'Lançamento salvo no cofre criptografado!');
+        loadPortfolioDashboard(false);
+      } else {
+        const err = await resp.json().catch(() => ({}));
+        toast('Erro ao salvar: ' + (err.detail || err.error || resp.status));
+      }
+    });
+
+    // Transactions edit / delete / search
+    el('pfTxSearch').addEventListener('input', renderTxTable);
+    el('pfTxTbody').addEventListener('click', async (e) => {
+      const editBtn = e.target.closest('[data-tx-edit]');
+      if (editBtn) {
+        const tx = (pfState.dashboard.transactions || []).find(t => t.id === editBtn.dataset.txEdit);
+        if (tx) openTxModal(tx);
+        return;
+      }
+      const delBtn = e.target.closest('[data-tx-del]');
+      if (delBtn) {
+        const resp = await fetch(`/api/portfolio/transactions/${encodeURIComponent(delBtn.dataset.txDel)}`, { method: 'DELETE' });
+        if (resp.ok) { toast('Lançamento removido.'); loadPortfolioDashboard(false); }
+      }
+    });
+
+    // Dividends modal & Yahoo sync
+    el('pfBtnAddDiv').addEventListener('click', () => {
+      el('divDate').value = new Date().toISOString().slice(0, 10);
+      el('divTicker').value = '';
+      el('divNetVal').value = '';
+      el('divModal').classList.remove('hidden');
+    });
+    el('closeDivModal').addEventListener('click', () => el('divModal').classList.add('hidden'));
+    el('btnSaveDiv').addEventListener('click', async () => {
+      const payload = {
+        ticker: el('divTicker').value.trim().toUpperCase(),
+        assetClass: el('divClass').value,
+        type: el('divType').value,
+        payDate: el('divDate').value,
+        netValue: parsePt(el('divNetVal').value) ?? 0
+      };
+      const resp = await fetch('/api/portfolio/dividends', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (resp.ok) {
+        el('divModal').classList.add('hidden');
+        toast('Provento registrado!');
+        loadPortfolioDashboard(false);
+      } else {
+        toast('Preencha ticker e valor líquido > 0.');
+      }
+    });
+    el('pfDivTbody').addEventListener('click', async (e) => {
+      const delBtn = e.target.closest('[data-div-del]');
+      if (delBtn) {
+        const resp = await fetch(`/api/portfolio/dividends/${encodeURIComponent(delBtn.dataset.divDel)}`, { method: 'DELETE' });
+        if (resp.ok) { toast('Provento excluído.'); loadPortfolioDashboard(false); }
+      }
+    });
+    el('pfBtnSyncDivs').addEventListener('click', async () => {
+      const btn = el('pfBtnSyncDivs');
+      btn.disabled = true; btn.textContent = 'Sincronizando...';
+      try {
+        const resp = await fetch('/api/portfolio/dividends/sync', { method: 'POST' });
+        const r = await resp.json();
+        toast(`Yahoo Finance: +${r.addedCount} proventos adicionados (${r.skippedDuplicates} duplicados ignorados).`);
+        loadPortfolioDashboard(false);
+      } catch (err) {
+        toast('Erro ao sincronizar proventos: ' + err.message);
+      } finally {
+        btn.disabled = false; btn.textContent = 'Sincronizar Proventos (Yahoo)';
+      }
+    });
+
+    // Rebalance
+    ['tgAcao', 'tgFii', 'tgRendaFixa', 'tgEtf', 'tgBdr', 'tgCripto'].forEach(id => {
+      el(id).addEventListener('input', updateTargetSumHint);
+    });
+    el('pfBtnCalcRebalance').addEventListener('click', async () => {
+      const byClass = readTargetsInputs();
+      const contribution = parsePt(el('pfContribAmount').value) ?? 0;
+      await fetch('/api/portfolio/targets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ byClass })
+      });
+      const resp = await fetch('/api/portfolio/rebalance', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contribution, byClass })
+      });
+      if (!resp.ok) return;
+      const reb = await resp.json();
+      el('pfRebalanceTableWrap').innerHTML = `
+        <div class="muted-note" style="margin-bottom:8px;">Aporte: <strong>${fmtMoney(reb.contribution)}</strong> • Patrimônio projetado: <strong>${fmtMoney(reb.projectedTotal)}</strong></div>
+        <div class="table-scroll">
+          <table class="intel-table">
+            <thead><tr><th>Classe</th><th>Atual %</th><th>Meta %</th><th>Desvio</th><th>Sugestão R$</th><th>Ativos</th></tr></thead>
+            <tbody>
+              ${reb.rows.map(r => `
+                <tr>
+                  <td><strong>${esc(r.label)}</strong></td>
+                  <td>${fmtPct(r.currentPct)}</td>
+                  <td>${fmtPct(r.targetPct)}</td>
+                  <td class="${r.gapPct > 0 ? 'txt-green' : (r.gapPct < 0 ? 'txt-red' : '')}">${r.gapPct > 0 ? '+' : ''}${fmtPct(r.gapPct)}</td>
+                  <td class="pf-money"><strong>${fmtMoney(r.suggestedAmount)}</strong></td>
+                  <td>${r.suggestedTickers && r.suggestedTickers.length ? esc(r.suggestedTickers.join(', ')) : '—'}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+      toast('Metas salvas e rebalanceamento calculado!');
+    });
+
+    // B3 Importer
+    el('pfB3FileInput').addEventListener('change', (e) => {
+      const file = e.target.files[0];
+      pfState.pendingB3File = file || null;
+      el('pfSelectedFileName').textContent = file ? `${file.name} (${(file.size / 1024).toFixed(1)} KB)` : 'Nenhum arquivo selecionado';
+      el('pfBtnConfirmB3').disabled = true;
+      el('pfImportResult').classList.add('hidden');
+    });
+
+    const uploadB3 = async (preview) => {
+      if (!pfState.pendingB3File) { toast('Selecione um arquivo .xlsx ou .csv da B3 primeiro.'); return; }
+      const fd = new FormData();
+      fd.append('file', pfState.pendingB3File);
+      fd.append('preview', preview ? 'true' : 'false');
+      const resp = await fetch('/api/portfolio/import-b3', { method: 'POST', body: fd });
+      const res = await resp.json();
+      const box = el('pfImportResult');
+      box.classList.remove('hidden');
+      box.innerHTML = `
+        <strong>${preview ? 'Pré-visualização' : 'Importação Concluída'}:</strong> formato <code>${esc(res.formatDetected)}</code><br/>
+        • Lançamentos novos: <strong>${res.txCount}</strong> | Proventos novos: <strong>${res.divCount}</strong> | Duplicados ignorados: <strong>${res.duplicatesSkipped}</strong>
+        ${res.warnings && res.warnings.length ? `<div class="txt-amber" style="margin-top:6px;">Avisos: ${esc(res.warnings.slice(0, 3).join(' | '))}</div>` : ''}
+      `;
+      el('pfBtnConfirmB3').disabled = !preview || (res.txCount + res.divCount === 0);
+      if (!preview) {
+        toast(`Importados ${res.txCount} lançamentos e ${res.divCount} proventos!`);
+        loadPortfolioDashboard(false);
+      }
+    };
+    el('pfBtnPreviewB3').addEventListener('click', () => uploadB3(true));
+    el('pfBtnConfirmB3').addEventListener('click', () => uploadB3(false));
+
+    // Vault Security Controls
+    el('pfBtnSavePassword').addEventListener('click', async () => {
+      const resp = await fetch('/api/portfolio/vault/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          currentPassword: el('pfCurPw').value,
+          newPassword: el('pfNewPw').value
+        })
+      });
+      const res = await resp.json();
+      if (resp.ok && res.ok) {
+        el('pfCurPw').value = '';
+        el('pfNewPw').value = '';
+        renderVaultStatusUI(res.vaultStatus);
+        toast('Proteção criptográfica do cofre atualizada!');
+      } else {
+        toast('Erro: ' + (res.error || 'Verifique os campos.'));
+      }
+    });
+    el('pfBtnLockVault').addEventListener('click', async () => {
+      await fetch('/api/portfolio/vault/lock', { method: 'POST' });
+      loadPortfolioDashboard(false);
+    });
+    el('pfBtnUnlock').addEventListener('click', async () => {
+      const errBox = el('pfUnlockError');
+      errBox.classList.add('hidden');
+      const resp = await fetch('/api/portfolio/vault/unlock', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: el('pfUnlockPassword').value })
+      });
+      if (resp.ok) {
+        el('pfUnlockPassword').value = '';
+        loadPortfolioDashboard(false);
+      } else {
+        errBox.textContent = 'Senha mestra incorreta.';
+        errBox.classList.remove('hidden');
+      }
+    });
+
+    // Portfolio AI Modal
+    el('pfBtnAnalyzeAi').addEventListener('click', async () => {
+      const modal = el('pfAiModal');
+      const body = el('pfAiBody');
+      modal.classList.remove('hidden');
+      body.innerHTML = '<p>Analisando carteira consolidada (diversificação, proventos e valuations)...</p>';
+      try {
+        const resp = await fetch('/api/portfolio/ai-analyze', { method: 'POST' });
+        const res = await resp.json();
+        pfState.lastWebPrompt = res.webPrompt || '';
+        const think = res.thinkingLevel ? ` (${res.thinkingLevel})` : '';
+        body.innerHTML = `<div class="ai-meta-bar"><span>Provedor: <strong>${esc(res.provider)}</strong> • Modelo: <strong>${esc(res.modelUsed)}${esc(think)}</strong> • ${esc(res.analyzedAt || '')}</span></div>` +
+          window.ValuationApp.mdToHtml(res.markdown || '');
+      } catch (err) {
+        body.innerHTML = `<div class="ai-warn-box">Falha na análise: ${esc(err.message)}</div>`;
+      }
+    });
+    el('closePfAi').addEventListener('click', () => el('pfAiModal').classList.add('hidden'));
+    el('pfBtnCopyWebPrompt').addEventListener('click', async () => {
+      if (!pfState.lastWebPrompt) return;
+      try {
+        await navigator.clipboard.writeText(pfState.lastWebPrompt);
+        toast('Prompt da carteira copiado! Cole no Gemini Web (Ctrl+V).');
+      } catch {
+        toast('Não foi possível copiar automaticamente.');
+      }
+    });
+  }
+
+  bindPortfolioEvents();
+})();

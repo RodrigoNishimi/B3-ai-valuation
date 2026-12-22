@@ -19,6 +19,11 @@
           </div>
         </div>
 
+        <div class="nav-switcher" role="tablist" aria-label="Navegação principal">
+          <button type="button" id="navRanking" class="nav-btn active">Ranking &amp; Valuation</button>
+          <button type="button" id="navPortfolio" class="nav-btn">Minha Carteira</button>
+        </div>
+
         <div class="status-pills">
           <span class="pill-meta" id="selicBadge" title="Taxa Selic obtida da API oficial do Banco Central">Selic BCB: --</span>
           <span class="pill-meta" id="countBadge">0 ações</span>
@@ -685,10 +690,458 @@
       </div>
     </div>
 
+    <!-- VIEW 3: PORTFOLIO CONSOLIDATOR (Investidor10-style) -->
+    <main id="portfolioView" class="view-container hidden">
+      <div class="pf-header">
+        <div>
+          <div class="pf-title-row">
+            <h1>Minha Carteira Consolidada</h1>
+            <span id="pfVaultBadge" class="pf-vault-pill" title="Todos os seus lançamentos e proventos são criptografados localmente em disco">🔒 Cofre AES • Windows DPAPI</span>
+          </div>
+          <p class="pf-subtitle" id="pfMacroLine">Ações • FIIs • ETFs • BDRs • Renda Fixa • Cripto — Macro BCB: carregando...</p>
+        </div>
+        <div class="pf-header-actions">
+          <button type="button" id="pfBtnAddTx" class="btn btn-primary">+ Novo Lançamento</button>
+          <button type="button" id="pfBtnGoImport" class="btn btn-secondary">Importar B3 (.xlsx/.csv)</button>
+          <button type="button" id="pfBtnRefreshQuotes" class="btn btn-secondary">Sincronizar Cotações</button>
+          <button type="button" id="pfBtnAnalyzeAi" class="btn btn-ai">Analisar Carteira IA</button>
+          <button type="button" id="pfBtnPrivacy" class="btn btn-secondary" title="Ocultar ou mostrar valores monetários">👁 Ocultar</button>
+        </div>
+      </div>
+
+      <!-- Optional Password Lock Screen -->
+      <section id="vaultLockCard" class="card pf-lock-card hidden">
+        <div class="pf-lock-inner">
+          <div class="pf-lock-icon">🔐</div>
+          <h2>Cofre da Carteira Bloqueado</h2>
+          <p class="muted-note">Seus dados estão criptografados com AES/Fernet + PBKDF2. Digite sua senha mestra para desbloquear.</p>
+          <div class="pf-lock-form">
+            <input type="password" id="pfUnlockPassword" class="inp-full" placeholder="Senha mestra..." />
+            <button type="button" id="pfBtnUnlock" class="btn btn-primary">Desbloquear Cofre</button>
+          </div>
+          <div id="pfUnlockError" class="ai-test-status err hidden"></div>
+        </div>
+      </section>
+
+      <div id="portfolioContent">
+        <!-- 6 KPI Cards -->
+        <section class="pf-kpi-grid" id="pfKpiGrid">
+          <div class="card pf-kpi-card">
+            <span class="pf-kpi-lbl">PATRIMÔNIO TOTAL</span>
+            <strong id="pfKpiTotal" class="pf-kpi-val pf-money">R$ 0,00</strong>
+            <small id="pfKpiCount" class="pf-kpi-sub">0 ativos</small>
+          </div>
+          <div class="card pf-kpi-card">
+            <span class="pf-kpi-lbl">VALOR APLICADO</span>
+            <strong id="pfKpiInvested" class="pf-kpi-val pf-money">R$ 0,00</strong>
+            <small class="pf-kpi-sub">Custo médio ponderado</small>
+          </div>
+          <div class="card pf-kpi-card">
+            <span class="pf-kpi-lbl">LUCRO / PREJUÍZO TOTAL</span>
+            <strong id="pfKpiProfit" class="pf-kpi-val pf-money">R$ 0,00</strong>
+            <small id="pfKpiProfitPct" class="pf-kpi-sub">0,00% (c/ proventos)</small>
+          </div>
+          <div class="card pf-kpi-card">
+            <span class="pf-kpi-lbl">GANHO DE CAPITAL</span>
+            <strong id="pfKpiCapGain" class="pf-kpi-val pf-money">R$ 0,00</strong>
+            <small id="pfKpiCapGainPct" class="pf-kpi-sub">0,00%</small>
+          </div>
+          <div class="card pf-kpi-card">
+            <span class="pf-kpi-lbl">PROVENTOS RECEBIDOS (12M)</span>
+            <strong id="pfKpiDiv12m" class="pf-kpi-val pf-money">R$ 0,00</strong>
+            <small id="pfKpiYoc" class="pf-kpi-sub">YoC: 0,00% • Total: R$ 0,00</small>
+          </div>
+          <div class="card pf-kpi-card">
+            <span class="pf-kpi-lbl">RENDA PASSIVA PROJETADA</span>
+            <strong id="pfKpiProjMonthly" class="pf-kpi-val pf-money">R$ 0,00/mês</strong>
+            <small id="pfKpiProjAnnual" class="pf-kpi-sub">R$ 0,00/ano estimado</small>
+          </div>
+        </section>
+
+        <!-- Insights Strip -->
+        <section id="pfInsightsStrip" class="pf-insights-strip"></section>
+
+        <!-- 2x2 Charts Grid -->
+        <section class="pf-charts-grid">
+          <div class="card pf-chart-card">
+            <h3>Distribuição por Tipo de Investimento</h3>
+            <div id="pfChartClass" class="pf-donut-wrap"></div>
+          </div>
+          <div class="card pf-chart-card">
+            <h3>Distribuição por Setor / Segmento</h3>
+            <div id="pfChartSector" class="pf-donut-wrap"></div>
+          </div>
+          <div class="card pf-chart-card">
+            <h3>Proventos Recebidos Mês a Mês (12M)</h3>
+            <div id="pfChartDividends" class="svg-chart-wrap"></div>
+          </div>
+          <div class="card pf-chart-card">
+            <h3>Evolução Patrimonial vs Valor Aplicado (12M)</h3>
+            <div id="pfChartEvolution" class="svg-chart-wrap"></div>
+          </div>
+        </section>
+
+        <!-- Sub-tabs Navigation -->
+        <section class="card pf-tabs-card">
+          <div class="pf-subtabs">
+            <button type="button" class="pf-subtab active" data-pf-tab="assets">Resumo &amp; Ativos</button>
+            <button type="button" class="pf-subtab" data-pf-tab="transactions">Lançamentos</button>
+            <button type="button" class="pf-subtab" data-pf-tab="dividends">Proventos</button>
+            <button type="button" class="pf-subtab" data-pf-tab="rebalance">Rebalanceamento &amp; Metas</button>
+            <button type="button" class="pf-subtab" data-pf-tab="import">Importar B3 &amp; Segurança</button>
+          </div>
+
+          <!-- Tab: Assets -->
+          <div id="pfTabAssets" class="pf-tab-pane">
+            <div class="pf-pane-toolbar">
+              <div class="pf-class-pills" id="pfClassFilterPills">
+                <button type="button" class="pf-pill active" data-pf-class="all">Todos</button>
+                <button type="button" class="pf-pill" data-pf-class="acao">Ações</button>
+                <button type="button" class="pf-pill" data-pf-class="fii">FIIs</button>
+                <button type="button" class="pf-pill" data-pf-class="etf">ETFs</button>
+                <button type="button" class="pf-pill" data-pf-class="bdr">BDRs</button>
+                <button type="button" class="pf-pill" data-pf-class="renda_fixa">Renda Fixa</button>
+                <button type="button" class="pf-pill" data-pf-class="cripto">Cripto</button>
+              </div>
+              <a href="/api/portfolio/export.csv" class="btn btn-secondary btn-sm">Exportar CSV</a>
+            </div>
+            <div class="table-scroll">
+              <table class="ranking-table pf-table">
+                <thead>
+                  <tr>
+                    <th class="text-left">Ativo</th>
+                    <th>Tipo</th>
+                    <th>Setor</th>
+                    <th>Qtd.</th>
+                    <th>Preço Médio</th>
+                    <th>Cotação / Saldo</th>
+                    <th>Valor Aplicado</th>
+                    <th>Saldo Atual</th>
+                    <th>Lucro / Prej.</th>
+                    <th>Proventos (12M)</th>
+                    <th>YoC</th>
+                    <th>% Carteira</th>
+                  </tr>
+                </thead>
+                <tbody id="pfAssetsTbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Tab: Transactions -->
+          <div id="pfTabTransactions" class="pf-tab-pane hidden">
+            <div class="pf-pane-toolbar">
+              <input type="text" id="pfTxSearch" class="inp-sm-wide" placeholder="Filtrar lançamentos por ticker, corretora ou operação..." />
+              <button type="button" id="pfBtnAddTxInline" class="btn btn-primary btn-sm">+ Novo Lançamento</button>
+            </div>
+            <div class="table-scroll">
+              <table class="ranking-table pf-table">
+                <thead>
+                  <tr>
+                    <th>Data</th>
+                    <th>Operação</th>
+                    <th class="text-left">Ativo</th>
+                    <th>Tipo</th>
+                    <th>Qtd.</th>
+                    <th>Preço Unit.</th>
+                    <th>Taxas</th>
+                    <th>Total</th>
+                    <th>Corretora</th>
+                    <th>Ações</th>
+                  </tr>
+                </thead>
+                <tbody id="pfTxTbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Tab: Dividends -->
+          <div id="pfTabDividends" class="pf-tab-pane hidden">
+            <div class="pf-pane-toolbar">
+              <span class="muted-note">Registre manualmente ou sincronize automaticamente dividendos/rendimentos pelo Yahoo Finance com base na sua posição histórica.</span>
+              <div class="pf-inline-actions">
+                <button type="button" id="pfBtnSyncDivs" class="btn btn-secondary btn-sm">Sincronizar Proventos (Yahoo)</button>
+                <button type="button" id="pfBtnAddDiv" class="btn btn-primary btn-sm">+ Registrar Provento</button>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="ranking-table pf-table">
+                <thead>
+                  <tr>
+                    <th>Data Pagto.</th>
+                    <th class="text-left">Ativo</th>
+                    <th>Classe</th>
+                    <th>Tipo</th>
+                    <th>Qtd.</th>
+                    <th>Valor/Ação</th>
+                    <th>Total Líquido</th>
+                    <th>Origem</th>
+                    <th>Ações</th>
+                  </tr>
+                </thead>
+                <tbody id="pfDivTbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Tab: Rebalance -->
+          <div id="pfTabRebalance" class="pf-tab-pane hidden">
+            <div class="pf-rebalance-grid">
+              <div class="pf-rebalance-inputs">
+                <h4>Metas por Classe de Investimento (%)</h4>
+                <div class="pf-target-row"><label>Ações</label><input type="number" id="tgAcao" min="0" max="100" step="1" class="inp-full" value="40" /></div>
+                <div class="pf-target-row"><label>FIIs</label><input type="number" id="tgFii" min="0" max="100" step="1" class="inp-full" value="30" /></div>
+                <div class="pf-target-row"><label>Renda Fixa</label><input type="number" id="tgRendaFixa" min="0" max="100" step="1" class="inp-full" value="20" /></div>
+                <div class="pf-target-row"><label>ETFs</label><input type="number" id="tgEtf" min="0" max="100" step="1" class="inp-full" value="5" /></div>
+                <div class="pf-target-row"><label>BDRs</label><input type="number" id="tgBdr" min="0" max="100" step="1" class="inp-full" value="5" /></div>
+                <div class="pf-target-row"><label>Cripto / Outros</label><input type="number" id="tgCripto" min="0" max="100" step="1" class="inp-full" value="0" /></div>
+                <div id="pfTargetSumHint" class="muted-note">Soma das metas: 100%</div>
+                <hr class="modal-sep" />
+                <div class="form-group">
+                  <label for="pfContribAmount">Valor do Próximo Aporte (R$)</label>
+                  <input type="text" id="pfContribAmount" class="inp-full" value="2.000,00" />
+                </div>
+                <button type="button" id="pfBtnCalcRebalance" class="btn btn-primary">Salvar Metas &amp; Calcular</button>
+              </div>
+              <div class="pf-rebalance-result">
+                <h4>Sugestão de Alocação do Novo Aporte</h4>
+                <div id="pfRebalanceTableWrap">
+                  <div class="muted-note">Clique em "Salvar Metas &amp; Calcular" para ver quanto aportar em cada classe.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab: Import B3 & Security -->
+          <div id="pfTabImport" class="pf-tab-pane hidden">
+            <div class="pf-import-sec-grid">
+              <div class="pf-box">
+                <h4>Importar Planilha Oficial da B3 (Área do Investidor)</h4>
+                <div class="pf-api-notice">
+                  <strong>Sobre a API oficial da B3:</strong> a B3 não disponibiliza API gratuita de extratos para Pessoa Física (exige contrato comercial CNPJ + certificado digital <em>e-CNPJ A1 / mTLS</em>). Por isso, a forma <strong>100% gratuita, oficial e segura</strong> é exportar sua planilha na Área do Investidor e importá-la aqui com deduplicação automática.
+                </div>
+                <ol class="pf-steps-list">
+                  <li>Acesse <strong>investidor.b3.com.br</strong> → faça login com seu CPF.</li>
+                  <li>Em <strong>Extratos → Negociação</strong> ou <strong>Movimentação</strong>, selecione o período e baixe em <code>.xlsx</code> ou <code>.csv</code>.</li>
+                  <li>Envie o arquivo abaixo (também aceita CSV genérico estilo Investidor10).</li>
+                </ol>
+                <div class="pf-dropzone" id="pfDropzone">
+                  <input type="file" id="pfB3FileInput" accept=".xlsx,.xlsm,.csv" />
+                  <p>Arraste ou selecione o arquivo <code>.xlsx</code> / <code>.csv</code> da B3</p>
+                  <span id="pfSelectedFileName" class="muted-note">Nenhum arquivo selecionado</span>
+                </div>
+                <div class="pf-inline-actions" style="margin-top:10px;">
+                  <button type="button" id="pfBtnPreviewB3" class="btn btn-secondary">Pré-visualizar Importação</button>
+                  <button type="button" id="pfBtnConfirmB3" class="btn btn-primary" disabled>Confirmar Importação</button>
+                </div>
+                <div id="pfImportResult" class="pf-import-result hidden"></div>
+              </div>
+
+              <div class="pf-box">
+                <h4>Segurança &amp; Criptografia do Cofre Local</h4>
+                <div class="pf-sec-status" id="pfSecStatusBox">
+                  Carregando status de segurança...
+                </div>
+                <hr class="modal-sep" />
+                <div class="form-group">
+                  <label for="pfCurPw">Senha Mestra Atual <span class="muted-note">(deixe vazio se usar DPAPI)</span></label>
+                  <input type="password" id="pfCurPw" class="inp-full" placeholder="Somente se já houver senha ativa" />
+                </div>
+                <div class="form-group" style="margin-top:8px;">
+                  <label for="pfNewPw">Nova Senha Mestra <span class="muted-note">(vazio = voltar p/ Windows DPAPI automático)</span></label>
+                  <input type="password" id="pfNewPw" class="inp-full" placeholder="Mínimo 6 caracteres" />
+                </div>
+                <div class="pf-inline-actions" style="margin-top:10px;">
+                  <button type="button" id="pfBtnSavePassword" class="btn btn-primary btn-sm">Atualizar Proteção</button>
+                  <button type="button" id="pfBtnLockVault" class="btn btn-secondary btn-sm hidden">Bloquear Cofre Agora</button>
+                </div>
+                <p class="muted-note" style="margin-top:10px;">
+                  Seus lançamentos ficam salvos apenas em <code>data/portfolio_vault.enc</code> (criptografados com <strong>AES-128-CBC + HMAC-SHA256 / Fernet</strong>) e ignorados pelo Git.
+                </p>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- MODAL: ADD/EDIT TRANSACTION -->
+    <div id="txModal" class="modal-backdrop hidden">
+      <div class="modal-card modal-lg">
+        <div class="modal-hdr">
+          <h3 id="txModalTitle">Novo Lançamento</h3>
+          <button type="button" id="closeTxModal" class="icon-btn">✕</button>
+        </div>
+        <div class="modal-body">
+          <input type="hidden" id="txEditId" />
+          <div class="form-row-2">
+            <div class="form-group">
+              <label for="txClass">Tipo de Investimento</label>
+              <select id="txClass" class="inp-full">
+                <option value="acao">Ação (B3)</option>
+                <option value="fii">FII / Fiagro / FI-Infra</option>
+                <option value="etf">ETF</option>
+                <option value="bdr">BDR</option>
+                <option value="renda_fixa">Renda Fixa (CDB / Tesouro / LCI / LCA)</option>
+                <option value="cripto">Cripto / Outros</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="txOp">Operação</label>
+              <select id="txOp" class="inp-full">
+                <option value="compra">Compra / Aporte</option>
+                <option value="venda">Venda / Resgate</option>
+                <option value="bonificacao">Bonificação</option>
+                <option value="desdobramento">Desdobramento (Qtd = Fator)</option>
+                <option value="grupamento">Grupamento (Qtd = Fator)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-row-2">
+            <div class="form-group pf-ac-wrap">
+              <label for="txTicker">Ticker / Título</label>
+              <input type="text" id="txTicker" class="inp-full" placeholder="Ex: PETR4, HGLG11, IVVB11, CDB 110% CDI" autocomplete="off" />
+              <div id="txAutocomplete" class="pf-autocomplete hidden"></div>
+            </div>
+            <div class="form-group">
+              <label for="txName">Nome do Ativo (opcional)</label>
+              <input type="text" id="txName" class="inp-full" placeholder="Preenchido automaticamente pelo buscador" />
+            </div>
+          </div>
+
+          <div class="form-row-3">
+            <div class="form-group">
+              <label for="txDate">Data</label>
+              <input type="date" id="txDate" class="inp-full" />
+            </div>
+            <div class="form-group">
+              <label for="txQty">Quantidade</label>
+              <input type="text" id="txQty" class="inp-full" value="1" />
+            </div>
+            <div class="form-group">
+              <label for="txPrice">Preço Unit. / Valor (R$)</label>
+              <input type="text" id="txPrice" class="inp-full" placeholder="0,00" />
+            </div>
+          </div>
+
+          <div class="form-row-3">
+            <div class="form-group">
+              <label for="txFees">Taxas / Corretagem (R$)</label>
+              <input type="text" id="txFees" class="inp-full" value="0,00" />
+            </div>
+            <div class="form-group">
+              <label for="txBroker">Corretora / Banco</label>
+              <input type="text" id="txBroker" class="inp-full" placeholder="Ex: BTG, Inter, XP, NuInvest" />
+            </div>
+            <div class="form-group">
+              <label for="txSector">Setor (opcional)</label>
+              <input type="text" id="txSector" class="inp-full" placeholder="Automático se em branco" />
+            </div>
+          </div>
+
+          <div id="txFixedIncomeWrap" class="pf-fi-box hidden">
+            <strong>Parâmetros de Renda Fixa</strong>
+            <div class="form-row-3" style="margin-top:8px;">
+              <div class="form-group">
+                <label for="txFiIndexer">Indexador</label>
+                <select id="txFiIndexer" class="inp-full">
+                  <option value="CDI">% do CDI</option>
+                  <option value="IPCA">IPCA + taxa (% a.a.)</option>
+                  <option value="SELIC">Selic + taxa (% a.a.)</option>
+                  <option value="PREFIXADO">Prefixado (% a.a.)</option>
+                  <option value="MANUAL">Valor atual manual</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="txFiRate">Taxa (%)</label>
+                <input type="text" id="txFiRate" class="inp-full" value="100,00" />
+              </div>
+              <div class="form-group">
+                <label for="txFiMaturity">Vencimento (opcional)</label>
+                <input type="date" id="txFiMaturity" class="inp-full" />
+              </div>
+            </div>
+            <label class="checkbox-inline" style="margin-top:6px;">
+              <input type="checkbox" id="txFiExempt" />
+              <span>Isento de Imposto de Renda (LCI, LCA, CRI, CRA, Deb. Incentivada)</span>
+            </label>
+          </div>
+        </div>
+        <div class="modal-ftr">
+          <button type="button" id="btnSaveTx" class="btn btn-primary">Salvar Lançamento</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- MODAL: ADD DIVIDEND -->
+    <div id="divModal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-hdr">
+          <h3>Registrar Provento Recebido</h3>
+          <button type="button" id="closeDivModal" class="icon-btn">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="form-row-2">
+            <div class="form-group">
+              <label for="divTicker">Ticker</label>
+              <input type="text" id="divTicker" class="inp-full" placeholder="Ex: PETR4, HGLG11" />
+            </div>
+            <div class="form-group">
+              <label for="divClass">Classe</label>
+              <select id="divClass" class="inp-full">
+                <option value="acao">Ação</option>
+                <option value="fii">FII</option>
+                <option value="bdr">BDR</option>
+                <option value="etf">ETF</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-row-2">
+            <div class="form-group">
+              <label for="divType">Tipo</label>
+              <select id="divType" class="inp-full">
+                <option value="dividendo">Dividendo</option>
+                <option value="jcp">JCP</option>
+                <option value="rendimento">Rendimento (FII)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="divDate">Data de Pagamento</label>
+              <input type="date" id="divDate" class="inp-full" />
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="divNetVal">Total Líquido Recebido (R$)</label>
+            <input type="text" id="divNetVal" class="inp-full" placeholder="0,00" />
+          </div>
+        </div>
+        <div class="modal-ftr">
+          <button type="button" id="btnSaveDiv" class="btn btn-primary">Salvar Provento</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- MODAL: PORTFOLIO AI ANALYSIS -->
+    <div id="pfAiModal" class="modal-backdrop hidden">
+      <div class="modal-card modal-lg">
+        <div class="modal-hdr">
+          <h3>Diagnóstico IA da Carteira Consolidada</h3>
+          <button type="button" id="closePfAi" class="icon-btn">✕</button>
+        </div>
+        <div id="pfAiBody" class="modal-body ai-content">Analisando sua carteira...</div>
+        <div class="modal-ftr modal-ftr-between">
+          <span class="muted-note">Copie o prompt para aprofundar no Gemini Web (pesquisa na internet • 0 RPD).</span>
+          <button type="button" id="pfBtnCopyWebPrompt" class="btn btn-secondary btn-sm">Copiar Prompt p/ Gemini Web</button>
+        </div>
+      </div>
+    </div>
+
     <div id="toast" class="toast hidden"></div>
   </div>
 
   <script src="/valuation_core.js"></script>
   <script src="/app.js"></script>
+  <script src="/portfolio.js"></script>
 </body>
 </html>

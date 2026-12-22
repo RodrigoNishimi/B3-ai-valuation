@@ -1743,5 +1743,28 @@ function bindEvents() {
   });
 }
 
+function switchMainView(viewName) {
+  const rv = document.getElementById('rankingView');
+  const dv = document.getElementById('detailView');
+  const pv = document.getElementById('portfolioView');
+  const nr = document.getElementById('navRanking');
+  const np = document.getElementById('navPortfolio');
+
+  rv.classList.toggle('hidden', viewName !== 'ranking');
+  dv.classList.toggle('hidden', viewName !== 'detail');
+  if (pv) pv.classList.toggle('hidden', viewName !== 'portfolio');
+  if (nr) nr.classList.toggle('active', viewName === 'ranking' || viewName === 'detail');
+  if (np) np.classList.toggle('active', viewName === 'portfolio');
+}
+
+window.ValuationApp = {
+  openStockDetail,
+  showToast,
+  switchMainView,
+  mdToHtml,
+  escapeHtml,
+  state
+};
+
 bindEvents();
 initApp();

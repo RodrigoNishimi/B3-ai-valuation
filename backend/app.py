@@ -1,27 +1,42 @@
 from __future__ import annotations
 
+import math
 import mimetypes
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from backend.ai_engine import (
     get_ai_quota_status,
     invoke_ai_analysis,
+    invoke_external_llm,
+    record_ai_quota_usage,
     reset_ai_quota,
     send_webhook_alert,
     test_ai_connection,
+    test_ai_quota_allowance,
 )
+from backend.b3_importer import parse_b3_file
 from backend.market_data import (
     get_bcb_selic,
     get_stock_deep_dive,
     sync_all_market_data,
     test_market_data_quality,
+)
+from backend.portfolio_engine import (
+    build_portfolio_ai_prompt,
+    compute_portfolio_dashboard,
+    compute_rebalancing,
+    export_portfolio_csv,
+    get_fii_catalog,
+    search_assets,
+    sync_portfolio_dividends_from_yahoo,
 )
 from backend.public_intel import get_stock_public_intel
 from backend.storage import (
@@ -34,7 +49,16 @@ from backend.storage import (
     write_json_file,
     write_server_log,
 )
-from backend.valuation import export_ranking_csv
+from backend.valuation import export_ranking_csv, parse_pt_number
+from backend.vault import (
+    VaultLockedError,
+    get_vault_status,
+    lock_vault,
+    read_vault,
+    set_vault_password,
+    unlock_vault,
+    write_vault,
+)
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = ensure_directory(ROOT_DIR / "data")
@@ -284,6 +308,402 @@ async def api_export_csv() -> Response:
         content=csv_path.read_bytes(),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="ranking_valuation_b3.csv"'},
+    )
+
+
+# ===== Portfolio Consolidator & Encrypted Vault API =====
+def _locked_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=423,
+        content={"locked": True, "error": "Cofre bloqueado. Digite sua senha mestra para acessar sua carteira."},
+    )
+
+
+@app.get("/api/portfolio/vault-status")
+async def api_pf_vault_status() -> dict[str, Any]:
+    return get_vault_status(ROOT_DIR)
+
+
+@app.post("/api/portfolio/vault/unlock")
+async def api_pf_vault_unlock(request: Request) -> JSONResponse:
+    body = await request.json()
+    pw = str(body.get("password") or "")
+    ok = unlock_vault(ROOT_DIR, pw)
+    if not ok:
+        return JSONResponse(status_code=401, content={"ok": False, "error": "Senha mestra incorreta."})
+    return JSONResponse(content={"ok": True, "vaultStatus": get_vault_status(ROOT_DIR)})
+
+
+@app.post("/api/portfolio/vault/lock")
+async def api_pf_vault_lock() -> dict[str, Any]:
+    lock_vault(ROOT_DIR)
+    return {"ok": True, "vaultStatus": get_vault_status(ROOT_DIR)}
+
+
+@app.post("/api/portfolio/vault/password")
+async def api_pf_vault_password(request: Request) -> JSONResponse:
+    body = await request.json()
+    cur_pw = str(body.get("currentPassword") or "")
+    new_pw = str(body.get("newPassword") or "")
+    try:
+        status = set_vault_password(ROOT_DIR, cur_pw, new_pw)
+        return JSONResponse(content={"ok": True, "vaultStatus": status})
+    except VaultLockedError:
+        return _locked_response()
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.get("/api/portfolio/dashboard")
+async def api_pf_dashboard(refresh_quotes: str = "0"):
+    try:
+        vault = read_vault(ROOT_DIR)
+    except VaultLockedError:
+        return _locked_response()
+    return await compute_portfolio_dashboard(
+        ROOT_DIR,
+        vault,
+        get_vault_status(ROOT_DIR),
+        refresh_quotes=(refresh_quotes == "1"),
+    )
+
+
+@app.get("/api/portfolio/asset-lookup")
+async def api_pf_asset_lookup(q: str = "") -> dict[str, Any]:
+    items = await search_assets(ROOT_DIR, q, limit=15)
+    return {"items": items}
+
+
+@app.post("/api/portfolio/transactions")
+async def api_pf_add_tx(request: Request):
+    try:
+        vault = read_vault(ROOT_DIR)
+    except VaultLockedError:
+        return _locked_response()
+    body = await request.json()
+    ticker = str(body.get("ticker") or "").strip().upper()
+    if not ticker:
+        raise HTTPException(status_code=400, detail="Informe o ticker ou nome do ativo.")
+    qty = parse_pt_number(body.get("quantity"))
+    unit_p = parse_pt_number(body.get("unitPrice"))
+    if qty is None or qty <= 0:
+        raise HTTPException(status_code=400, detail="Quantidade deve ser maior que zero.")
+    if unit_p is None or unit_p < 0:
+        raise HTTPException(status_code=400, detail="Preço unitário inválido.")
+
+    tx: dict[str, Any] = {
+        "id": str(uuid.uuid4()),
+        "date": str(body.get("date") or datetime.now().strftime("%Y-%m-%d"))[:10],
+        "operation": str(body.get("operation") or "compra").lower(),
+        "assetClass": str(body.get("assetClass") or "acao").lower(),
+        "ticker": ticker,
+        "name": str(body.get("name") or ticker).strip(),
+        "quantity": round(qty, 8),
+        "unitPrice": round(unit_p, 6),
+        "fees": round(parse_pt_number(body.get("fees")) or 0.0, 2),
+        "broker": str(body.get("broker") or "").strip(),
+        "sector": str(body.get("sector") or "").strip(),
+        "notes": str(body.get("notes") or "").strip(),
+        "source": "manual",
+    }
+    if tx["assetClass"] == "renda_fixa":
+        tx["indexer"] = str(body.get("indexer") or "CDI").upper()
+        tx["rate"] = parse_pt_number(body.get("rate")) if parse_pt_number(body.get("rate")) is not None else 100.0
+        tx["maturityDate"] = str(body.get("maturityDate") or "").strip()[:10]
+        tx["isTaxExempt"] = bool(body.get("isTaxExempt"))
+        if body.get("manualCurrentValue") is not None and str(body.get("manualCurrentValue")).strip() != "":
+            tx["manualCurrentValue"] = parse_pt_number(body.get("manualCurrentValue"))
+
+    vault["transactions"].append(tx)
+    write_vault(ROOT_DIR, vault)
+    return {"ok": True, "transaction": tx}
+
+
+@app.put("/api/portfolio/transactions/{tx_id}")
+async def api_pf_update_tx(tx_id: str, request: Request):
+    try:
+        vault = read_vault(ROOT_DIR)
+    except VaultLockedError:
+        return _locked_response()
+    body = await request.json()
+    found = None
+    for tx in vault["transactions"]:
+        if tx.get("id") == tx_id:
+            found = tx
+            break
+    if not found:
+        raise HTTPException(status_code=404, detail="Lançamento não encontrado.")
+
+    for field in ("date", "operation", "assetClass", "ticker", "name", "broker", "sector", "notes", "indexer", "maturityDate"):
+        if field in body and body[field] is not None:
+            val = str(body[field]).strip()
+            if field == "ticker" or field == "indexer":
+                val = val.upper()
+            elif field in ("operation", "assetClass"):
+                val = val.lower()
+            elif field in ("date", "maturityDate"):
+                val = val[:10]
+            found[field] = val
+    for num_field in ("quantity", "unitPrice", "fees", "rate", "manualCurrentValue"):
+        if num_field in body:
+            parsed = parse_pt_number(body[num_field])
+            if parsed is not None:
+                found[num_field] = parsed
+    if "isTaxExempt" in body:
+        found["isTaxExempt"] = bool(body["isTaxExempt"])
+
+    write_vault(ROOT_DIR, vault)
+    return {"ok": True, "transaction": found}
+
+
+@app.delete("/api/portfolio/transactions/{tx_id}")
+async def api_pf_delete_tx(tx_id: str):
+    try:
+        vault = read_vault(ROOT_DIR)
+    except VaultLockedError:
+        return _locked_response()
+    before = len(vault["transactions"])
+    vault["transactions"] = [t for t in vault["transactions"] if t.get("id") != tx_id]
+    if len(vault["transactions"]) == before:
+        raise HTTPException(status_code=404, detail="Lançamento não encontrado.")
+    write_vault(ROOT_DIR, vault)
+    return {"ok": True}
+
+
+@app.post("/api/portfolio/dividends")
+async def api_pf_add_div(request: Request):
+    try:
+        vault = read_vault(ROOT_DIR)
+    except VaultLockedError:
+        return _locked_response()
+    body = await request.json()
+    ticker = str(body.get("ticker") or "").strip().upper()
+    net_val = parse_pt_number(body.get("netValue"))
+    if not ticker or net_val is None or net_val <= 0:
+        raise HTTPException(status_code=400, detail="Informe ticker e valor líquido > 0.")
+    div = {
+        "id": str(uuid.uuid4()),
+        "payDate": str(body.get("payDate") or datetime.now().strftime("%Y-%m-%d"))[:10],
+        "ticker": ticker,
+        "assetClass": str(body.get("assetClass") or "acao").lower(),
+        "type": str(body.get("type") or "dividendo").lower(),
+        "quantity": parse_pt_number(body.get("quantity")),
+        "unitValue": parse_pt_number(body.get("unitValue")),
+        "netValue": round(net_val, 2),
+        "source": "manual",
+    }
+    vault["dividends"].append(div)
+    write_vault(ROOT_DIR, vault)
+    return {"ok": True, "dividend": div}
+
+
+@app.delete("/api/portfolio/dividends/{div_id}")
+async def api_pf_delete_div(div_id: str):
+    try:
+        vault = read_vault(ROOT_DIR)
+    except VaultLockedError:
+        return _locked_response()
+    before = len(vault["dividends"])
+    vault["dividends"] = [d for d in vault["dividends"] if d.get("id") != div_id]
+    if len(vault["dividends"]) == before:
+        raise HTTPException(status_code=404, detail="Provento não encontrado.")
+    write_vault(ROOT_DIR, vault)
+    return {"ok": True}
+
+
+@app.post("/api/portfolio/dividends/sync")
+async def api_pf_sync_divs():
+    try:
+        vault = read_vault(ROOT_DIR)
+    except VaultLockedError:
+        return _locked_response()
+    summary = await sync_portfolio_dividends_from_yahoo(ROOT_DIR, vault)
+    if summary["addedCount"] > 0:
+        write_vault(ROOT_DIR, vault)
+    return {"ok": True, **summary}
+
+
+@app.post("/api/portfolio/import-b3")
+async def api_pf_import_b3(file: UploadFile = File(...), preview: bool = Form(False)):
+    try:
+        vault = read_vault(ROOT_DIR)
+    except VaultLockedError:
+        return _locked_response()
+
+    content = await file.read()
+    filename = file.filename or "b3_export.xlsx"
+
+    stocks_cache = read_json_file(CACHE_PATH) or {}
+    stock_tks = {s["ticker"] for s in (stocks_cache.get("stocks") or [])}
+    fii_cat = await get_fii_catalog(ROOT_DIR)
+    fii_tks = set(fii_cat.keys())
+
+    existing_tx_hashes = {str(t.get("importHash") or "") for t in vault["transactions"] if t.get("importHash")}
+    existing_div_hashes = {str(d.get("importHash") or "") for d in vault["dividends"] if d.get("importHash")}
+
+    parsed = parse_b3_file(
+        file_bytes=content,
+        filename=filename,
+        existing_tx_hashes=existing_tx_hashes,
+        existing_div_hashes=existing_div_hashes,
+        fii_tickers=fii_tks,
+        stock_tickers=stock_tks,
+    )
+
+    if not preview and (parsed["transactions"] or parsed["dividends"]):
+        vault["transactions"].extend(parsed["transactions"])
+        vault["dividends"].extend(parsed["dividends"])
+        vault.setdefault("b3Imports", []).insert(
+            0,
+            {
+                "date": datetime.now().strftime("%d/%m/%Y %H:%M"),
+                "filename": filename,
+                "format": parsed["formatDetected"],
+                "txAdded": len(parsed["transactions"]),
+                "divAdded": len(parsed["dividends"]),
+                "duplicatesSkipped": parsed["duplicatesSkipped"],
+            },
+        )
+        vault["b3Imports"] = vault["b3Imports"][:20]
+        write_vault(ROOT_DIR, vault)
+
+    return {
+        "ok": True,
+        "preview": preview,
+        "filename": filename,
+        "formatDetected": parsed["formatDetected"],
+        "txCount": len(parsed["transactions"]),
+        "divCount": len(parsed["dividends"]),
+        "duplicatesSkipped": parsed["duplicatesSkipped"],
+        "warnings": parsed["warnings"],
+        "totalRowsRead": parsed["totalRowsRead"],
+        "sampleTransactions": parsed["transactions"][:12],
+        "sampleDividends": parsed["dividends"][:12],
+    }
+
+
+@app.post("/api/portfolio/targets")
+async def api_pf_targets(request: Request):
+    try:
+        vault = read_vault(ROOT_DIR)
+    except VaultLockedError:
+        return _locked_response()
+    body = await request.json()
+    by_class = body.get("byClass")
+    if not isinstance(by_class, dict):
+        raise HTTPException(status_code=400, detail="Formato inválido para metas.")
+    cleaned = {}
+    for k in ("acao", "fii", "renda_fixa", "etf", "bdr", "cripto"):
+        cleaned[k] = max(0.0, float(parse_pt_number(by_class.get(k)) or 0.0))
+    vault["targets"] = {"byClass": cleaned}
+    write_vault(ROOT_DIR, vault)
+    return {"ok": True, "targets": vault["targets"]}
+
+
+@app.post("/api/portfolio/rebalance")
+async def api_pf_rebalance(request: Request):
+    try:
+        vault = read_vault(ROOT_DIR)
+    except VaultLockedError:
+        return _locked_response()
+    body = await request.json()
+    contrib = float(parse_pt_number(body.get("contribution")) or 0.0)
+    targets = body.get("byClass")
+    if isinstance(targets, dict):
+        cleaned = {k: max(0.0, float(parse_pt_number(targets.get(k)) or 0.0)) for k in ("acao", "fii", "renda_fixa", "etf", "bdr", "cripto")}
+    else:
+        cleaned = None
+    dash = await compute_portfolio_dashboard(ROOT_DIR, vault, get_vault_status(ROOT_DIR), refresh_quotes=False)
+    return compute_rebalancing(dash, contribution_amount=contrib, targets_by_class=cleaned)
+
+
+@app.post("/api/portfolio/ai-analyze")
+async def api_pf_ai_analyze():
+    try:
+        vault = read_vault(ROOT_DIR)
+    except VaultLockedError:
+        return _locked_response()
+    dash = await compute_portfolio_dashboard(ROOT_DIR, vault, get_vault_status(ROOT_DIR), refresh_quotes=False)
+    web_prompt = build_portfolio_ai_prompt(dash)
+    cfg = load_config(ROOT_DIR)
+    provider = str(cfg.get("aiProvider") or "local").strip().lower()
+
+    if not dash["holdings"]:
+        return {
+            "llmUsed": False,
+            "provider": "Motor Quantitativo Local",
+            "modelUsed": "Quantitativo Local",
+            "thinkingLevel": None,
+            "markdown": "### Carteira vazia\n\nAdicione ativos em **+ Novo Lançamento** ou importe sua planilha da B3 antes de rodar o diagnóstico da carteira.",
+            "webPrompt": web_prompt,
+            "analyzedAt": datetime.now().strftime("%d/%m/%Y %H:%M"),
+            "quota": get_ai_quota_status(ROOT_DIR, cfg),
+        }
+
+    kpis = dash["kpis"]
+    local_md = "\n".join(
+        [
+            "### Diagnóstico Quantitativo da Carteira",
+            f"**Patrimônio:** R$ {kpis['totalValue']:,.2f} | **Rentabilidade Total:** {kpis['totalProfitPct']:.2f}% | **YoC 12M:** {kpis['yocPct']:.2f}%".replace(",", "_").replace(".", ",").replace("_", "."),
+            "",
+            "**Insights detectados:**",
+            *[f"- **{ins['title']}:** {ins['text']}" for ins in dash["insights"]],
+            "",
+            "Você também pode copiar o **Prompt p/ Gemini Web** acima para uma análise aprofundada com pesquisa na internet (0 RPD).",
+        ]
+    )
+
+    llm_used = False
+    llm_res = None
+    llm_error = None
+    if provider != "local":
+        est_in = int(math.ceil(len(web_prompt) / 3.5))
+        q_check = test_ai_quota_allowance(ROOT_DIR, cfg, estimated_input_tokens=est_in) if provider == "gemini" else {"allowed": True}
+        if not q_check["allowed"]:
+            llm_error = q_check["reason"]
+        else:
+            try:
+                llm_res = await invoke_external_llm(cfg, web_prompt, max_output_tokens=1100)
+                if llm_res and str(llm_res.get("text") or "").strip():
+                    llm_used = True
+                    if provider == "gemini":
+                        u = llm_res.get("usage") or {}
+                        record_ai_quota_usage(
+                            ROOT_DIR,
+                            llm_res["modelUsed"],
+                            int(u.get("promptTokens") or est_in),
+                            int(u.get("totalTokens") or est_in + 400),
+                        )
+            except Exception as exc:
+                llm_error = str(exc)
+
+    return {
+        "llmUsed": llm_used,
+        "provider": provider if llm_used else "Motor Quantitativo Local",
+        "modelUsed": llm_res["modelUsed"] if llm_used else "Quantitativo Local",
+        "thinkingLevel": llm_res.get("thinkingLevel") if llm_used else None,
+        "latencyMs": llm_res["latencyMs"] if llm_used else 0,
+        "usage": llm_res.get("usage") if llm_used else None,
+        "llmError": llm_error,
+        "markdown": llm_res["text"] if llm_used else local_md,
+        "webPrompt": web_prompt,
+        "analyzedAt": datetime.now().strftime("%d/%m/%Y %H:%M"),
+        "quota": get_ai_quota_status(ROOT_DIR, cfg),
+    }
+
+
+@app.get("/api/portfolio/export.csv")
+async def api_pf_export_csv():
+    try:
+        vault = read_vault(ROOT_DIR)
+    except VaultLockedError:
+        return _locked_response()
+    dash = await compute_portfolio_dashboard(ROOT_DIR, vault, get_vault_status(ROOT_DIR), refresh_quotes=False)
+    content = export_portfolio_csv(dash["holdings"])
+    return Response(
+        content=content,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="minha_carteira_consolidada.csv"'},
     )
 
 
