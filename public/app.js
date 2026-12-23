@@ -549,8 +549,7 @@ async function openStockDetail(ticker) {
   state.currentTicker = ticker;
   state.detailBazinBase = '12M';
 
-  document.getElementById('rankingView').classList.add('hidden');
-  document.getElementById('detailView').classList.remove('hidden');
+  switchMainView('detail');
   window.scrollTo({ top: 0, behavior: 'smooth' });
 
   // Populate immediate base data
@@ -1220,10 +1219,30 @@ function setupAutoSyncTimer() {
   }
 }
 
+function setSyncBtnLabel(text) {
+  const btn = document.getElementById('btnSync');
+  if (!btn) return;
+  const lbl = btn.querySelector('.btn-label');
+  if (lbl) lbl.textContent = text;
+  else btn.textContent = text;
+}
+
+function formatShortDateTime(input) {
+  const dt = input instanceof Date ? input : new Date(input);
+  if (!Number.isFinite(dt.getTime())) return '--';
+  const pad = (n) => String(n).padStart(2, '0');
+  const dd = pad(dt.getDate());
+  const mm = pad(dt.getMonth() + 1);
+  const yy = String(dt.getFullYear()).slice(-2);
+  const hh = pad(dt.getHours());
+  const mi = pad(dt.getMinutes());
+  return `${dd}/${mm}/${yy}, ${hh}:${mi}`;
+}
+
 async function syncMarketData(silent = false) {
   const btn = document.getElementById('btnSync');
   btn.disabled = true;
-  btn.textContent = 'Sincronizando...';
+  setSyncBtnLabel('Sincronizando...');
   try {
     const resp = await fetch('/api/sync', { method: 'POST' });
     const data = await resp.json();
@@ -1233,7 +1252,7 @@ async function syncMarketData(silent = false) {
     if (!silent) showToast('Erro ao sincronizar APIs: ' + err.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Sincronizar APIs';
+    setSyncBtnLabel('Sincronizar APIs');
   }
 }
 
@@ -1242,11 +1261,14 @@ function hydrateMarketPayload(data) {
   state.selic = data.selic || 13.75;
   state.updatedAt = data.updatedAt;
 
-  document.getElementById('selicBadge').textContent = `Selic BCB: ${fmtPct(state.selic)}`;
-  document.getElementById('countBadge').textContent = `${state.stocks.length} ações`;
   if (data.updatedAt) {
-    const dt = new Date(data.updatedAt);
-    document.getElementById('syncBadge').textContent = `Atualizado: ${dt.toLocaleString('pt-BR')}`;
+    const txt = `Atualizado: ${formatShortDateTime(data.updatedAt)}`;
+    const syncTextEl = document.getElementById('syncBadgeText');
+    if (syncTextEl) syncTextEl.textContent = txt;
+    else {
+      const sb = document.getElementById('syncBadge');
+      if (sb) sb.textContent = txt;
+    }
   }
   populateSegmentsDropdown();
   applyFiltersAndRender();
@@ -1318,8 +1340,7 @@ function bindEvents() {
     document.getElementById(id).addEventListener('input', (e) => {
       syncSearchInputs(e.target.value, id);
       if (id === 'searchInput' && document.getElementById('rankingView').classList.contains('hidden')) {
-        document.getElementById('detailView').classList.add('hidden');
-        document.getElementById('rankingView').classList.remove('hidden');
+        switchMainView('ranking');
       }
       state.limit = 60;
       applyFiltersAndRender();
@@ -1441,11 +1462,13 @@ function bindEvents() {
   });
 
   // Detail navigation & toggles
+  const goRanking = () => switchMainView('ranking');
   const goHome = () => {
-    document.getElementById('detailView').classList.add('hidden');
-    document.getElementById('rankingView').classList.remove('hidden');
+    const navPortfolio = document.getElementById('navPortfolio');
+    if (navPortfolio) navPortfolio.click();
+    else switchMainView('portfolio');
   };
-  document.getElementById('btnBackRanking').addEventListener('click', goHome);
+  document.getElementById('btnBackRanking').addEventListener('click', goRanking);
   document.getElementById('brandHome').addEventListener('click', goHome);
   document.getElementById('dFavBtn').addEventListener('click', () => toggleFavorite(state.currentTicker));
   document.getElementById('dPortBtn').addEventListener('click', () => togglePortfolio(state.currentTicker));
@@ -1755,6 +1778,9 @@ function switchMainView(viewName) {
   if (pv) pv.classList.toggle('hidden', viewName !== 'portfolio');
   if (nr) nr.classList.toggle('active', viewName === 'ranking' || viewName === 'detail');
   if (np) np.classList.toggle('active', viewName === 'portfolio');
+  document.querySelectorAll('.ranking-only').forEach(node => {
+    node.classList.toggle('hidden', viewName === 'portfolio');
+  });
 }
 
 window.ValuationApp = {

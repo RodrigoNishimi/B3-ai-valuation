@@ -9,13 +9,17 @@
   const pfState = {
     dashboard: null,
     activeTab: 'assets',
-    classFilter: 'all',
     expandedGroups: new Set(),
     privacy: false,
     pendingB3File: null,
     lastWebPrompt: '',
     acTimer: null,
-    autoFilledPrice: false
+    autoFilledPrice: false,
+    evoPeriod: '12m',
+    evoType: 'all',
+    allocType: 'all',
+    fiiChartMode: 'type',
+    divPeriod: '12m'
   };
 
   const ASSET_CLASS_DISPLAY = {
@@ -124,115 +128,330 @@
 
   function el(id) { return document.getElementById(id); }
 
-  function renderDonutChart(containerId, items, emptyText) {
+  function fmtCompactBRL(v) {
+    const n = Number(v) || 0;
+    const abs = Math.abs(n);
+    const sign = n < 0 ? '-' : '';
+    if (abs >= 1_000_000) return `${sign}R$ ${(abs / 1_000_000).toLocaleString('pt-BR', { maximumFractionDigits: 1 })}M`;
+    if (abs >= 1_000) return `${sign}R$ ${(abs / 1_000).toLocaleString('pt-BR', { maximumFractionDigits: abs >= 10_000 ? 0 : 1 })}K`;
+    return `${sign}R$ ${Math.round(abs)}`;
+  }
+
+  function niceAxisMax(val) {
+    if (!Number.isFinite(val) || val <= 0) return 1000;
+    const mag = Math.pow(10, Math.floor(Math.log10(val)));
+    const norm = val / mag;
+    let nice = 1;
+    if (norm <= 1) nice = 1;
+    else if (norm <= 2) nice = 2;
+    else if (norm <= 2.5) nice = 2.5;
+    else if (norm <= 4) nice = 4;
+    else if (norm <= 5) nice = 5;
+    else if (norm <= 8) nice = 8;
+    else nice = 10;
+    return nice * mag;
+  }
+
+  function renderSparklineSvg(points, isPos, gradId) {
+    const arr = Array.isArray(points) && points.length >= 2 ? points.map(Number).filter(Number.isFinite) : [0, 0];
+    const pts = arr.length >= 2 ? arr : [0, 0];
+    const w = 104, h = 28, padX = 3, padY = 4;
+    const minV = Math.min(...pts);
+    const maxV = Math.max(...pts);
+    const range = maxV - minV || 1;
+    const stroke = isPos ? '#10b981' : '#ef4444';
+    const coords = pts.map((v, i) => {
+      const x = padX + (i / (pts.length - 1)) * (w - padX * 2 - 4);
+      const y = padY + (1 - (v - minV) / range) * (h - padY * 2);
+      return [x, y];
+    });
+    const linePath = coords.map((c, i) => `${i === 0 ? 'M' : 'L'}${c[0].toFixed(1)},${c[1].toFixed(1)}`).join(' ');
+    const areaPath = `${linePath} L${coords[coords.length - 1][0].toFixed(1)},${h} L${coords[0][0].toFixed(1)},${h} Z`;
+    const last = coords[coords.length - 1];
+    return `
+      <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+        <defs>
+          <linearGradient id="${esc(gradId)}" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="${stroke}" stop-opacity="0.28"/>
+            <stop offset="100%" stop-color="${stroke}" stop-opacity="0.02"/>
+          </linearGradient>
+        </defs>
+        <path d="${areaPath}" fill="url(#${esc(gradId)})"/>
+        <path d="${linePath}" fill="none" stroke="${stroke}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="2.7" fill="#121722" stroke="${stroke}" stroke-width="1.6"/>
+      </svg>
+    `;
+  }
+
+  function renderDonutChart(containerId, items, emptyText, opts = {}) {
     const wrap = el(containerId);
     if (!wrap) return;
     if (!items || items.length === 0) {
-      wrap.innerHTML = `<div class="muted-note" style="padding:24px;">${esc(emptyText)}</div>`;
+      wrap.innerHTML = `<div class="muted-note" style="padding:28px;text-align:center;">${esc(emptyText)}</div>`;
       return;
     }
-    const top = items.slice(0, 7);
-    if (items.length > 7) {
-      const restVal = items.slice(7).reduce((a, b) => a + b.value, 0);
-      const restPct = items.slice(7).reduce((a, b) => a + b.pct, 0);
+    const maxSlices = opts.maxSlices || 10;
+    const top = items.slice(0, maxSlices);
+    if (items.length > maxSlices) {
+      const restVal = items.slice(maxSlices).reduce((a, b) => a + Number(b.value || 0), 0);
+      const restPct = items.slice(maxSlices).reduce((a, b) => a + Number(b.pct || 0), 0);
       top.push({ label: 'Outros', value: restVal, pct: restPct, color: '#64748b' });
     }
-    const r = 60;
+    const r = 64;
     const circ = 2 * Math.PI * r;
     let offset = 0;
-    const total = top.reduce((a, b) => a + b.value, 0) || 1;
+    const total = top.reduce((a, b) => a + Number(b.value || 0), 0) || 1;
     const slices = top.map(it => {
-      const frac = Math.max(0, it.value / total);
+      const frac = Math.max(0, Number(it.value || 0) / total);
       const dash = frac * circ;
-      const seg = `<circle r="${r}" cx="80" cy="80" fill="transparent" stroke="${esc(it.color)}" stroke-width="22" stroke-dasharray="${dash.toFixed(2)} ${circ.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 80 80)"></circle>`;
+      const tipText = `${it.name && it.name !== it.label ? `${it.label} (${it.name})` : it.label}|${fmtMoney(it.value)}|${fmtPct(it.pct)}|${it.color}`;
+      const seg = `<circle class="pf-donut-slice" r="${r}" cx="90" cy="90" fill="transparent" stroke="${esc(it.color)}" stroke-width="30" stroke-dasharray="${(dash + 0.35).toFixed(2)} ${circ.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" data-tt-kind="donut" data-tt-payload="${esc(tipText)}"></circle>`;
       offset += dash;
       return seg;
     }).join('');
 
-    const legend = top.map(it => `
-      <div class="pf-legend-row">
-        <span class="pf-legend-left"><span class="pf-dot" style="background:${esc(it.color)}"></span>${esc(it.label)}</span>
-        <span><strong>${fmtPct(it.pct)}</strong> <span class="muted-note pf-money">(${fmtMoney(it.value)})</span></span>
-      </div>
-    `).join('');
+    const legend = top.map(it => {
+      const tipText = `${it.name && it.name !== it.label ? `${it.label} (${it.name})` : it.label}|${fmtMoney(it.value)}|${fmtPct(it.pct)}|${it.color}`;
+      return `
+        <div class="pf-legend-row" data-tt-kind="donut" data-tt-payload="${esc(tipText)}" title="${esc(it.name || it.label)} — ${fmtMoney(it.value)}">
+          <span class="pf-legend-left"><span class="pf-dot" style="background:${esc(it.color)}"></span><span style="overflow:hidden;text-overflow:ellipsis;">${esc(it.label)}</span></span>
+          <span class="pf-legend-val">${fmtPct(it.pct)}</span>
+        </div>
+      `;
+    }).join('');
 
     wrap.innerHTML = `
-      <svg viewBox="0 0 160 160" width="152" height="152">
-        <circle r="${r}" cx="80" cy="80" fill="transparent" stroke="#182235" stroke-width="22"></circle>
-        ${slices}
-        <text x="80" y="77" text-anchor="middle" fill="#94a3b8" font-size="10">${top.length} grupos</text>
-        <text x="80" y="92" text-anchor="middle" fill="#f8fafc" font-size="11.5" font-weight="700">100%</text>
+      <svg class="pf-donut-svg" viewBox="0 0 180 180" width="186" height="186">
+        <circle r="${r}" cx="90" cy="90" fill="transparent" stroke="#182235" stroke-width="30"></circle>
+        <g transform="rotate(-90 90 90)">${slices}</g>
       </svg>
       <div class="pf-legend">${legend}</div>
     `;
   }
 
-  function renderMonthlyDividendsChart(monthly) {
+  function renderAllocationChart() {
+    if (!pfState.dashboard) return;
+    const typeKey = pfState.allocType || 'all';
+    if (typeKey === 'all') {
+      const data = pfState.dashboard.allocationByGroup || pfState.dashboard.allocationByClass || [];
+      renderDonutChart('pfChartClass', data, 'Adicione ativos para ver a distribuição por tipo.');
+    } else {
+      const map = pfState.dashboard.allocationAssetsByGroup || {};
+      const data = map[typeKey] || [];
+      renderDonutChart('pfChartClass', data, 'Nenhum ativo nesta classe no momento.', { maxSlices: 12 });
+    }
+  }
+
+  function renderStockSegmentChart() {
+    if (!pfState.dashboard) return;
+    renderDonutChart(
+      'pfChartStockSeg',
+      pfState.dashboard.allocationStocksBySegment || [],
+      'Nenhuma ação na carteira para exibir distribuição por segmento.'
+    );
+  }
+
+  function renderFiiChart() {
+    if (!pfState.dashboard) return;
+    const mode = pfState.fiiChartMode || 'type';
+    const data = mode === 'segment'
+      ? (pfState.dashboard.allocationFiisBySegment || [])
+      : (pfState.dashboard.allocationFiisByType || []);
+    const emptyMsg = 'Nenhum FII na carteira para exibir distribuição.';
+    renderDonutChart('pfChartFiiDist', data, emptyMsg);
+  }
+
+  function renderMonthlyDividendsChart() {
     const wrap = el('pfChartDividends');
-    if (!wrap) return;
-    if (!monthly || monthly.length === 0 || monthly.every(m => m.total <= 0)) {
-      wrap.innerHTML = '<div class="muted-note" style="padding:36px;text-align:center;">Sem proventos registrados nos últimos 12 meses. Use "Sincronizar Proventos (Yahoo)" ou importe da B3.</div>';
+    const legWrap = el('pfDivLegend');
+    if (!wrap || !pfState.dashboard) return;
+    let monthly = pfState.dashboard.monthlyDividends || pfState.dashboard.monthlyDividends12m || [];
+    const period = pfState.divPeriod || '12m';
+    if (period === '6m') monthly = monthly.slice(-6);
+    else if (period === '12m') monthly = monthly.slice(-12);
+    else if (period === '24m') monthly = monthly.slice(-24);
+
+    const segs = [
+      { k: 'acao', label: 'Ações', c: '#fde68a' },
+      { k: 'fii', label: 'FIIs', c: '#34d399' },
+      { k: 'etf', label: 'ETFs', c: '#d8b4fe' },
+      { k: 'bdr', label: 'BDRs', c: '#fb923c' },
+      { k: 'outros', label: 'Outros', c: '#94a3b8' }
+    ];
+    if (legWrap) {
+      const activeSegs = segs.filter(s => monthly.some(m => (m[s.k] || 0) > 0));
+      legWrap.innerHTML = (activeSegs.length ? activeSegs : segs.slice(0, 2))
+        .map(s => `<span class="pf-evo-leg-item"><span class="pf-dot" style="background:${s.c}"></span>${esc(s.label)}</span>`)
+        .join('');
+    }
+    if (monthly.length === 0 || monthly.every(m => m.total <= 0)) {
+      wrap.innerHTML = '<div class="muted-note" style="padding:36px;text-align:center;">Sem proventos registrados neste período. Use "Sincronizar Proventos (Yahoo)" ou importe da B3.</div>';
       return;
     }
-    const maxV = Math.max(...monthly.map(m => m.total), 1);
-    const w = 520, h = 185, baseLine = 148, barW = 24;
-    const gap = (w - 40) / monthly.length;
+    const maxRaw = Math.max(...monthly.map(m => m.total), 1);
+    const maxV = niceAxisMax(maxRaw * 1.08);
+    const n = monthly.length;
+    const rotateLabels = n > 14;
+    const showTopValues = n <= 18;
+    const labelEvery = n > 36 ? 3 : (n > 24 ? 2 : 1);
+    const w = 980, h = rotateLabels ? 210 : 195, padL = 56, padR = 16, padT = 18, padB = rotateLabels ? 44 : 34;
+    const iw = w - padL - padR;
+    const ih = h - padT - padB;
+    const baseLine = padT + ih;
+    const gap = iw / n;
+    const barW = Math.min(44, Math.max(8, gap * 0.6));
+
+    const gridLines = [0, 0.25, 0.5, 0.75, 1].map(frac => {
+      const y = baseLine - frac * ih;
+      const v = frac * maxV;
+      return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${w - padR}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.12)" stroke-width="1"/>
+        <text x="${padL - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="#8b9bb4" font-size="10">${esc(fmtMoney(v).replace(',00', ''))}</text>`;
+    }).join('');
+
     const bars = monthly.map((m, i) => {
-      const x = 22 + i * gap + (gap - barW) / 2;
-      const segs = [
-        { k: 'acao', c: '#38bdf8' },
-        { k: 'fii', c: '#10b981' },
-        { k: 'bdr', c: '#f59e0b' },
-        { k: 'etf', c: '#a78bfa' },
-        { k: 'outros', c: '#94a3b8' }
-      ];
+      const x = padL + i * gap + (gap - barW) / 2;
       let y = baseLine;
       const rects = segs.map(s => {
         const v = m[s.k] || 0;
         if (v <= 0) return '';
-        const bh = Math.max(2, (v / maxV) * 116);
+        const bh = Math.max(2, (v / maxV) * ih);
         y -= bh;
-        return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW}" height="${bh.toFixed(1)}" fill="${s.c}"></rect>`;
+        return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" fill="${s.c}" rx="1.5"></rect>`;
       }).join('');
-      const topLbl = m.total > 0 ? `<text x="${(x + barW / 2).toFixed(1)}" y="${Math.max(12, y - 5).toFixed(1)}" text-anchor="middle" fill="#cbd5e1" font-size="9">${fmtNum(m.total, 0)}</text>` : '';
-      return `${rects}${topLbl}<text x="${(x + barW / 2).toFixed(1)}" y="168" text-anchor="middle" fill="#94a3b8" font-size="9.5">${esc(m.label)}</text>`;
+      const topLbl = (showTopValues && m.total > 0)
+        ? `<text x="${(x + barW / 2).toFixed(1)}" y="${Math.max(11, y - 5).toFixed(1)}" text-anchor="middle" fill="#cbd5e1" font-size="${n > 14 ? '9' : '10'}" font-weight="600">${fmtNum(m.total, 0)}</text>`
+        : '';
+      const showLbl = i % labelEvery === 0 || i === n - 1;
+      const lx = x + barW / 2;
+      const lblHtml = showLbl
+        ? (rotateLabels
+          ? `<text x="${lx.toFixed(1)}" y="${(baseLine + 12).toFixed(1)}" text-anchor="end" transform="rotate(-38 ${lx.toFixed(1)} ${(baseLine + 12).toFixed(1)})" fill="#94a3b8" font-size="10">${esc(m.label)}</text>`
+          : `<text x="${lx.toFixed(1)}" y="${h - 10}" text-anchor="middle" fill="#94a3b8" font-size="10.5">${esc(m.label)}</text>`)
+        : '';
+      const ttPayload = `${m.label}|${m.total}|${m.acao || 0}|${m.fii || 0}|${m.etf || 0}|${m.bdr || 0}|${m.outros || 0}`;
+      return `<g class="pf-bar-hit" data-tt-kind="div" data-tt-payload="${esc(ttPayload)}">
+        <rect x="${(padL + i * gap).toFixed(1)}" y="${padT}" width="${gap.toFixed(1)}" height="${ih}" fill="transparent"></rect>
+        ${rects}${topLbl}
+      </g>${lblHtml}`;
     }).join('');
 
-    wrap.innerHTML = `<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}">${bars}</svg>`;
+    wrap.innerHTML = `<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}">${gridLines}${bars}</svg>`;
   }
 
-  function renderEvolutionChart(evo) {
+  function renderEvolutionChart() {
     const wrap = el('pfChartEvolution');
-    if (!wrap) return;
-    if (!evo || evo.length === 0 || evo.every(e => e.equity <= 0 && e.invested <= 0)) {
-      wrap.innerHTML = '<div class="muted-note" style="padding:36px;text-align:center;">Adicione lançamentos para acompanhar a evolução patrimonial.</div>';
+    if (!wrap || !pfState.dashboard) return;
+    const byGroup = pfState.dashboard.evolutionByGroup || {};
+    const typeKey = pfState.evoType || 'all';
+    let series = byGroup[typeKey] || (typeKey === 'all' ? (pfState.dashboard.evolution12m || []) : []);
+    if (!series || series.length === 0 || series.every(e => (e.equity || 0) <= 0 && (e.invested || 0) <= 0)) {
+      wrap.innerHTML = '<div class="muted-note" style="padding:36px;text-align:center;">Sem histórico para o filtro selecionado.</div>';
       return;
     }
-    const maxV = Math.max(...evo.map(e => Math.max(e.equity, e.invested)), 1);
-    const w = 520, h = 185, padL = 22, padR = 16, padT = 18, padB = 34;
+
+    const period = pfState.evoPeriod || '12m';
+    if (period === '6m') series = series.slice(-6);
+    else if (period === '12m') series = series.slice(-12);
+    else if (period === '24m') series = series.slice(-24);
+
+    const hasLoss = series.some(e => (Number(e.equity) || 0) < (Number(e.invested) || 0) - 0.5);
+    const maxRaw = Math.max(...series.map(e => Math.max(Number(e.equity) || 0, Number(e.invested) || 0)), 1);
+    const maxV = niceAxisMax(maxRaw * 1.06);
+
+    const w = 680, h = 232, padL = 56, padR = 14, padT = 12, padB = 40;
     const iw = w - padL - padR;
     const ih = h - padT - padB;
-    const xPos = (i) => padL + (evo.length > 1 ? (i / (evo.length - 1)) * iw : iw / 2);
-    const yPos = (v) => padT + ih - (Math.max(0, v) / maxV) * ih;
+    const baseLine = padT + ih;
+    const n = series.length;
+    const step = iw / n;
+    const barW = Math.min(34, Math.max(6, step * 0.64));
+    const labelEvery = n > 28 ? 3 : (n > 18 ? 2 : 1);
 
-    const eqPts = evo.map((e, i) => `${xPos(i).toFixed(1)},${yPos(e.equity).toFixed(1)}`).join(' ');
-    const invPts = evo.map((e, i) => `${xPos(i).toFixed(1)},${yPos(e.invested).toFixed(1)}`).join(' ');
-    const areaPts = `${xPos(0).toFixed(1)},${(padT + ih).toFixed(1)} ${eqPts} ${xPos(evo.length - 1).toFixed(1)},${(padT + ih).toFixed(1)}`;
-    const labels = evo.map((e, i) => (i % 2 === 0 || i === evo.length - 1)
-      ? `<text x="${xPos(i).toFixed(1)}" y="${h - 10}" text-anchor="middle" fill="#94a3b8" font-size="9.5">${esc(e.label)}</text>`
-      : ''
-    ).join('');
+    const steps = 4;
+    const gridLines = [];
+    for (let i = 0; i <= steps; i++) {
+      const frac = i / steps;
+      const y = baseLine - frac * ih;
+      gridLines.push(
+        `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${w - padR}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.13)" stroke-width="1"/>` +
+        `<text x="${padL - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="#8b9bb4" font-size="10">${esc(fmtCompactBRL(frac * maxV))}</text>`
+      );
+    }
 
-    wrap.innerHTML = `
-      <svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}">
-        <polygon points="${areaPts}" fill="rgba(56,189,248,0.14)"></polygon>
-        <polyline points="${invPts}" fill="none" stroke="#94a3b8" stroke-width="2" stroke-dasharray="4 3"></polyline>
-        <polyline points="${eqPts}" fill="none" stroke="#38bdf8" stroke-width="2.5"></polyline>
-        ${labels}
-        <text x="${padL}" y="12" fill="#38bdf8" font-size="9.5" font-weight="600">— Patrimônio</text>
-        <text x="${padL + 92}" y="12" fill="#94a3b8" font-size="9.5">-- Aplicado</text>
-      </svg>
+    const bars = series.map((e, i) => {
+      const inv = Math.max(0, Number(e.invested) || 0);
+      const eq = Math.max(0, Number(e.equity) || 0);
+      const diff = eq - inv;
+      const x = padL + i * step + (step - barW) / 2;
+
+      let rects = '';
+      if (diff >= 0) {
+        const invH = (inv / maxV) * ih;
+        const gainH = (diff / maxV) * ih;
+        const yInv = baseLine - invH;
+        const yEq = yInv - gainH;
+        if (invH > 0.3) {
+          rects += `<rect x="${x.toFixed(1)}" y="${yInv.toFixed(1)}" width="${barW.toFixed(1)}" height="${invH.toFixed(1)}" fill="#27b875" rx="${gainH > 0.5 ? '0' : '3'}"></rect>`;
+        }
+        if (gainH > 0.3) {
+          rects += `<rect x="${x.toFixed(1)}" y="${yEq.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1.5, gainH).toFixed(1)}" fill="#9ef0c0" rx="3"></rect>`;
+        }
+      } else {
+        const eqH = (eq / maxV) * ih;
+        const lossH = (Math.abs(diff) / maxV) * ih;
+        const yEq = baseLine - eqH;
+        const yInv = yEq - lossH;
+        if (eqH > 0.3) {
+          rects += `<rect x="${x.toFixed(1)}" y="${yEq.toFixed(1)}" width="${barW.toFixed(1)}" height="${eqH.toFixed(1)}" fill="#27b875"></rect>`;
+        }
+        if (lossH > 0.3) {
+          rects += `<rect x="${x.toFixed(1)}" y="${yInv.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1.5, lossH).toFixed(1)}" fill="rgba(248,113,113,0.75)" rx="3"></rect>`;
+        }
+      }
+
+      const showLbl = i % labelEvery === 0 || i === n - 1;
+      const lx = x + barW / 2;
+      const ly = baseLine + 12;
+      const lblHtml = showLbl
+        ? `<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="end" transform="rotate(-38 ${lx.toFixed(1)} ${ly.toFixed(1)})" fill="#94a3b8" font-size="10">${esc(e.label)}</text>`
+        : '';
+
+      const ttPayload = `${e.label}|${inv}|${eq}|${diff}`;
+      return `<g class="pf-bar-hit" data-tt-kind="evo" data-tt-payload="${esc(ttPayload)}">
+        <rect x="${(padL + i * step).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${ih}" fill="transparent"></rect>
+        ${rects}
+      </g>${lblHtml}`;
+    }).join('');
+
+    const legendHtml = `
+      <div class="pf-evo-legend">
+        <span class="pf-evo-leg-item"><span class="pf-evo-swatch" style="background:#27b875"></span>Valor aplicado</span>
+        <span class="pf-evo-leg-item"><span class="pf-evo-swatch" style="background:#9ef0c0"></span>Ganho de Capital</span>
+        ${hasLoss ? '<span class="pf-evo-leg-item"><span class="pf-evo-swatch" style="background:rgba(248,113,113,0.75)"></span>Desvalorização</span>' : ''}
+      </div>
     `;
+
+    wrap.innerHTML = `${legendHtml}<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}">${gridLines.join('')}${bars}</svg>`;
+  }
+
+  function populateChartTypeSelects(dash) {
+    const groups = (dash.allocationByGroup || dash.allocationByClass || []);
+    const optionsHtml = `<option value="all">Todos os tipos</option>` + groups.map(g => {
+      const k = g.key || g.label;
+      return `<option value="${esc(k)}">${esc(g.label)}</option>`;
+    }).join('');
+
+    ['pfEvoType', 'pfAllocTypeFilter'].forEach(id => {
+      const sel = el(id);
+      if (!sel) return;
+      const cur = id === 'pfEvoType' ? pfState.evoType : pfState.allocType;
+      sel.innerHTML = optionsHtml;
+      const exists = cur === 'all' || groups.some(g => (g.key || g.label) === cur);
+      const next = exists ? cur : 'all';
+      sel.value = next;
+      if (id === 'pfEvoType') pfState.evoType = next;
+      else pfState.allocType = next;
+    });
   }
 
   function renderAssetsTable() {
@@ -248,7 +467,6 @@
     const grouped = new Map();
     for (const h of all) {
       const gk = getHoldingGroupKey(h);
-      if (pfState.classFilter !== 'all' && gk !== pfState.classFilter) continue;
       if (!grouped.has(gk)) grouped.set(gk, []);
       grouped.get(gk).push(h);
     }
@@ -491,7 +709,7 @@
       const rentCls = rentPct > 0.005 ? 'pos' : (rentPct < -0.005 ? 'neg' : 'flat');
       const rentArrow = rentPct > 0.005 ? '↗' : (rentPct < -0.005 ? '↘' : '→');
 
-      const isOpen = pfState.classFilter !== 'all' || pfState.expandedGroups.has(meta.key);
+      const isOpen = pfState.expandedGroups.has(meta.key);
       const theadHtml = getTheadHtml(meta.key);
 
       return `
@@ -556,7 +774,7 @@
       return `
         <tr>
           <td>${esc(t.date)}</td>
-          <td>${esc(OP_LABELS[t.operation] || t.operation)}</td>
+          <td><span class="pf-op-badge ${esc(String(t.operation || '').toLowerCase())}">${esc(OP_LABELS[t.operation] || t.operation)}</span></td>
           <td class="td-ticker"><strong>${esc(t.ticker)}</strong><div class="ticker-name-sub">${esc(t.name && t.name !== t.ticker ? t.name : '')}</div></td>
           <td><span class="pf-class-badge ${esc(t.assetClass)}">${esc(fmtAssetClass(t.assetClass))}</span></td>
           <td>${fmtQty(t.quantity)}</td>
@@ -663,24 +881,44 @@
     el('pfMacroLine').textContent = `Ações • FIIs • ETFs • BDRs • Renda Fixa • Cripto — BCB: Selic ${fmtPct(m.selic)} | CDI ${fmtPct(m.cdi)} | IPCA 12M ${fmtPct(m.ipca12m)}`;
     renderVaultStatusUI(dash.vaultStatus);
 
+    const setRentPill = (id, val) => {
+      const node = el(id);
+      if (!node) return;
+      const n = Number(val) || 0;
+      const cls = n > 0.005 ? 'pos' : (n < -0.005 ? 'neg' : 'flat');
+      const arrow = n > 0.005 ? '↗' : (n < -0.005 ? '↘' : '→');
+      node.className = `pf-rent-pill ${cls}`;
+      node.textContent = `${fmtPct(n)} ${arrow}`;
+    };
+
     el('pfKpiTotal').textContent = fmtMoney(k.totalValue);
-    el('pfKpiCount').textContent = `${k.assetsCount || 0} ativos consolidados`;
+    const varPct = Number(k.capitalGainPct) || 0;
+    const varEl = el('pfKpiVarInline');
+    if (varEl) {
+      const vCls = varPct > 0.005 ? 'txt-green' : (varPct < -0.005 ? 'txt-red' : 'muted-note');
+      const vArr = varPct > 0.005 ? '▲' : (varPct < -0.005 ? '▼' : '•');
+      const vSign = varPct > 0.005 ? '+' : '';
+      varEl.className = `pf-kpi-inline-delta ${vCls}`;
+      varEl.textContent = `${vSign}${fmtPct(varPct)} ${vArr}`;
+    }
     el('pfKpiInvested').textContent = fmtMoney(k.totalInvested);
 
-    const pCls = k.totalProfit >= 0 ? 'txt-green' : 'txt-red';
-    el('pfKpiProfit').textContent = `${k.totalProfit >= 0 ? '+' : ''}${fmtMoney(k.totalProfit)}`;
+    const pCls = (Number(k.totalProfit) || 0) >= 0 ? 'txt-green' : 'txt-red';
+    el('pfKpiProfit').textContent = `${(Number(k.totalProfit) || 0) >= 0 ? '' : ''}${fmtMoney(k.totalProfit)}`;
     el('pfKpiProfit').className = `pf-kpi-val pf-money ${pCls}`;
-    el('pfKpiProfitPct').textContent = `${k.totalProfitPct >= 0 ? '+' : ''}${fmtPct(k.totalProfitPct)} (c/ proventos)`;
-
-    const cCls = k.capitalGain >= 0 ? 'txt-green' : 'txt-red';
-    el('pfKpiCapGain').textContent = `${k.capitalGain >= 0 ? '+' : ''}${fmtMoney(k.capitalGain)}`;
-    el('pfKpiCapGain').className = `pf-kpi-val pf-money ${cCls}`;
-    el('pfKpiCapGainPct').textContent = `${k.capitalGainPct >= 0 ? '+' : ''}${fmtPct(k.capitalGainPct)}`;
+    el('pfKpiCapGain').textContent = fmtMoney(k.capitalGain);
+    el('pfKpiDivTotal').textContent = fmtMoney(k.dividendsTotal);
 
     el('pfKpiDiv12m').textContent = fmtMoney(k.dividends12m);
-    el('pfKpiYoc').textContent = `YoC: ${fmtPct(k.yocPct)} • Total: ${fmtMoney(k.dividendsTotal)}`;
-    el('pfKpiProjMonthly').textContent = `${fmtMoney(k.projectedMonthlyDividend)}/mês`;
-    el('pfKpiProjAnnual').textContent = `${fmtMoney(k.projectedAnnualDividend)}/ano estimado`;
+    if (el('pfKpiDivTotal2')) el('pfKpiDivTotal2').textContent = fmtMoney(k.dividendsTotal);
+    el('pfKpiYoc').textContent = fmtPct(k.yocPct);
+
+    const twr12 = Number(k.twr12mPct ?? k.totalProfitPct ?? 0);
+    const twrTot = Number(k.twrTotalPct ?? k.totalProfitPct ?? 0);
+    if (el('pfSpark12m')) el('pfSpark12m').innerHTML = renderSparklineSvg(k.twrSpark12m, twr12 >= 0, 'pfGrad12m');
+    if (el('pfSparkTotal')) el('pfSparkTotal').innerHTML = renderSparklineSvg(k.twrSparkTotal, twrTot >= 0, 'pfGradTotal');
+    setRentPill('pfKpiTwr12m', twr12);
+    setRentPill('pfKpiTwrTotal', twrTot);
 
     const strip = el('pfInsightsStrip');
     strip.innerHTML = (dash.insights || []).map(ins => `
@@ -689,10 +927,12 @@
       </div>
     `).join('');
 
-    renderDonutChart('pfChartClass', dash.allocationByClass, 'Adicione ativos para ver a distribuição por classe.');
-    renderDonutChart('pfChartSector', dash.allocationBySector, 'Adicione ativos para ver a distribuição por setor.');
-    renderMonthlyDividendsChart(dash.monthlyDividends12m);
-    renderEvolutionChart(dash.evolution12m);
+    populateChartTypeSelects(dash);
+    renderEvolutionChart();
+    renderAllocationChart();
+    renderStockSegmentChart();
+    renderFiiChart();
+    renderMonthlyDividendsChart();
     populateTargetsInputs(dash.targets);
     renderAssetsTable();
     renderTxTable();
@@ -792,17 +1032,104 @@
       btn.addEventListener('click', () => switchPfTab(btn.dataset.pfTab));
     });
 
-    // Asset class filter pills
-    document.querySelectorAll('.pf-pill').forEach(btn => {
-      btn.addEventListener('click', () => {
-        pfState.classFilter = btn.dataset.pfClass;
-        if (pfState.classFilter !== 'all') {
-          pfState.expandedGroups.add(pfState.classFilter);
-        }
-        document.querySelectorAll('.pf-pill').forEach(p => p.classList.toggle('active', p === btn));
-        renderAssetsTable();
+    // Dashboard Chart Filters
+    const evoPeriodEl = el('pfEvoPeriod');
+    if (evoPeriodEl) {
+      evoPeriodEl.addEventListener('change', () => {
+        pfState.evoPeriod = evoPeriodEl.value;
+        renderEvolutionChart();
       });
-    });
+    }
+    const evoTypeEl = el('pfEvoType');
+    if (evoTypeEl) {
+      evoTypeEl.addEventListener('change', () => {
+        pfState.evoType = evoTypeEl.value;
+        renderEvolutionChart();
+      });
+    }
+    const allocTypeEl = el('pfAllocTypeFilter');
+    if (allocTypeEl) {
+      allocTypeEl.addEventListener('change', () => {
+        pfState.allocType = allocTypeEl.value;
+        renderAllocationChart();
+      });
+    }
+    const divPeriodEl = el('pfDivPeriod');
+    if (divPeriodEl) {
+      divPeriodEl.addEventListener('change', () => {
+        pfState.divPeriod = divPeriodEl.value;
+        renderMonthlyDividendsChart();
+      });
+    }
+    const fiiToggle = el('pfFiiModeToggle');
+    if (fiiToggle) {
+      fiiToggle.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-fii-mode]');
+        if (!btn) return;
+        pfState.fiiChartMode = btn.dataset.fiiMode;
+        fiiToggle.querySelectorAll('[data-fii-mode]').forEach(b => b.classList.toggle('active', b === btn));
+        renderFiiChart();
+      });
+    }
+
+    // Delegated interactive hover tooltip for all portfolio charts
+    const pfContent = el('portfolioContent');
+    const tt = el('pfChartTooltip');
+    if (pfContent && tt) {
+      const formatTooltip = (kind, raw) => {
+        const parts = String(raw || '').split('|');
+        if (kind === 'donut') {
+          const [lbl, valStr, pctStr, clr] = parts;
+          return `<div style="display:flex;align-items:center;gap:6px;margin-bottom:3px;"><span class="pf-dot" style="background:${esc(clr)}"></span><strong>${esc(lbl)}</strong></div>
+            <div class="pf-tt-row"><span>Valor:</span><strong>${esc(valStr)}</strong></div>
+            <div class="pf-tt-row"><span>Fatia:</span><strong>${esc(pctStr)}</strong></div>`;
+        }
+        if (kind === 'evo') {
+          const [lbl, invS, eqS, diffS] = parts;
+          const inv = Number(invS) || 0, eq = Number(eqS) || 0, diff = Number(diffS) || 0;
+          const pct = inv > 0 ? (diff / inv) * 100 : 0;
+          const dCls = diff >= 0 ? 'txt-green' : 'txt-red';
+          return `<div style="margin-bottom:4px;"><strong>${esc(lbl)}</strong></div>
+            <div class="pf-tt-row"><span>Valor aplicado:</span><span>${fmtMoney(inv)}</span></div>
+            <div class="pf-tt-row"><span>${diff >= 0 ? 'Ganho de capital:' : 'Desvalorização:'}</span><strong class="${dCls}">${diff >= 0 ? '+' : ''}${fmtMoney(diff)} (${fmtPct(pct)})</strong></div>
+            <div class="pf-tt-row" style="border-top:1px solid rgba(148,163,184,0.2);margin-top:3px;padding-top:3px;"><span>Patrimônio:</span><strong>${fmtMoney(eq)}</strong></div>`;
+        }
+        if (kind === 'div') {
+          const [lbl, totS, acS, fiiS, etfS, bdrS, outS] = parts;
+          const rows = [
+            ['Ações', Number(acS) || 0],
+            ['FIIs', Number(fiiS) || 0],
+            ['ETFs', Number(etfS) || 0],
+            ['BDRs', Number(bdrS) || 0],
+            ['Outros', Number(outS) || 0]
+          ].filter(r => r[1] > 0);
+          return `<div style="margin-bottom:4px;"><strong>Proventos • ${esc(lbl)}</strong></div>
+            ${rows.map(r => `<div class="pf-tt-row"><span>${r[0]}:</span><span>${fmtMoney(r[1])}</span></div>`).join('')}
+            <div class="pf-tt-row" style="border-top:1px solid rgba(148,163,184,0.2);margin-top:3px;padding-top:3px;"><span>Total:</span><strong class="txt-green">${fmtMoney(Number(totS) || 0)}</strong></div>`;
+        }
+        return '';
+      };
+      pfContent.addEventListener('mousemove', (e) => {
+        const hit = e.target.closest('[data-tt-kind]');
+        if (!hit) {
+          tt.classList.add('hidden');
+          return;
+        }
+        const html = formatTooltip(hit.dataset.ttKind, hit.dataset.ttPayload);
+        if (!html) { tt.classList.add('hidden'); return; }
+        tt.innerHTML = html;
+        tt.classList.remove('hidden');
+        const tw = tt.offsetWidth || 210;
+        const th = tt.offsetHeight || 80;
+        let left = e.clientX + 14;
+        let top = e.clientY - th - 10;
+        if (left + tw > window.innerWidth - 12) left = e.clientX - tw - 14;
+        if (top < 10) top = e.clientY + 14;
+        tt.style.left = `${left}px`;
+        tt.style.top = `${top}px`;
+      });
+      pfContent.addEventListener('mouseleave', () => tt.classList.add('hidden'));
+    }
 
     // Expand / Collapse all accordion groups
     el('pfBtnExpandAll').addEventListener('click', () => {
@@ -1100,7 +1427,7 @@
       const fd = new FormData();
       fd.append('file', pfState.pendingB3File);
       fd.append('preview', preview ? 'true' : 'false');
-      fd.append('skip_liquidacao', el('pfB3SkipLiq') && el('pfB3SkipLiq').checked ? 'true' : 'false');
+      fd.append('skip_liquidacao', 'false');
       let resp;
       let res = {};
       try {
@@ -1121,10 +1448,10 @@
       const txSample = (res.sampleTransactions || []).slice(0, 5);
       const divSample = (res.sampleDividends || []).slice(0, 5);
       const previewTxHtml = preview && txSample.length
-        ? `<div style="margin-top:8px;font-size:12px;"><strong>Amostra de lançamentos:</strong><ul style="margin:4px 0 0 18px;padding:0;">${txSample.map(t => `<li>${esc(t.date)} • ${esc(t.operation)} • <strong>${esc(t.ticker)}</strong> <span class="pf-class-badge ${esc(t.assetClass)}">${esc(t.assetClass)}</span> • ${fmtNum(Number(t.quantity), Number(t.quantity) % 1 === 0 ? 0 : 4)} × ${fmtMoney(Number(t.unitPrice))}</li>`).join('')}</ul></div>`
+        ? `<div style="margin-top:8px;font-size:12px;"><strong>Amostra de lançamentos:</strong><ul style="margin:4px 0 0 18px;padding:0;">${txSample.map(t => `<li>${esc(t.date)} • ${esc(t.operation)} • <strong>${esc(t.ticker)}</strong> <span class="pf-class-badge ${esc(t.assetClass)}">${esc(fmtAssetClass(t.assetClass))}</span> • ${fmtQty(t.quantity)} × ${fmtMoney(Number(t.unitPrice))}</li>`).join('')}</ul></div>`
         : '';
       const previewDivHtml = preview && divSample.length
-        ? `<div style="margin-top:8px;font-size:12px;"><strong>Amostra de proventos:</strong><ul style="margin:4px 0 0 18px;padding:0;">${divSample.map(d => `<li>${esc(d.payDate)} • ${esc(d.type)} • <strong>${esc(d.ticker)}</strong> <span class="pf-class-badge ${esc(d.assetClass)}">${esc(d.assetClass)}</span> • ${fmtMoney(Number(d.netValue))}</li>`).join('')}</ul></div>`
+        ? `<div style="margin-top:8px;font-size:12px;"><strong>Amostra de proventos:</strong><ul style="margin:4px 0 0 18px;padding:0;">${divSample.map(d => `<li>${esc(d.payDate)} • ${esc(d.type)} • <strong>${esc(d.ticker)}</strong> <span class="pf-class-badge ${esc(d.assetClass)}">${esc(fmtAssetClass(d.assetClass))}</span> • ${fmtMoney(Number(d.netValue))}</li>`).join('')}</ul></div>`
         : '';
       box.innerHTML = `
         <strong>${preview ? 'Pré-visualização' : 'Importação Concluída'}:</strong> <span>${esc(fmtTitle)}</span> <code>(${esc(res.formatDetected)})</code><br/>
@@ -1212,4 +1539,7 @@
   }
 
   bindPortfolioEvents();
+  if (!el('portfolioView').classList.contains('hidden')) {
+    loadPortfolioDashboard(false);
+  }
 })();

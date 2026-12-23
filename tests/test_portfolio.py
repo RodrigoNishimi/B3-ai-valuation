@@ -811,4 +811,69 @@ def test_crypto_lookup_and_tiny_btc_quantities(tmp_path: Path, monkeypatch: pyte
     assert "e-07" not in csv_text.lower()
 
 
+def test_dashboard_twr_sparklines_evolution_and_allocations() -> None:
+    from backend.portfolio_engine import (
+        GROUP_COLORS,
+        _build_evolution_by_group,
+        _fallback_fii_classification,
+        compute_portfolio_twr_series,
+    )
+
+    # Distinct colors between Stocks and Fixed Income / Tesouro Direto
+    assert GROUP_COLORS["acao"] != GROUP_COLORS["tesouro_direto"]
+    assert GROUP_COLORS["acao"] != GROUP_COLORS["renda_fixa"]
+    assert GROUP_COLORS["tesouro_direto"] != GROUP_COLORS["renda_fixa"]
+
+    # FII fallback classification
+    assert _fallback_fii_classification("XPLG11", "FII - Logística") == {
+        "fiiType": "Fundo de Tijolo",
+        "fiiSegment": "Logístico / Indústria / Galpões",
+    }
+    assert _fallback_fii_classification("XPML11", "FII - Shoppings")["fiiSegment"] == "Shoppings / Varejo"
+    assert _fallback_fii_classification("MXRF11", "FII - Títulos e Val. Mob.")["fiiType"] == "Fundo de Papel"
+
+    # TWR series (total + 12m + sparklines)
+    txs = [
+        {"id": "1", "date": "2025-06-01", "operation": "compra", "assetClass": "acao", "ticker": "PETR4", "quantity": 10, "unitPrice": 30.0},
+        {"id": "2", "date": "2026-01-10", "operation": "compra", "assetClass": "fii", "ticker": "XPLG11", "quantity": 10, "unitPrice": 100.0},
+    ]
+    divs = [{"id": "d1", "payDate": "2026-06-10", "ticker": "PETR4", "assetClass": "acao", "netValue": 30.0}]
+    hist = {
+        "PETR4": {"2025-12-31": 33.0, "2026-06-10": 36.0, "2026-12-22": 40.0},
+        "XPLG11": {"2026-06-10": 102.0, "2026-12-22": 105.0},
+    }
+    res_twr = compute_portfolio_twr_series(txs, divs, hist, {"PETR4": 40.0, "XPLG11": 105.0}, as_of=date(2026, 12, 22))
+    assert res_twr["twrTotalPct"] > res_twr["twr12mPct"] > 0
+    assert len(res_twr["sparkTotal"]) >= 2
+    assert len(res_twr["spark12m"]) >= 2
+
+    # Evolution by group pins last bar to exact live holdings
+    holdings = [
+        {"ticker": "PETR4", "assetClass": "acao", "invested": 300.0, "currentValue": 400.0, "currentPrice": 40.0},
+        {"ticker": "XPLG11", "assetClass": "fii", "invested": 1000.0, "currentValue": 1050.0, "currentPrice": 105.0},
+    ]
+    evo = _build_evolution_by_group(txs, holdings, hist, as_of=date(2026, 12, 22))
+    assert "all" in evo and "acao" in evo and "fii" in evo
+    assert len(evo["all"]) >= 12
+    assert evo["all"][-1]["invested"] == pytest.approx(1300.0)
+    assert evo["all"][-1]["equity"] == pytest.approx(1450.0)
+    assert evo["all"][-1]["capitalGain"] == pytest.approx(150.0)
+    assert evo["acao"][-1]["equity"] == pytest.approx(400.0)
+    assert evo["fii"][-1]["equity"] == pytest.approx(1050.0)
+
+    # Monthly dividends full history supports multi-year period filtering
+    from backend.portfolio_engine import _build_monthly_dividends_all
+    multi_divs = [
+        {"payDate": "2024-03-10", "assetClass": "acao", "netValue": 50.0},
+        {"payDate": "2026-12-05", "assetClass": "fii", "netValue": 80.0},
+        {"payDate": "2026-12-10", "assetClass": "acao", "netValue": 20.0},
+    ]
+    m_all = _build_monthly_dividends_all(multi_divs, as_of=date(2026, 12, 22))
+    assert len(m_all) > 24
+    assert m_all[0]["month"] == "2024-03" and m_all[0]["acao"] == 50.0
+    assert m_all[-1]["month"] == "2026-12" and m_all[-1]["total"] == 100.0
+    assert m_all[-1]["fii"] == 80.0 and m_all[-1]["acao"] == 20.0
+
+
+
 
