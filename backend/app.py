@@ -32,11 +32,14 @@ from backend.market_data import (
 )
 from backend.portfolio_engine import (
     build_portfolio_ai_prompt,
+    compute_holdings_from_ledger,
     compute_portfolio_dashboard,
     compute_rebalancing,
+    compute_upcoming_dividends,
     export_portfolio_csv,
     get_brapi_multi_catalog,
     get_fii_catalog,
+    get_upcoming_dividends_catalog,
     search_assets,
     sync_portfolio_dividends_from_yahoo,
 )
@@ -520,6 +523,29 @@ async def api_pf_delete_div(div_id: str):
         raise HTTPException(status_code=404, detail="Provento não encontrado.")
     write_vault(ROOT_DIR, vault)
     return {"ok": True}
+
+
+@app.get("/api/portfolio/dividends/upcoming")
+async def api_pf_upcoming_divs(refresh: str = "0"):
+    try:
+        vault = read_vault(ROOT_DIR)
+    except VaultLockedError:
+        return _locked_response()
+    txs = list(vault.get("transactions") or [])
+    divs = list(vault.get("dividends") or [])
+    div_tks = {
+        str(tx.get("ticker") or "").strip().upper(): str(tx.get("assetClass") or "acao").lower()
+        for tx in txs
+        if str(tx.get("assetClass") or "").lower() in ("acao", "fii", "bdr", "etf") and tx.get("ticker")
+    }
+    upcoming_cat = await get_upcoming_dividends_catalog(ROOT_DIR, div_tks, force_refresh=(refresh == "1"))
+    holdings = compute_holdings_from_ledger(txs, divs, {}, {"selic": 13.75})
+    up = compute_upcoming_dividends(holdings, txs, divs, upcoming_cat)
+    return {
+        "ok": True,
+        "upcomingDividends": up["items"],
+        "upcomingDividendsSummary": up["summary"],
+    }
 
 
 @app.post("/api/portfolio/dividends/sync")

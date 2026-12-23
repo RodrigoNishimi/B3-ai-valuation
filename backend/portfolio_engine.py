@@ -1772,6 +1772,334 @@ def _qty_held_on_date(tx_list: list[dict[str, Any]], target_date: date) -> float
     return qty
 
 
+JCP_IR_RATE = 0.175  # 17,5% IR na fonte em JCP (LC 224/2025)
+
+
+def _parse_br_date_str(val: Any) -> date | None:
+    s = str(val or "").strip()
+    if not s or s.lower() in ("-", "n/a", "provisionado", "a definir", "indefinido"):
+        return None
+    for fmt in ("%d/%m/%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s[:10], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _qty_held_on_date_inclusive(tx_list: list[dict[str, Any]], target_date: date) -> float:
+    ordered = sorted(tx_list, key=lambda t: (str(t.get("date") or ""), str(t.get("id") or "")))
+    qty = 0.0
+    for tx in ordered:
+        tx_dt = _parse_iso_date(tx.get("date"))
+        if tx_dt > target_date:
+            break
+        op = str(tx.get("operation") or "compra").lower()
+        q = float(parse_pt_number(tx.get("quantity")) or 0.0)
+        if op in ("compra", "aplicacao", "bonificacao"):
+            qty += q
+        elif op in ("venda", "resgate", "fracao"):
+            qty = max(0.0, qty - q)
+        elif op in ("desdobramento", "grupamento") and q > 0:
+            qty *= q
+    return qty
+
+
+def _normalize_div_type(raw_type: str, asset_class: str) -> str:
+    n = _norm_header(raw_type or "")
+    if "jcp" in n or "jscp" in n or "juros" in n:
+        return "jcp"
+    if asset_class == "fii":
+        return "rendimento"
+    if "rend" in n and "tribut" in n:
+        return "rendimento"
+    if "restit" in n:
+        return "restituicao"
+    return "dividendo"
+
+
+async def get_upcoming_dividends_catalog(
+    root_dir: str | Path,
+    tickers_by_class: dict[str, str],
+    force_refresh: bool = False,
+    as_of: date | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    eligible = {
+        str(tk).strip().upper(): str(ac).strip().lower()
+        for tk, ac in tickers_by_class.items()
+        if str(tk).strip() and str(ac).strip().lower() in ("acao", "fii", "bdr", "etf")
+    }
+    if not eligible:
+        return {}
+
+    ref_date = as_of or date.today()
+    min_pay_keep = ref_date - timedelta(days=7)
+    min_com_prov = ref_date - timedelta(days=120)
+
+    cache_path = Path(root_dir) / "data" / "upcoming_dividends_cache.json"
+    raw_cache = read_json_file(cache_path)
+    cache: dict[str, Any] = raw_cache if isinstance(raw_cache, dict) else {}
+    now = time.time()
+    ttl_sec = 6.0 * 3600.0  # 6 hours
+
+    to_fetch: list[tuple[str, str]] = []
+    for tk, ac in sorted(eligible.items()):
+        ent = cache.get(tk)
+        if (
+            force_refresh
+            or not isinstance(ent, dict)
+            or not isinstance(ent.get("events"), list)
+            or (now - float(ent.get("fetchedAt") or 0.0)) >= ttl_sec
+        ):
+            to_fetch.append((tk, ac))
+
+    if to_fetch:
+        sem = asyncio.Semaphore(6)
+        i10_slug_map = {"acao": "acoes", "fii": "fiis", "etf": "etfs", "bdr": "bdrs"}
+        si_slug_map = {"acao": "acao", "fii": "fii"}
+        hdrs = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json,text/html",
+        }
+
+        async def _fetch_one(client: httpx.AsyncClient, tk: str, ac: str) -> tuple[str, list[dict[str, Any]] | None]:
+            async with sem:
+                # 1) Primary: Investidor10 HTML table
+                slug = i10_slug_map.get(ac)
+                if slug:
+                    try:
+                        resp = await client.get(
+                            f"https://investidor10.com.br/{slug}/{tk.lower()}/",
+                            headers=hdrs,
+                            timeout=8.0,
+                        )
+                        if resp.status_code == 200:
+                            soup = BeautifulSoup(resp.text, "lxml")
+                            tbl = soup.select_one("#table-dividends-history")
+                            if tbl:
+                                evs: list[dict[str, Any]] = []
+                                for tr in tbl.select("tbody tr"):
+                                    cols = [td.get_text(strip=True) for td in tr.select("td")]
+                                    if len(cols) < 4:
+                                        continue
+                                    com_dt = _parse_br_date_str(cols[1])
+                                    pay_dt = _parse_br_date_str(cols[2])
+                                    unit_v = parse_pt_number(cols[3])
+                                    if unit_v is None or unit_v <= 0:
+                                        continue
+                                    keep = (pay_dt is not None and pay_dt >= min_pay_keep) or (
+                                        pay_dt is None and com_dt is not None and com_dt >= min_com_prov
+                                    )
+                                    if not keep:
+                                        continue
+                                    evs.append(
+                                        {
+                                            "type": _normalize_div_type(cols[0], ac),
+                                            "dataCom": com_dt.strftime("%Y-%m-%d") if com_dt else None,
+                                            "payDate": pay_dt.strftime("%Y-%m-%d") if pay_dt else None,
+                                            "unitValue": round(float(unit_v), 8),
+                                            "source": "investidor10",
+                                        }
+                                    )
+                                return tk, evs
+                    except Exception:
+                        pass
+
+                # 2) Fallback: StatusInvest JSON API (acao/fii)
+                si_slug = si_slug_map.get(ac)
+                if si_slug:
+                    try:
+                        resp = await client.get(
+                            f"https://statusinvest.com.br/{si_slug}/companytickerprovents?ticker={tk}&chartProventsType=2",
+                            headers=hdrs,
+                            timeout=8.0,
+                        )
+                        if resp.status_code == 200:
+                            data = resp.json()
+                            evs = []
+                            for m in (data.get("assetEarningsModels") or []):
+                                com_dt = _parse_br_date_str(m.get("ed"))
+                                pay_dt = _parse_br_date_str(m.get("pd"))
+                                unit_v = parse_pt_number(m.get("v"))
+                                if unit_v is None or unit_v <= 0:
+                                    continue
+                                keep = (pay_dt is not None and pay_dt >= min_pay_keep) or (
+                                    pay_dt is None and com_dt is not None and com_dt >= min_com_prov
+                                )
+                                if not keep:
+                                    continue
+                                evs.append(
+                                    {
+                                        "type": _normalize_div_type(str(m.get("et") or ""), ac),
+                                        "dataCom": com_dt.strftime("%Y-%m-%d") if com_dt else None,
+                                        "payDate": pay_dt.strftime("%Y-%m-%d") if pay_dt else None,
+                                        "unitValue": round(float(unit_v), 8),
+                                        "source": "statusinvest",
+                                    }
+                                )
+                            return tk, evs
+                    except Exception:
+                        pass
+                return tk, None
+
+        async with create_async_client(timeout=10.0) as client:
+            fetched = await asyncio.gather(*[_fetch_one(client, tk, ac) for tk, ac in to_fetch])
+
+        dirty = False
+        for tk, evs in fetched:
+            if evs is not None:
+                cache[tk] = {"fetchedAt": now, "events": evs}
+                dirty = True
+        if dirty:
+            write_json_file(cache_path, cache)
+
+    out: dict[str, list[dict[str, Any]]] = {}
+    for tk in eligible:
+        ent = cache.get(tk)
+        if isinstance(ent, dict) and isinstance(ent.get("events"), list):
+            out[tk] = ent["events"]
+        else:
+            out[tk] = []
+    return out
+
+
+def compute_upcoming_dividends(
+    holdings: list[dict[str, Any]],
+    transactions: list[dict[str, Any]],
+    existing_dividends: list[dict[str, Any]],
+    upcoming_catalog: dict[str, list[dict[str, Any]]],
+    as_of: date | None = None,
+) -> dict[str, Any]:
+    ref_date = as_of or date.today()
+    min_com_prov = ref_date - timedelta(days=120)
+    cut_30d = ref_date + timedelta(days=30)
+
+    tx_by_tk: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for tx in transactions:
+        tk = str(tx.get("ticker") or "").strip().upper()
+        if tk:
+            tx_by_tk[tk].append(tx)
+
+    # Track already recorded dividends on/before today to avoid showing paid ones as upcoming
+    paid_keys: set[tuple[str, str]] = set()
+    for d in existing_dividends:
+        tk = str(d.get("ticker") or "").strip().upper()
+        pd_s = str(d.get("payDate") or "")[:10]
+        if tk and pd_s:
+            paid_keys.add((tk, pd_s))
+
+    items: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, str, str, float]] = set()
+
+    for h in holdings:
+        ac = str(h.get("assetClass") or "").lower()
+        if ac not in ("acao", "fii", "bdr", "etf"):
+            continue
+        cur_qty = float(h.get("quantity") or 0.0)
+        if cur_qty <= 1e-12:
+            continue
+        tk = str(h.get("ticker") or "").strip().upper()
+        raw_events = upcoming_catalog.get(tk) or []
+        tlist = tx_by_tk.get(tk, [])
+
+        for ev in raw_events:
+            com_dt = _parse_br_date_str(ev.get("dataCom"))
+            pay_dt = _parse_br_date_str(ev.get("payDate"))
+            unit_v = float(parse_pt_number(ev.get("unitValue")) or 0.0)
+            if unit_v <= 0:
+                continue
+
+            # Only truly upcoming / provisioned payouts
+            if pay_dt is not None:
+                if pay_dt < ref_date:
+                    continue
+                if pay_dt == ref_date and (tk, pay_dt.strftime("%Y-%m-%d")) in paid_keys:
+                    continue
+            else:
+                if com_dt is None or com_dt < min_com_prov:
+                    continue
+
+            ev_type = str(ev.get("type") or ("rendimento" if ac == "fii" else "dividendo")).lower()
+            com_s = com_dt.strftime("%Y-%m-%d") if com_dt else ""
+            pay_s = pay_dt.strftime("%Y-%m-%d") if pay_dt else ""
+            dedup_k = (tk, com_s, pay_s, ev_type, round(unit_v, 5))
+            if dedup_k in seen_keys:
+                continue
+            seen_keys.add(dedup_k)
+
+            # Eligibility & quantity
+            if com_dt is not None and com_dt <= ref_date:
+                elig_qty = _qty_held_on_date_inclusive(tlist, com_dt)
+                if elig_qty <= 1e-12:
+                    continue
+                status = "garantido"
+            else:
+                elig_qty = cur_qty
+                status = "a_vencer"
+
+            ir_rate = JCP_IR_RATE if ev_type == "jcp" else 0.0
+            gross_tot = round(elig_qty * unit_v, 2)
+            net_unit = round(unit_v * (1.0 - ir_rate), 6)
+            net_tot = round(elig_qty * unit_v * (1.0 - ir_rate), 2)
+
+            items.append(
+                {
+                    "ticker": tk,
+                    "name": str(h.get("name") or tk),
+                    "assetClass": ac,
+                    "type": ev_type,
+                    "dataCom": com_s or None,
+                    "payDate": pay_s or None,
+                    "quantity": round(elig_qty, 6),
+                    "unitValue": round(unit_v, 6),
+                    "netUnitValue": net_unit,
+                    "irRate": ir_rate,
+                    "grossTotal": gross_tot,
+                    "netTotal": net_tot,
+                    "status": status,
+                    "source": str(ev.get("source") or "investidor10"),
+                }
+            )
+
+    items.sort(
+        key=lambda x: (
+            x["payDate"] is None,
+            x["payDate"] or "9999-12-31",
+            x["dataCom"] or "9999-12-31",
+            x["ticker"],
+        )
+    )
+
+    total_net = round(sum(float(x["netTotal"]) for x in items), 2)
+    guaranteed_net = round(sum(float(x["netTotal"]) for x in items if x["status"] == "garantido"), 2)
+    next_30d_net = round(
+        sum(
+            float(x["netTotal"])
+            for x in items
+            if x["payDate"] and _parse_iso_date(x["payDate"]) <= cut_30d
+        ),
+        2,
+    )
+    dated_items = [x for x in items if x["payDate"]]
+    next_pay_date = dated_items[0]["payDate"] if dated_items else None
+    next_pay_tickers = sorted({x["ticker"] for x in dated_items if x["payDate"] == next_pay_date}) if next_pay_date else []
+
+    return {
+        "items": items,
+        "summary": {
+            "count": len(items),
+            "totalNet": total_net,
+            "next30dNet": next_30d_net,
+            "guaranteedNet": guaranteed_net,
+            "nextPayDate": next_pay_date,
+            "nextPayTickers": next_pay_tickers,
+        },
+    }
+
+
 async def sync_portfolio_dividends_from_yahoo(root_dir: str | Path, vault_data: dict[str, Any]) -> dict[str, Any]:
     txs = list(vault_data.get("transactions") or [])
     existing_divs = list(vault_data.get("dividends") or [])
@@ -2430,12 +2758,19 @@ async def compute_portfolio_dashboard(
             if earliest_dt is None or d_obj < earliest_dt:
                 earliest_dt = d_obj
 
-    macro_rates, quotes_map, tesouro_catalog, price_history, fii_meta = await asyncio.gather(
+    div_tickers_by_class = {
+        str(tx.get("ticker") or "").strip().upper(): str(tx.get("assetClass") or "acao").lower()
+        for tx in txs
+        if str(tx.get("assetClass") or "").lower() in ("acao", "fii", "bdr", "etf") and tx.get("ticker")
+    }
+
+    macro_rates, quotes_map, tesouro_catalog, price_history, fii_meta, upcoming_cat = await asyncio.gather(
         get_bcb_macro_rates(),
         fetch_live_quotes_for_tickers(root_dir, var_tickers, force_refresh=refresh_quotes, crypto_tickers=crypto_tickers) if var_tickers else asyncio.sleep(0, result={}),
         get_tesouro_direto_catalog(root_dir, force_refresh=refresh_quotes) if has_tesouro else asyncio.sleep(0, result={}),
         get_portfolio_price_history(root_dir, var_tickers, earliest_date=earliest_dt, force_refresh=refresh_quotes, crypto_tickers=crypto_tickers) if var_tickers else asyncio.sleep(0, result={}),
         get_fii_classification_map(root_dir, fii_tickers, force_refresh=refresh_quotes) if fii_tickers else asyncio.sleep(0, result={}),
+        get_upcoming_dividends_catalog(root_dir, div_tickers_by_class, force_refresh=refresh_quotes) if div_tickers_by_class else asyncio.sleep(0, result={}),
     )
 
     stocks_cache = read_json_file(Path(root_dir) / "data" / "stocks_cache.json") or {}
@@ -2634,6 +2969,7 @@ async def compute_portfolio_dashboard(
 
     evo_by_group = _build_evolution_by_group(txs, holdings, price_history)
     monthly_divs_all = _build_monthly_dividends_all(divs)
+    upcoming_divs = compute_upcoming_dividends(holdings, txs, divs, upcoming_cat)
 
     return {
         "kpis": kpis,
@@ -2649,6 +2985,8 @@ async def compute_portfolio_dashboard(
         "allocationBySector": alloc_sector,
         "monthlyDividends": monthly_divs_all,
         "monthlyDividends12m": monthly_divs_all[-12:],
+        "upcomingDividends": upcoming_divs["items"],
+        "upcomingDividendsSummary": upcoming_divs["summary"],
         "evolutionByGroup": evo_by_group,
         "evolution12m": evo_by_group["all"][-12:],
         "insights": _generate_portfolio_insights(holdings, alloc_sector, kpis),

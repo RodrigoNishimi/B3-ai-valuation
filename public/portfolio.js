@@ -19,8 +19,23 @@
     evoType: 'all',
     allocType: 'all',
     fiiChartMode: 'type',
-    divPeriod: '12m'
+    divPeriod: '12m',
+    upDivFilter: 'all'
   };
+
+  function fmtBrDate(iso) {
+    const s = String(iso || '').trim().slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return '—';
+    const [y, m, d] = s.split('-');
+    return `${d}/${m}/${y}`;
+  }
+
+  function fmtUnitDiv(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n) || n <= 0) return '—';
+    const dec = (Math.abs(n * 100 - Math.round(n * 100)) < 1e-4) ? 2 : 4;
+    return 'R$ ' + n.toLocaleString('pt-BR', { minimumFractionDigits: dec, maximumFractionDigits: dec });
+  }
 
   const ASSET_CLASS_DISPLAY = {
     acao: 'Ação',
@@ -792,6 +807,58 @@
     }).join('');
   }
 
+  function renderUpcomingDivTable() {
+    const tbody = el('pfUpDivTbody');
+    if (!tbody || !pfState.dashboard) return;
+    const allItems = pfState.dashboard.upcomingDividends || [];
+    const sum = pfState.dashboard.upcomingDividendsSummary || {};
+    const countEl = el('pfUpDivCount');
+    if (countEl) countEl.textContent = `(${allItems.length})`;
+    if (el('pfUpTotalNet')) el('pfUpTotalNet').textContent = fmtMoney(sum.totalNet || 0);
+    if (el('pfUpNext30d')) el('pfUpNext30d').textContent = fmtMoney(sum.next30dNet || 0);
+    if (el('pfUpGuaranteed')) el('pfUpGuaranteed').textContent = fmtMoney(sum.guaranteedNet || 0);
+
+    const filter = pfState.upDivFilter || 'all';
+    const list = allItems.filter(it => filter === 'all' || it.status === filter);
+    if (list.length === 0) {
+      const msg = allItems.length === 0
+        ? 'Nenhum provento futuro anunciado para os ativos atuais da sua carteira. Clique em "Atualizar Futuros" para consultar novamente.'
+        : 'Nenhum provento futuro neste filtro.';
+      tbody.innerHTML = `<tr><td colspan="9" style="padding:20px;color:#8b9bb4;">${esc(msg)}</td></tr>`;
+      return;
+    }
+
+    const DIV_LABELS = { dividendo: 'Dividendo', jcp: 'JCP', rendimento: 'Rendimento', restituicao: 'Restituição' };
+    tbody.innerHTML = list.map(it => {
+      const payHtml = it.payDate
+        ? `<strong>${esc(fmtBrDate(it.payDate))}</strong>`
+        : '<span class="pf-status-badge provisionado">A definir</span>';
+      const comHtml = it.dataCom ? esc(fmtBrDate(it.dataCom)) : '—';
+      const statusBadge = it.status === 'garantido'
+        ? '<span class="pf-status-badge garantido" title="Data-Com já passou e você possuía posição nessa data">Garantido</span>'
+        : '<span class="pf-status-badge a_vencer" title="Estimativa com base na posição atual; mantenha até a Data-Com para ter direito">Data-Com futura</span>';
+      const unitTitle = it.type === 'jcp'
+        ? `Bruto: ${fmtUnitDiv(it.unitValue)} | Líquido (IR 17,5%): ${fmtUnitDiv(it.netUnitValue)}`
+        : `Isento de IR: ${fmtUnitDiv(it.unitValue)}`;
+      const totSub = it.type === 'jcp'
+        ? `<div class="ticker-name-sub">Bruto: ${fmtMoney(it.grossTotal)} (-17,5% IR)</div>`
+        : '';
+      return `
+        <tr>
+          <td>${comHtml}</td>
+          <td>${payHtml}</td>
+          <td class="td-ticker" title="${esc(it.name || it.ticker)}"><strong>${esc(it.ticker)}</strong><div class="ticker-name-sub">${esc(it.name && it.name !== it.ticker ? it.name : '')}</div></td>
+          <td><span class="pf-class-badge ${esc(it.assetClass)}">${esc(fmtAssetClass(it.assetClass))}</span></td>
+          <td>${esc(DIV_LABELS[it.type] || it.type)}</td>
+          <td>${fmtQty(it.quantity)}</td>
+          <td class="pf-money" title="${esc(unitTitle)}">${fmtUnitDiv(it.unitValue)}</td>
+          <td class="pf-money txt-green"><strong>${fmtMoney(it.netTotal)}</strong>${totSub}</td>
+          <td>${statusBadge}</td>
+        </tr>
+      `;
+    }).join('');
+  }
+
   function renderDivTable() {
     const tbody = el('pfDivTbody');
     if (!tbody || !pfState.dashboard) return;
@@ -936,6 +1003,7 @@
     populateTargetsInputs(dash.targets);
     renderAssetsTable();
     renderTxTable();
+    renderUpcomingDivTable();
     renderDivTable();
   }
 
@@ -1337,6 +1405,42 @@
         if (resp.ok) { toast('Provento excluído.'); loadPortfolioDashboard(false); }
       }
     });
+    // Upcoming Dividends filter & refresh
+    const upFilter = el('pfUpDivFilter');
+    if (upFilter) {
+      upFilter.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-up-filter]');
+        if (!btn) return;
+        pfState.upDivFilter = btn.dataset.upFilter;
+        upFilter.querySelectorAll('[data-up-filter]').forEach(b => b.classList.toggle('active', b === btn));
+        renderUpcomingDivTable();
+      });
+    }
+    const btnRefUp = el('pfBtnRefreshUpcoming');
+    if (btnRefUp) {
+      btnRefUp.addEventListener('click', async () => {
+        btnRefUp.disabled = true;
+        btnRefUp.textContent = 'Atualizando...';
+        try {
+          const resp = await fetch('/api/portfolio/dividends/upcoming?refresh=1');
+          const r = await resp.json();
+          if (resp.ok && r.ok && pfState.dashboard) {
+            pfState.dashboard.upcomingDividends = r.upcomingDividends || [];
+            pfState.dashboard.upcomingDividendsSummary = r.upcomingDividendsSummary || {};
+            renderUpcomingDivTable();
+            toast(`Proventos futuros atualizados: ${pfState.dashboard.upcomingDividends.length} evento(s).`);
+          } else {
+            toast('Não foi possível atualizar os proventos futuros.');
+          }
+        } catch (err) {
+          toast('Erro ao atualizar futuros: ' + err.message);
+        } finally {
+          btnRefUp.disabled = false;
+          btnRefUp.textContent = 'Atualizar Futuros';
+        }
+      });
+    }
+
     el('pfBtnSyncDivs').addEventListener('click', async () => {
       const btn = el('pfBtnSyncDivs');
       btn.disabled = true; btn.textContent = 'Sincronizando...';

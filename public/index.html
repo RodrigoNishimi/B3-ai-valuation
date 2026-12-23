@@ -959,8 +959,62 @@
 
           <!-- Tab: Dividends -->
           <div id="pfTabDividends" class="pf-tab-pane hidden">
+            <div class="pf-div-section-hdr">
+              <div>
+                <h4 class="pf-div-section-title">Proventos Futuros (A Receber) <span id="pfUpDivCount" class="muted-note">(0)</span></h4>
+                <span class="muted-note">Anúncios públicos (Investidor10 / StatusInvest) cruzados com sua posição na Data-Com. JSCP já estima IR de 17,5%.</span>
+              </div>
+              <div class="pf-inline-actions">
+                <div class="pf-mini-toggle" id="pfUpDivFilter" role="tablist" aria-label="Filtrar proventos futuros">
+                  <button type="button" class="pf-mini-btn active" data-up-filter="all">Todos</button>
+                  <button type="button" class="pf-mini-btn" data-up-filter="garantido">Garantidos</button>
+                  <button type="button" class="pf-mini-btn" data-up-filter="a_vencer">Data-Com futura</button>
+                </div>
+                <button type="button" id="pfBtnRefreshUpcoming" class="btn btn-secondary btn-sm">Atualizar Futuros</button>
+              </div>
+            </div>
+
+            <div class="pf-upcoming-kpis" id="pfUpSummaryStrip">
+              <div class="pf-up-kpi">
+                <span class="pf-up-kpi-lbl">Total Previsto (Líq.)</span>
+                <strong id="pfUpTotalNet" class="pf-up-kpi-val pf-money txt-green">R$ 0,00</strong>
+              </div>
+              <div class="pf-up-kpi">
+                <span class="pf-up-kpi-lbl">Próximos 30 dias</span>
+                <strong id="pfUpNext30d" class="pf-up-kpi-val pf-money">R$ 0,00</strong>
+              </div>
+              <div class="pf-up-kpi">
+                <span class="pf-up-kpi-lbl">Já Garantidos (pós Data-Com)</span>
+                <strong id="pfUpGuaranteed" class="pf-up-kpi-val pf-money">R$ 0,00</strong>
+              </div>
+            </div>
+
+            <div class="table-scroll">
+              <table class="ranking-table pf-table">
+                <thead>
+                  <tr>
+                    <th>Data-Com</th>
+                    <th>Data Pagto.</th>
+                    <th class="text-left">Ativo</th>
+                    <th>Classe</th>
+                    <th>Tipo</th>
+                    <th>Qtd.</th>
+                    <th>Valor/Cota</th>
+                    <th>Total Líquido Est.</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody id="pfUpDivTbody"></tbody>
+              </table>
+            </div>
+
+            <hr class="pf-div-divider" />
+
             <div class="pf-pane-toolbar">
-              <span class="muted-note">Registre manualmente ou sincronize automaticamente dividendos/rendimentos pelo Yahoo Finance com base na sua posição histórica.</span>
+              <div>
+                <h4 class="pf-div-section-title" style="margin-bottom:2px;">Histórico de Proventos Recebidos</h4>
+                <span class="muted-note">Registre manualmente ou sincronize automaticamente dividendos/rendimentos pelo Yahoo Finance.</span>
+              </div>
               <div class="pf-inline-actions">
                 <button type="button" id="pfBtnSyncDivs" class="btn btn-secondary btn-sm">Sincronizar Proventos (Yahoo)</button>
                 <button type="button" id="pfBtnAddDiv" class="btn btn-primary btn-sm">+ Registrar Provento</button>

@@ -875,5 +875,70 @@ def test_dashboard_twr_sparklines_evolution_and_allocations() -> None:
     assert m_all[-1]["fii"] == 80.0 and m_all[-1]["acao"] == 20.0
 
 
+def test_upcoming_dividends_eligibility_jcp_ir_and_summary() -> None:
+    from backend.portfolio_engine import compute_upcoming_dividends
+
+    today = date(2026, 12, 22)
+    holdings = [
+        {"ticker": "PETR4", "name": "Petrobras", "assetClass": "acao", "quantity": 100.0},
+        {"ticker": "TAEE4", "name": "Taesa", "assetClass": "acao", "quantity": 50.0},
+        {"ticker": "XPML11", "name": "XP Malls", "assetClass": "fii", "quantity": 10.0},
+    ]
+    txs = [
+        # Held 60 PETR4 on 2026-12-07 (bought 40 more AFTER 2026-12-07)
+        {"id": "1", "date": "2026-01-10", "operation": "compra", "assetClass": "acao", "ticker": "PETR4", "quantity": 60.0, "unitPrice": 35.0},
+        {"id": "2", "date": "2026-12-10", "operation": "compra", "assetClass": "acao", "ticker": "PETR4", "quantity": 40.0, "unitPrice": 40.0},
+        # Bought TAEE4 only AFTER 2026-11-16 data-com -> NOT eligible for that payout
+        {"id": "3", "date": "2026-12-01", "operation": "compra", "assetClass": "acao", "ticker": "TAEE4", "quantity": 50.0, "unitPrice": 12.0},
+        # Held XPML11 on 2026-12-16 data-com -> eligible
+        {"id": "4", "date": "2026-10-01", "operation": "compra", "assetClass": "fii", "ticker": "XPML11", "quantity": 10.0, "unitPrice": 90.0},
+    ]
+    existing_divs = [
+        # Already recorded payout for today should be filtered out
+        {"payDate": "2026-12-22", "ticker": "PETR4", "assetClass": "acao", "netValue": 50.0},
+    ]
+    catalog = {
+        "PETR4": [
+            # Past-due / already recorded today -> ignored
+            {"type": "dividendo", "dataCom": "2026-12-01", "payDate": "2026-12-22", "unitValue": 0.50, "source": "investidor10"},
+            # Guaranteed post-Data-Com (eligible for 60 shares only, NOT 100!)
+            {"type": "dividendo", "dataCom": "2026-12-07", "payDate": "2026-12-23", "unitValue": 1.00, "source": "investidor10"},
+            # Future Data-Com JCP (uses current 100 shares, 17.5% IR discount)
+            {"type": "jcp", "dataCom": "2026-12-28", "payDate": "2027-03-22", "unitValue": 1.00, "source": "investidor10"},
+            # Duplicate entry should be deduped
+            {"type": "jcp", "dataCom": "2026-12-28", "payDate": "2027-03-22", "unitValue": 1.00, "source": "statusinvest"},
+            # Provisioned (payDate=None) should sort LAST
+            {"type": "dividendo", "dataCom": "2026-12-30", "payDate": None, "unitValue": 0.20, "source": "investidor10"},
+        ],
+        "TAEE4": [
+            # Bought after Data-Com -> excluded
+            {"type": "dividendo", "dataCom": "2026-11-16", "payDate": "2027-01-27", "unitValue": 0.35, "source": "investidor10"},
+        ],
+        "XPML11": [
+            # Guaranteed FII rendimento (tax-exempt, 10 cotas * 0.80 = 8.00)
+            {"type": "rendimento", "dataCom": "2026-12-16", "payDate": "2026-12-23", "unitValue": 0.80, "source": "investidor10"},
+        ],
+    }
+
+    res = compute_upcoming_dividends(holdings, txs, existing_divs, catalog, as_of=today)
+    items = res["items"]
+    s = res["summary"]
+
+    # Expected 4 items (TAEE4 excluded, duplicate deduped, today's paid filtered out)
+    assert len(items) == 4
+    assert [it["ticker"] for it in items] == ["PETR4", "XPML11", "PETR4", "PETR4"]
+    assert items[0]["quantity"] == 60.0 and items[0]["netTotal"] == pytest.approx(60.0) and items[0]["status"] == "garantido"
+    assert items[1]["quantity"] == 10.0 and items[1]["netTotal"] == pytest.approx(8.0) and items[1]["status"] == "garantido"
+    assert items[2]["type"] == "jcp" and items[2]["quantity"] == 100.0 and items[2]["grossTotal"] == pytest.approx(100.0) and items[2]["netTotal"] == pytest.approx(82.5) and items[2]["status"] == "a_vencer"
+    assert items[3]["payDate"] is None and items[3]["netTotal"] == pytest.approx(20.0) and items[3]["status"] == "a_vencer"
+
+    assert s["count"] == 4
+    assert s["guaranteedNet"] == pytest.approx(68.0)
+    assert s["next30dNet"] == pytest.approx(68.0)
+    assert s["totalNet"] == pytest.approx(170.5)
+    assert s["nextPayDate"] == "2026-12-23"
+    assert s["nextPayTickers"] == ["PETR4", "XPML11"]
+
+
 
 
