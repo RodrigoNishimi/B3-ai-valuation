@@ -940,5 +940,62 @@ def test_upcoming_dividends_eligibility_jcp_ir_and_summary() -> None:
     assert s["nextPayTickers"] == ["PETR4", "XPML11"]
 
 
+def test_dividend_sync_dedup_against_b3_and_removes_legacy_yahoo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import backend.portfolio_engine as pe_mod
+    from backend.portfolio_engine import sync_portfolio_dividends_from_yahoo
+
+    today = date(2026, 12, 23)
+    vault = {
+        "transactions": [
+            {"id": "t1", "date": "2026-01-10", "operation": "compra", "assetClass": "acao", "ticker": "PETR4", "quantity": 100.0, "unitPrice": 35.0},
+            {"id": "t2", "date": "2026-01-10", "operation": "compra", "assetClass": "fii", "ticker": "MXRF11", "quantity": 100.0, "unitPrice": 10.0},
+        ],
+        "dividends": [
+            # Legacy broken Yahoo row -> must be purged
+            {"id": "y1", "payDate": "2026-12-01", "ticker": "MXRF11", "assetClass": "fii", "type": "rendimento", "quantity": 100.0, "unitValue": 0.095, "netValue": 9.5, "source": "yahoo_sync"},
+            # Official B3 rows (should NEVER be duplicated even with +/- 2 day offset or JCP rounding)
+            {"id": "b1", "payDate": "2026-12-14", "ticker": "MXRF11", "assetClass": "fii", "type": "rendimento", "quantity": 100.0, "unitValue": 0.095, "netValue": 9.5, "source": "b3_import"},
+            {"id": "b2", "payDate": "2026-12-21", "ticker": "PETR4", "assetClass": "acao", "type": "dividendo", "quantity": 100.0, "unitValue": 0.472, "netValue": 47.2, "source": "b3_import"},
+            {"id": "b3", "payDate": "2026-11-23", "ticker": "PETR4", "assetClass": "acao", "type": "jcp", "quantity": 100.0, "unitValue": 0.674, "netValue": 55.61, "source": "b3_import"},
+        ],
+    }
+
+    fake_paid = {
+        "MXRF11": [
+            # Matches b1 (1 day off, same value) -> MUST SKIP
+            {"type": "rendimento", "dataCom": "2026-11-30", "payDate": "2026-12-15", "unitValue": 0.095},
+        ],
+        "PETR4": [
+            # Matches b3 (same day, JCP 17.5% IR) -> MUST SKIP
+            {"type": "jcp", "dataCom": "2026-08-21", "payDate": "2026-11-23", "unitValue": 0.674},
+            # DISTINCT new payout paid today (different net value vs b2 47.20) -> MUST ADD
+            {"type": "dividendo", "dataCom": "2026-12-07", "payDate": "2026-12-23", "unitValue": 1.2104},
+            # Future payout -> MUST IGNORE (payDate > today)
+            {"type": "dividendo", "dataCom": "2026-12-21", "payDate": "2027-02-22", "unitValue": 0.5937},
+        ],
+    }
+    monkeypatch.setattr(pe_mod, "_fetch_paid_dividends_history_for_tickers", AsyncMock(return_value=fake_paid))
+
+    res1 = asyncio.run(sync_portfolio_dividends_from_yahoo(tmp_path, vault, as_of=today))
+    assert res1["removedLegacy"] == 1
+    assert res1["addedCount"] == 1
+    assert res1["skippedDuplicates"] == 2
+    assert all(d["source"] != "yahoo_sync" for d in vault["dividends"])
+    added_rows = [d for d in vault["dividends"] if d["source"] == "div_sync"]
+    assert len(added_rows) == 1
+    assert added_rows[0]["payDate"] == "2026-12-23"
+    assert added_rows[0]["ticker"] == "PETR4"
+    assert added_rows[0]["netValue"] == pytest.approx(121.04)
+
+    # Idempotency: running a second time adds 0
+    res2 = asyncio.run(sync_portfolio_dividends_from_yahoo(tmp_path, vault, as_of=today))
+    assert res2["removedLegacy"] == 0
+    assert res2["addedCount"] == 0
+    assert res2["skippedDuplicates"] == 3
+
+
 
 

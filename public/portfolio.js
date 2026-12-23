@@ -1447,12 +1447,13 @@
       try {
         const resp = await fetch('/api/portfolio/dividends/sync', { method: 'POST' });
         const r = await resp.json();
-        toast(`Yahoo Finance: +${r.addedCount} proventos adicionados (${r.skippedDuplicates} duplicados ignorados).`);
+        const extra = r.removedLegacy > 0 ? ` • ${r.removedLegacy} duplicados antigos removidos` : '';
+        toast(`Proventos: +${r.addedCount} adicionados (${r.skippedDuplicates} já existentes ignorados${extra}).`);
         loadPortfolioDashboard(false);
       } catch (err) {
         toast('Erro ao sincronizar proventos: ' + err.message);
       } finally {
-        btn.disabled = false; btn.textContent = 'Sincronizar Proventos (Yahoo)';
+        btn.disabled = false; btn.textContent = 'Sincronizar Proventos';
       }
     });
 

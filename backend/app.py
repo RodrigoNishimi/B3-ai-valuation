@@ -31,6 +31,7 @@ from backend.market_data import (
     test_market_data_quality,
 )
 from backend.portfolio_engine import (
+    _is_duplicate_dividend,
     build_portfolio_ai_prompt,
     compute_holdings_from_ledger,
     compute_portfolio_dashboard,
@@ -555,7 +556,7 @@ async def api_pf_sync_divs():
     except VaultLockedError:
         return _locked_response()
     summary = await sync_portfolio_dividends_from_yahoo(ROOT_DIR, vault)
-    if summary["addedCount"] > 0:
+    if summary["addedCount"] > 0 or summary.get("removedLegacy", 0) > 0:
         write_vault(ROOT_DIR, vault)
     return {"ok": True, **summary}
 
@@ -626,6 +627,17 @@ async def api_pf_import_b3(
 
     if not preview and (parsed["transactions"] or parsed["dividends"]):
         vault["transactions"].extend(parsed["transactions"])
+        if parsed["dividends"]:
+            # Remove any synced estimates that match the official B3 dividends being imported
+            sync_candidates = [d for d in vault["dividends"] if str(d.get("source") or "") in ("div_sync", "yahoo_sync")]
+            if sync_candidates:
+                drop_ids: set[str] = set()
+                for b3_d in parsed["dividends"]:
+                    mid = _is_duplicate_dividend(b3_d, sync_candidates, drop_ids)
+                    if mid:
+                        drop_ids.add(mid)
+                if drop_ids:
+                    vault["dividends"] = [d for d in vault["dividends"] if str(d.get("id") or "") not in drop_ids]
         vault["dividends"].extend(parsed["dividends"])
         vault.setdefault("b3Imports", []).insert(
             0,

@@ -2100,10 +2100,157 @@ def compute_upcoming_dividends(
     }
 
 
-async def sync_portfolio_dividends_from_yahoo(root_dir: str | Path, vault_data: dict[str, Any]) -> dict[str, Any]:
+def _jcp_ir_rate_for_date(pay_dt: date) -> float:
+    return JCP_IR_RATE if pay_dt >= date(2026, 1, 1) else 0.15
+
+
+def _is_duplicate_dividend(
+    candidate: dict[str, Any],
+    existing_list: list[dict[str, Any]],
+    used_ids: set[str],
+) -> str | None:
+    cand_tk = str(candidate.get("ticker") or "").strip().upper()
+    cand_pd = _parse_br_date_str(candidate.get("payDate"))
+    if not cand_tk or cand_pd is None:
+        return None
+    cand_net = float(parse_pt_number(candidate.get("netValue")) or 0.0)
+    cand_unit = float(parse_pt_number(candidate.get("unitValue")) or 0.0)
+    cand_type = str(candidate.get("type") or "").strip().lower()
+
+    for ex in existing_list:
+        ex_id = str(ex.get("id") or "")
+        if ex_id and ex_id in used_ids:
+            continue
+        ex_tk = str(ex.get("ticker") or "").strip().upper()
+        if ex_tk != cand_tk:
+            continue
+        ex_pd = _parse_br_date_str(ex.get("payDate"))
+        if ex_pd is None or abs((ex_pd - cand_pd).days) > 4:
+            continue
+        ex_net = float(parse_pt_number(ex.get("netValue")) or 0.0)
+        ex_unit = float(parse_pt_number(ex.get("unitValue")) or 0.0)
+        ex_type = str(ex.get("type") or "").strip().lower()
+
+        net_tol = max(0.05, 0.12 * max(ex_net, cand_net))
+        unit_match = ex_unit > 0 and cand_unit > 0 and abs(ex_unit - cand_unit) <= max(0.005, 0.08 * max(ex_unit, cand_unit))
+        net_match = ex_net > 0 and cand_net > 0 and abs(ex_net - cand_net) <= net_tol
+        same_day_type = ex_pd == cand_pd and bool(ex_type) and ex_type == cand_type
+        same_type_ok = (ex_pd == cand_pd) or (not ex_type or not cand_type or ex_type == cand_type)
+        if same_day_type or (same_type_ok and (net_match or unit_match)):
+            return ex_id or f"{ex_tk}|{ex_pd}|{ex_net}"
+    return None
+
+
+async def _fetch_paid_dividends_history_for_tickers(
+    tickers_by_class: dict[str, str],
+    as_of: date,
+) -> dict[str, list[dict[str, Any]]]:
+    eligible = {
+        str(tk).strip().upper(): str(ac).strip().lower()
+        for tk, ac in tickers_by_class.items()
+        if str(tk).strip() and str(ac).strip().lower() in ("acao", "fii", "bdr", "etf")
+    }
+    if not eligible:
+        return {}
+
+    sem = asyncio.Semaphore(6)
+    i10_slug_map = {"acao": "acoes", "fii": "fiis", "etf": "etfs", "bdr": "bdrs"}
+    si_slug_map = {"acao": "acao", "fii": "fii"}
+    hdrs = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json,text/html",
+    }
+
+    async def _fetch_one(client: httpx.AsyncClient, tk: str, ac: str) -> tuple[str, list[dict[str, Any]]]:
+        async with sem:
+            # 1) Primary: Investidor10 HTML table (exact Data-Com + Data Pagto + Tipo + Valor)
+            slug = i10_slug_map.get(ac)
+            if slug:
+                try:
+                    resp = await client.get(
+                        f"https://investidor10.com.br/{slug}/{tk.lower()}/",
+                        headers=hdrs,
+                        timeout=8.0,
+                    )
+                    if resp.status_code == 200:
+                        soup = BeautifulSoup(resp.text, "lxml")
+                        tbl = soup.select_one("#table-dividends-history")
+                        if tbl:
+                            evs: list[dict[str, Any]] = []
+                            for tr in tbl.select("tbody tr"):
+                                cols = [td.get_text(strip=True) for td in tr.select("td")]
+                                if len(cols) < 4:
+                                    continue
+                                com_dt = _parse_br_date_str(cols[1])
+                                pay_dt = _parse_br_date_str(cols[2])
+                                unit_v = parse_pt_number(cols[3])
+                                if com_dt is None or pay_dt is None or pay_dt > as_of or unit_v is None or unit_v <= 0:
+                                    continue
+                                evs.append(
+                                    {
+                                        "type": _normalize_div_type(cols[0], ac),
+                                        "dataCom": com_dt.strftime("%Y-%m-%d"),
+                                        "payDate": pay_dt.strftime("%Y-%m-%d"),
+                                        "unitValue": round(float(unit_v), 8),
+                                    }
+                                )
+                            return tk, evs
+                except Exception:
+                    pass
+
+            # 2) Fallback: StatusInvest JSON API (acao/fii)
+            si_slug = si_slug_map.get(ac)
+            if si_slug:
+                try:
+                    resp = await client.get(
+                        f"https://statusinvest.com.br/{si_slug}/companytickerprovents?ticker={tk}&chartProventsType=2",
+                        headers=hdrs,
+                        timeout=8.0,
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        evs = []
+                        for m in (data.get("assetEarningsModels") or []):
+                            com_dt = _parse_br_date_str(m.get("ed"))
+                            pay_dt = _parse_br_date_str(m.get("pd"))
+                            unit_v = parse_pt_number(m.get("v"))
+                            if com_dt is None or pay_dt is None or pay_dt > as_of or unit_v is None or unit_v <= 0:
+                                continue
+                            evs.append(
+                                {
+                                    "type": _normalize_div_type(str(m.get("et") or ""), ac),
+                                    "dataCom": com_dt.strftime("%Y-%m-%d"),
+                                    "payDate": pay_dt.strftime("%Y-%m-%d"),
+                                    "unitValue": round(float(unit_v), 8),
+                                }
+                            )
+                        return tk, evs
+                except Exception:
+                    pass
+            return tk, []
+
+    async with create_async_client(timeout=10.0) as client:
+        fetched = await asyncio.gather(*[_fetch_one(client, tk, ac) for tk, ac in sorted(eligible.items())])
+    return {tk: evs for tk, evs in fetched}
+
+
+async def sync_portfolio_dividends_from_yahoo(
+    root_dir: str | Path,
+    vault_data: dict[str, Any],
+    as_of: date | None = None,
+) -> dict[str, Any]:
+    ref_date = as_of or date.today()
     txs = list(vault_data.get("transactions") or [])
-    existing_divs = list(vault_data.get("dividends") or [])
+    raw_existing = list(vault_data.get("dividends") or [])
+
+    # Purge legacy broken Yahoo entries (used Data-Ex, ignored JCP IR, duplicated B3 & future payouts)
+    existing_divs = [d for d in raw_existing if str(d.get("source") or "") != "yahoo_sync"]
+    removed_legacy = len(raw_existing) - len(existing_divs)
     existing_hashes = {str(d.get("importHash") or "") for d in existing_divs if d.get("importHash")}
+    used_ids: set[str] = set()
 
     by_tk: dict[str, list[dict[str, Any]]] = {}
     class_by_tk: dict[str, str] = {}
@@ -2118,66 +2265,75 @@ async def sync_portfolio_dividends_from_yahoo(root_dir: str | Path, vault_data: 
         class_by_tk[tk] = ac
 
     if not by_tk:
-        return {"addedCount": 0, "skippedDuplicates": 0, "tickersChecked": 0}
+        vault_data["dividends"] = sorted(existing_divs, key=lambda d: str(d.get("payDate") or ""), reverse=True)
+        return {"addedCount": 0, "skippedDuplicates": 0, "removedLegacy": removed_legacy, "tickersChecked": 0}
 
-    async def _fetch_divs(client: httpx.AsyncClient, tk: str) -> tuple[str, dict[str, Any]]:
-        try:
-            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{tk}.SA?interval=1mo&range=6y&events=div"
-            resp = await client.get(url, timeout=10.0)
-            resp.raise_for_status()
-            res = resp.json()["chart"]["result"][0]
-            return tk, (res.get("events") or {}).get("dividends") or {}
-        except Exception:
-            return tk, {}
-
-    async with create_async_client(timeout=10.0) as client:
-        fetched = await asyncio.gather(*[_fetch_divs(client, tk) for tk in by_tk.keys()])
+    fetched_map = await _fetch_paid_dividends_history_for_tickers(class_by_tk, as_of=ref_date)
 
     added = 0
     skipped = 0
-    for tk, divs_dict in fetched:
+    for tk, events in fetched_map.items():
         ac = class_by_tk[tk]
         tx_list = by_tk[tk]
-        for ev in divs_dict.values():
-            try:
-                amt = float(ev["amount"])
-                ts = int(ev["date"])
-            except (KeyError, TypeError, ValueError):
+        for ev in events:
+            com_dt = _parse_br_date_str(ev.get("dataCom"))
+            pay_dt = _parse_br_date_str(ev.get("payDate"))
+            unit_v = float(parse_pt_number(ev.get("unitValue")) or 0.0)
+            if com_dt is None or pay_dt is None or pay_dt > ref_date or unit_v <= 0:
                 continue
-            if amt <= 0:
-                continue
-            ex_dt = datetime.fromtimestamp(ts, tz=timezone.utc).date()
-            held_qty = _qty_held_on_date(tx_list, ex_dt)
+            held_qty = _qty_held_on_date_inclusive(tx_list, com_dt)
             if held_qty <= 1e-6:
                 continue
-            net_val = round(amt * held_qty, 2)
+            ev_type = str(ev.get("type") or ("rendimento" if ac == "fii" else "dividendo")).lower()
+            ir_rate = _jcp_ir_rate_for_date(pay_dt) if ev_type == "jcp" else 0.0
+            net_val = round(held_qty * unit_v * (1.0 - ir_rate), 2)
             if net_val <= 0:
                 continue
-            pay_iso = ex_dt.strftime("%Y-%m-%d")
-            raw_key = f"yahoo_div|{pay_iso}|{tk}|{round(amt, 4)}"
+
+            pay_iso = pay_dt.strftime("%Y-%m-%d")
+            com_iso = com_dt.strftime("%Y-%m-%d")
+            raw_key = f"div_sync|{pay_iso}|{com_iso}|{tk}|{ev_type}|{round(unit_v, 5)}"
             h = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:24]
             if h in existing_hashes:
                 skipped += 1
                 continue
+
+            candidate = {
+                "payDate": pay_iso,
+                "ticker": tk,
+                "assetClass": ac,
+                "type": ev_type,
+                "quantity": round(held_qty, 6),
+                "unitValue": round(unit_v, 6),
+                "netValue": net_val,
+            }
+            matched_id = _is_duplicate_dividend(candidate, existing_divs, used_ids)
+            if matched_id is not None:
+                used_ids.add(matched_id)
+                skipped += 1
+                continue
+
+            new_id = str(uuid.uuid4())
             existing_hashes.add(h)
+            used_ids.add(new_id)
             existing_divs.append(
                 {
-                    "id": str(uuid.uuid4()),
-                    "payDate": pay_iso,
-                    "ticker": tk,
-                    "assetClass": ac,
-                    "type": "rendimento" if ac == "fii" else "dividendo",
-                    "quantity": round(held_qty, 6),
-                    "unitValue": round(amt, 6),
-                    "netValue": net_val,
-                    "source": "yahoo_sync",
+                    "id": new_id,
+                    **candidate,
+                    "dataCom": com_iso,
+                    "source": "div_sync",
                     "importHash": h,
                 }
             )
             added += 1
 
     vault_data["dividends"] = sorted(existing_divs, key=lambda d: str(d.get("payDate") or ""), reverse=True)
-    return {"addedCount": added, "skippedDuplicates": skipped, "tickersChecked": len(by_tk)}
+    return {
+        "addedCount": added,
+        "skippedDuplicates": skipped,
+        "removedLegacy": removed_legacy,
+        "tickersChecked": len(by_tk),
+    }
 
 
 def _build_monthly_dividends_all(dividends: list[dict[str, Any]], as_of: date | None = None) -> list[dict[str, Any]]:
