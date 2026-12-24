@@ -191,17 +191,13 @@
             <div class="table-search-group">
               <div class="table-search-wrap">
                 <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-                <input id="tableTickerSearch" type="text" placeholder="Pesquisar Ticker ou nome da ação (ex: BBSE3, PETR4, Vale)..." autocomplete="off" />
+                <input id="tableTickerSearch" type="text" placeholder="Pesquisar Ticker ou nome da ação em toda a B3 (ex: BBSE3, PETR4, Vale)..." autocomplete="off" />
                 <button type="button" id="tableTickerSearchClear" class="search-clear hidden" title="Limpar pesquisa">✕</button>
               </div>
-              <label class="checkbox-inline table-search-all" title="Ignora os filtros avançados e rápidos enquanto houver texto pesquisado">
-                <input type="checkbox" id="chkSearchAllStocks" />
-                <span>Buscar em todas</span>
-              </label>
             </div>
             <div class="table-info">
-              Exibindo <strong id="shownCount">0</strong> de <strong id="filteredCount">0</strong> ações filtradas
-              <span class="muted-note">• Clique em qualquer linha para abrir a calculadora completa e análise IA</span>
+              Exibindo <strong id="shownCount">0</strong> de <strong id="filteredCount">0</strong> ações
+              <span class="muted-note">• Clique na linha para mais detalhes</span>
             </div>
           </div>
           <div class="sort-controls">
@@ -221,9 +217,7 @@
           </div>
         </div>
 
-        <div id="searchHiddenBanner" class="search-hidden-banner hidden"></div>
-
-        <div class="table-scroll">
+        <div class="table-scroll ranking-table-scroll">
           <table class="ranking-table">
             <thead>
               <tr>
@@ -260,8 +254,17 @@
           </table>
         </div>
 
-        <div class="table-footer">
-          <button id="btnShowMore" class="btn btn-secondary hidden">Carregar mais ações</button>
+        <div class="table-footer" id="rankingPagination">
+          <label class="pg-size-wrap">
+            <span>Por página:</span>
+            <select id="pageSizeSelect" class="select-sm">
+              <option value="15">15</option>
+              <option value="20" selected>20</option>
+              <option value="50">50</option>
+              <option value="100">100</option>
+            </select>
+          </label>
+          <div id="paginationControls" class="pagination-controls"></div>
         </div>
       </section>
     </main>
@@ -636,34 +639,23 @@
           <button type="button" id="closeAiHub" class="icon-btn">✕</button>
         </div>
         <div class="modal-body">
+          <div id="aiHubModeTabs" class="ai-hub-tabs" role="tablist" aria-label="Modo de análise IA">
+            <button type="button" class="ai-hub-tab active" data-ai-hub-tab="web" role="tab" aria-selected="true">Prompt IA</button>
+            <button type="button" class="ai-hub-tab" data-ai-hub-tab="api" role="tab" aria-selected="false">No App (API)</button>
+          </div>
+
           <div id="aiHubSourceSection" class="prompt-source-section">
             <div class="prompt-source-pills">
               <button type="button" class="prompt-source-pill" data-prompt-source="selected">Selecionadas (0)</button>
-              <button type="button" class="prompt-source-pill" data-prompt-source="top5">Top 5 Ranking</button>
               <button type="button" class="prompt-source-pill" data-prompt-source="top10">Top 10 Ranking</button>
-              <button type="button" class="prompt-source-pill" data-prompt-source="topAi">Top 8 Score IA</button>
               <button type="button" class="prompt-source-pill" data-prompt-source="favorites">Favoritos</button>
               <button type="button" class="prompt-source-pill" data-prompt-source="portfolio">Minha Carteira</button>
             </div>
             <div id="aiHubTickersBar" class="prompt-tickers-bar"></div>
           </div>
 
-          <div id="aiHubModeTabs" class="ai-hub-tabs" role="tablist" aria-label="Modo de análise IA">
-            <button type="button" class="ai-hub-tab active" data-ai-hub-tab="api" role="tab" aria-selected="true">Análise IA no App (API)</button>
-            <button type="button" class="ai-hub-tab" data-ai-hub-tab="web" role="tab" aria-selected="false">Prompt IA Web (Gemini / ChatGPT)</button>
-          </div>
-
-          <!-- Pane 1: In-app API AI Analysis -->
-          <div id="aiHubPaneApi" class="ai-hub-pane">
-            <div class="ai-hub-api-bar">
-              <span id="aiHubApiProviderHint" class="muted-note">Selecione as ações acima e clique em Gerar Análise IA.</span>
-              <button type="button" id="btnRunAiHubApi" class="btn btn-ai">Gerar Análise IA</button>
-            </div>
-            <div id="aiRankingBody" class="ai-content"></div>
-          </div>
-
-          <!-- Pane 2: External Web AI Prompt -->
-          <div id="aiHubPaneWeb" class="ai-hub-pane hidden">
+          <!-- Pane 1: External Web AI Prompt (default) -->
+          <div id="aiHubPaneWeb" class="ai-hub-pane">
             <div class="prompt-options-row">
               <div class="form-group">
                 <label for="webPromptFocus">Foco da Análise</label>
@@ -682,8 +674,17 @@
             <div id="webPromptStats" class="prompt-meta-bar">0 ações incluídas • 0 caracteres (~0 tokens) • 0 RPD gastos na API</div>
             <textarea id="webPromptTextarea" class="prompt-textarea" rows="15" spellcheck="false"></textarea>
           </div>
+
+          <!-- Pane 2: In-app API AI Analysis -->
+          <div id="aiHubPaneApi" class="ai-hub-pane hidden">
+            <div class="ai-hub-api-bar">
+              <span id="aiHubApiProviderHint" class="muted-note">Selecione as ações acima e clique em Gerar Análise IA.</span>
+              <button type="button" id="btnRunAiHubApi" class="btn btn-ai">Gerar Análise IA</button>
+            </div>
+            <div id="aiRankingBody" class="ai-content"></div>
+          </div>
         </div>
-        <div id="aiHubWebFooter" class="modal-ftr modal-ftr-between hidden">
+        <div id="aiHubWebFooter" class="modal-ftr modal-ftr-between">
           <span class="muted-note">No Gemini Web, ative busca na web ou Deep Research e cole com <strong>Ctrl+V</strong>.</span>
           <div class="prompt-ftr-actions">
             <button type="button" id="btnCopyWebPrompt" class="btn btn-secondary">Copiar Prompt</button>

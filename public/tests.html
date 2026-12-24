@@ -206,30 +206,46 @@
         assert(!C.matchesTickerQuery(sampleStocks[3], 'BBSE3, PETR4'), 'fora da lista múltipla');
       });
 
-      test('Filtros e Ordenação', 'Detecta ações ocultas pelos filtros e permite "Buscar em todas"', () => {
+      test('Filtros e Ordenação', 'Busca sempre ignora filtros e preserva o Rank global real da ação', () => {
         const enriched = sampleStocks.map(s => C.enrichStock(s, defaultParams, 13.75));
-        const r1 = C.filterAndSortStocks({
+        const rAll = C.filterAndSortStocks({
+          enriched,
+          filters: defaultFilters,
+          quickFilters: emptyQuick,
+          selectedSegments: new Set(),
+          favSet: new Set(),
+          portSet: new Set()
+        });
+        const rWege = C.filterAndSortStocks({
           enriched,
           filters: { ...defaultFilters, search: 'WEGE3' },
           quickFilters: emptyQuick,
           selectedSegments: new Set(),
           favSet: new Set(),
-          portSet: new Set(),
-          ignoreAdvancedOnSearch: false
+          portSet: new Set()
         });
-        assert(r1.items.length === 0, 'WEGE3 deve ser barrada pelo filtro DY >= 6% / P/L <= 15');
-        assert(r1.hiddenByFiltersCount === 1, 'hiddenByFiltersCount deve ser 1');
+        assert(rWege.items.length === 1 && rWege.items[0].ticker === 'WEGE3', 'Busca sempre encontra WEGE3 mesmo fora dos filtros');
 
-        const r2 = C.filterAndSortStocks({
+        // Global rank of PETR4 must match its real position across ALL 4 stocks (not reset to #1)
+        const rUnfiltered = C.filterAndSortStocks({
           enriched,
-          filters: { ...defaultFilters, search: 'WEGE3' },
+          filters: { search: '', dyMin: null, dyMax: null, plMin: null, plMax: null, dlMin: null, dlMax: null, roeMin: null, liqMin: null, marginMin: null, includeNoMargin: true },
           quickFilters: emptyQuick,
           selectedSegments: new Set(),
           favSet: new Set(),
-          portSet: new Set(),
-          ignoreAdvancedOnSearch: true
+          portSet: new Set()
         });
-        assert(r2.items.length === 1 && r2.items[0].ticker === 'WEGE3', 'Buscar em todas deve exibir WEGE3');
+        const petrGlobalRank = rUnfiltered.items.findIndex(x => x.ticker === 'PETR4') + 1;
+        const rPetr = C.filterAndSortStocks({
+          enriched,
+          filters: { ...defaultFilters, search: 'PETR4' },
+          quickFilters: emptyQuick,
+          selectedSegments: new Set(),
+          favSet: new Set(),
+          portSet: new Set()
+        });
+        assert(rPetr.items.length === 1 && rPetr.items[0].rank === petrGlobalRank, `Rank de PETR4 deveria ser #${petrGlobalRank}, veio #${rPetr.items[0] && rPetr.items[0].rank}`);
+        assert(rAll.items.length >= 2, 'Filtros padrão continuam ativos sem busca');
       });
 
       test('Filtros e Ordenação', 'includeNoMargin mantém BBSE3 e filtros Minha carteira / Favoritos funcionam', () => {

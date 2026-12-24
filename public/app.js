@@ -29,12 +29,13 @@ const state = {
   },
   sortKey: 'composite',
   sortDir: 'desc',
-  limit: 60,
+  page: 1,
+  pageSize: 20,
   selectedSegments: new Set(),
   selectedPromptTickers: new Set(),
   realPortfolioTickers: new Set(),
   aiHubMode: 'ranking',
-  aiHubTab: 'api',
+  aiHubTab: 'web',
   aiHubSource: 'top10',
   quickFilters: {
     favorites: false,
@@ -151,10 +152,9 @@ function applyFiltersAndRender() {
   const f = getFilterValues();
   const favSet = new Set(state.userState.favorites || []);
   const portSet = state.realPortfolioTickers;
-  const ignoreAdvancedOnSearch = document.getElementById('chkSearchAllStocks').checked;
 
   const enriched = state.stocks.map(s => enrichStock(s, params, state.selic));
-  const { items, hiddenByFiltersCount } = filterAndSortStocks({
+  const { items } = filterAndSortStocks({
     enriched,
     filters: f,
     quickFilters: state.quickFilters,
@@ -162,45 +162,60 @@ function applyFiltersAndRender() {
     favSet,
     portSet,
     sortKey: state.sortKey,
-    sortDir: state.sortDir,
-    ignoreAdvancedOnSearch
+    sortDir: state.sortDir
   });
-
-  const banner = document.getElementById('searchHiddenBanner');
-  if (f.search && !ignoreAdvancedOnSearch && hiddenByFiltersCount > 0) {
-    banner.innerHTML = `
-      <span>Existem <strong>${hiddenByFiltersCount}</strong> ações que correspondem a "<strong>${escapeHtml(f.search)}</strong>" ocultas pelos filtros avançados/rápidos atuais.</span>
-      <button type="button" id="btnShowHiddenMatches" class="mini-pill-btn">Mostrar mesmo fora dos filtros</button>
-    `;
-    banner.classList.remove('hidden');
-    document.getElementById('btnShowHiddenMatches').addEventListener('click', () => {
-      document.getElementById('chkSearchAllStocks').checked = true;
-      applyFiltersAndRender();
-    });
-  } else {
-    banner.classList.add('hidden');
-    banner.innerHTML = '';
-  }
 
   state.filtered = items;
   renderRankingTable();
 }
 
+function buildPaginationItems(current, totalPages) {
+  if (totalPages <= 7) {
+    return Array.from({ length: totalPages }, (_, i) => i + 1);
+  }
+  const items = [1];
+  const left = Math.max(2, current - 1);
+  const right = Math.min(totalPages - 1, current + 1);
+  if (left > 2) items.push('...');
+  for (let p = left; p <= right; p++) items.push(p);
+  if (right < totalPages - 1) items.push('...');
+  items.push(totalPages);
+  return items;
+}
+
+function renderPaginationControls(totalPages) {
+  const wrap = document.getElementById('paginationControls');
+  if (!wrap) return;
+  if (state.filtered.length === 0) {
+    wrap.innerHTML = '';
+    return;
+  }
+  const cur = state.page;
+  const parts = [];
+  parts.push(`<button type="button" class="pg-btn" data-page="${cur - 1}" ${cur <= 1 ? 'disabled' : ''} aria-label="Página anterior">« Anterior</button>`);
+  buildPaginationItems(cur, totalPages).forEach(it => {
+    if (it === '...') {
+      parts.push('<span class="pg-ellipsis">…</span>');
+    } else {
+      parts.push(`<button type="button" class="pg-btn${it === cur ? ' active' : ''}" data-page="${it}" ${it === cur ? 'aria-current="page"' : ''}>${it}</button>`);
+    }
+  });
+  parts.push(`<button type="button" class="pg-btn" data-page="${cur + 1}" ${cur >= totalPages ? 'disabled' : ''} aria-label="Próxima página">Próxima »</button>`);
+  wrap.innerHTML = parts.join('');
+}
+
 function renderRankingTable() {
   const tbody = document.getElementById('rankingTbody');
-  const slice = state.filtered.slice(0, state.limit);
+  const total = state.filtered.length;
+  const totalPages = Math.max(1, Math.ceil(total / state.pageSize));
+  state.page = Math.max(1, Math.min(state.page, totalPages));
+  const startIdx = (state.page - 1) * state.pageSize;
+  const slice = state.filtered.slice(startIdx, startIdx + state.pageSize);
   const favSet = new Set(state.userState.favorites || []);
 
-  document.getElementById('filteredCount').textContent = state.filtered.length;
-  document.getElementById('shownCount').textContent = slice.length;
-
-  const btnMore = document.getElementById('btnShowMore');
-  if (state.filtered.length > slice.length) {
-    btnMore.classList.remove('hidden');
-    btnMore.textContent = `Carregar mais (${state.filtered.length - slice.length} restantes)`;
-  } else {
-    btnMore.classList.add('hidden');
-  }
+  document.getElementById('filteredCount').textContent = total;
+  document.getElementById('shownCount').textContent = total === 0 ? '0' : `${startIdx + 1}–${startIdx + slice.length}`;
+  renderPaginationControls(totalPages);
 
   if (slice.length === 0) {
     tbody.innerHTML = `<tr><td colspan="16" style="padding:28px;color:#8b9bb4;">Nenhuma ação encontrada com os filtros atuais. Clique em "Limpar tudo" ou ajuste os critérios.</td></tr>`;
@@ -211,6 +226,7 @@ function renderRankingTable() {
   const rowsHtml = slice.map((s, idx) => {
     const isFav = favSet.has(s.ticker);
     const isSel = state.selectedPromptTickers.has(s.ticker);
+    const displayRank = s.rank ?? (startIdx + idx + 1);
     const v = s.valuations;
     const initials = s.ticker.slice(0, 2);
 
@@ -232,7 +248,7 @@ function renderRankingTable() {
         <td class="col-icon">
           <button type="button" class="row-icon-btn ${isFav ? 'fav-active' : ''}" data-action="fav" data-ticker="${escapeHtml(s.ticker)}" title="Favoritar">★</button>
         </td>
-        <td class="rank-num">#${idx + 1}</td>
+        <td class="rank-num">#${displayRank}</td>
         <td class="td-ticker">
           <div class="ticker-cell">
             <img class="ticker-logo" src="${escapeHtml(s.logo)}" alt="${escapeHtml(s.ticker)}" onerror="this.style.display='none';this.nextElementSibling.style.display='inline-flex';" />
@@ -272,7 +288,8 @@ function syncPromptSelectionUi() {
   }
   const master = document.getElementById('chkSelectAllVisible');
   if (master) {
-    const visible = state.filtered.slice(0, state.limit);
+    const startIdx = (state.page - 1) * state.pageSize;
+    const visible = state.filtered.slice(startIdx, startIdx + state.pageSize);
     if (visible.length === 0) {
       master.checked = false;
       master.indeterminate = false;
@@ -287,12 +304,10 @@ function syncPromptSelectionUi() {
 function getPromptSourceLabel(source) {
   switch (source) {
     case 'selected': return 'Selecionadas na tabela';
-    case 'top5': return 'Top 5 do Ranking filtrado';
     case 'top10': return 'Top 10 do Ranking filtrado';
-    case 'topAi': return 'Top 8 por Score IA (filtrado)';
     case 'favorites': return 'Favoritos';
     case 'portfolio': return 'Minha Carteira';
-    default: return 'Ranking filtrado';
+    default: return 'Top 10 do Ranking filtrado';
   }
 }
 
@@ -313,14 +328,8 @@ function getStocksForPromptSource(source) {
       });
       return out.slice(0, 15);
     }
-    case 'top5':
-      return state.filtered.slice(0, 5);
     case 'top10':
       return state.filtered.slice(0, 10);
-    case 'topAi':
-      return [...state.filtered]
-        .sort((a, b) => (b.aiScore - a.aiScore) || (b.composite - a.composite))
-        .slice(0, 8);
     case 'favorites': {
       const favSet = new Set(state.userState.favorites || []);
       return allEnriched
@@ -515,14 +524,14 @@ function refreshAiHubModal() {
   btnCopyOpen.disabled = false;
 }
 
-function openAiHubModal(mode = 'ranking', initialTab = 'api') {
+function openAiHubModal(mode = 'ranking', initialTab = 'web') {
   state.aiHubMode = mode === 'stock' ? 'stock' : 'ranking';
   const titleEl = document.getElementById('aiHubTitle');
   if (state.aiHubMode === 'stock') {
     state.aiHubTab = 'web';
     titleEl.textContent = `Prompt Deep Dive para IA Web — ${state.currentTicker || ''}`;
   } else {
-    state.aiHubTab = initialTab === 'web' ? 'web' : 'api';
+    state.aiHubTab = initialTab === 'api' ? 'api' : 'web';
     state.aiHubSource = state.selectedPromptTickers.size > 0 ? 'selected' : 'top10';
     titleEl.textContent = 'Análise IA — Escolha as ações e o modo';
     const apiBody = document.getElementById('aiRankingBody');
@@ -1406,30 +1415,25 @@ function bindEvents() {
     ['fDyMin', 'fDyMax', 'fPlMin', 'fPlMax', 'fDlMin', 'fDlMax', 'fRoeMin', 'fLiqMin', 'fMarginMin', 'tableTickerSearch'].forEach(id => {
       document.getElementById(id).value = '';
     });
-    document.getElementById('chkSearchAllStocks').checked = false;
     syncSearchInputs('');
     state.selectedSegments.clear();
     Object.keys(state.quickFilters).forEach(k => { state.quickFilters[k] = false; });
     document.querySelectorAll('.quick-pill').forEach(p => p.classList.remove('active'));
+    state.page = 1;
     populateSegmentsDropdown();
     applyFiltersAndRender();
   });
 
-  // Table search input
+  // Table search input (always searches across all stocks, preserving global rank)
   document.getElementById('tableTickerSearch').addEventListener('input', (e) => {
     syncSearchInputs(e.target.value);
-    state.limit = 60;
+    state.page = 1;
     applyFiltersAndRender();
   });
 
   document.getElementById('tableTickerSearchClear').addEventListener('click', () => {
     syncSearchInputs('');
-    state.limit = 60;
-    applyFiltersAndRender();
-  });
-
-  document.getElementById('chkSearchAllStocks').addEventListener('change', () => {
-    state.limit = 60;
+    state.page = 1;
     applyFiltersAndRender();
   });
 
@@ -1437,11 +1441,14 @@ function bindEvents() {
   const filterIds = ['fDyMin', 'fDyMax', 'fPlMin', 'fPlMax', 'fDlMin', 'fDlMax', 'fRoeMin', 'fLiqMin', 'fMarginMin', 'pBazinRate', 'pGrahamCoef', 'pLynchGrowth', 'pDcfGrowth', 'pDcfDiscount'];
   filterIds.forEach(id => {
     document.getElementById(id).addEventListener('input', () => {
-      state.limit = 60;
+      state.page = 1;
       applyFiltersAndRender();
     });
   });
-  document.getElementById('fIncludeNoMargin').addEventListener('change', applyFiltersAndRender);
+  document.getElementById('fIncludeNoMargin').addEventListener('change', () => {
+    state.page = 1;
+    applyFiltersAndRender();
+  });
 
   // Quick filters
   const qMap = { qfFavorites: 'favorites', qfPortfolio: 'portfolio', qfPositiveAll: 'positiveAll' };
@@ -1449,7 +1456,7 @@ function bindEvents() {
     document.getElementById(btnId).addEventListener('click', () => {
       state.quickFilters[key] = !state.quickFilters[key];
       document.getElementById(btnId).classList.toggle('active', state.quickFilters[key]);
-      state.limit = 60;
+      state.page = 1;
       applyFiltersAndRender();
     });
   });
@@ -1469,6 +1476,7 @@ function bindEvents() {
   document.getElementById('sortSelect').addEventListener('change', (e) => {
     state.sortKey = e.target.value;
     state.sortDir = state.sortKey === 'pl' ? 'asc' : 'desc';
+    state.page = 1;
     applyFiltersAndRender();
   });
 
@@ -1482,6 +1490,7 @@ function bindEvents() {
         state.sortKey = key;
         state.sortDir = (key === 'ticker' || key === 'segmentoLabel' || key === 'pl') ? 'asc' : 'desc';
       }
+      state.page = 1;
       applyFiltersAndRender();
     });
   });
@@ -1515,7 +1524,8 @@ function bindEvents() {
 
   document.getElementById('chkSelectAllVisible').addEventListener('change', (e) => {
     const check = e.target.checked;
-    const visible = state.filtered.slice(0, state.limit);
+    const startIdx = (state.page - 1) * state.pageSize;
+    const visible = state.filtered.slice(startIdx, startIdx + state.pageSize);
     visible.forEach(s => {
       if (check) state.selectedPromptTickers.add(s.ticker);
       else state.selectedPromptTickers.delete(s.ticker);
@@ -1528,9 +1538,24 @@ function bindEvents() {
     syncPromptSelectionUi();
   });
 
-  document.getElementById('btnShowMore').addEventListener('click', () => {
-    state.limit += 80;
+  document.getElementById('pageSizeSelect').addEventListener('change', (e) => {
+    state.pageSize = Math.max(5, Number(e.target.value) || 20);
+    state.page = 1;
     renderRankingTable();
+    const scroller = document.querySelector('.ranking-table-scroll');
+    if (scroller) scroller.scrollTop = 0;
+  });
+
+  document.getElementById('paginationControls').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-page]');
+    if (!btn || btn.disabled) return;
+    const nextPage = Number(btn.dataset.page);
+    const totalPages = Math.max(1, Math.ceil(state.filtered.length / state.pageSize));
+    if (!Number.isInteger(nextPage) || nextPage < 1 || nextPage > totalPages || nextPage === state.page) return;
+    state.page = nextPage;
+    renderRankingTable();
+    const scroller = document.querySelector('.ranking-table-scroll');
+    if (scroller) scroller.scrollTop = 0;
   });
 
   // Detail navigation & toggles
@@ -1646,8 +1671,8 @@ function bindEvents() {
   });
   document.getElementById('dBtnRunAi').addEventListener('click', () => runSingleStockAi(false));
 
-  // Unified AI Hub modal (in-app API analysis + Web AI prompt generator)
-  document.getElementById('btnAiHub').addEventListener('click', () => openAiHubModal('ranking', 'api'));
+  // Unified AI Hub modal (Prompt IA default + in-app API analysis)
+  document.getElementById('btnAiHub').addEventListener('click', () => openAiHubModal('ranking', 'web'));
   document.getElementById('dBtnWebPrompt').addEventListener('click', () => openAiHubModal('stock', 'web'));
   document.getElementById('closeAiHub').addEventListener('click', () => document.getElementById('aiHubModal').classList.add('hidden'));
   document.getElementById('aiHubModal').addEventListener('click', (e) => {

@@ -265,49 +265,59 @@
     favSet,
     portSet,
     sortKey = 'composite',
-    sortDir = 'desc',
-    ignoreAdvancedOnSearch = false
+    sortDir = 'desc'
   }) {
-    const hasSearch = Boolean(normalizeText(filters.search));
-    let hiddenByFiltersCount = 0;
-
-    const out = enriched.filter(s => {
-      if (hasSearch && !matchesTickerQuery(s, filters.search)) return false;
-      const passesFilters = passesAdvancedAndQuickFilters(s, filters, quickFilters, selectedSegments, favSet, portSet);
-      if (!passesFilters) {
-        if (hasSearch) hiddenByFiltersCount++;
-        if (!(hasSearch && ignoreAdvancedOnSearch)) return false;
-      }
-      return true;
-    });
-
     const dir = sortDir === 'asc' ? 1 : -1;
-    out.sort((a, b) => {
-      const getVal = (item) => {
-        switch (sortKey) {
-          case 'rank':
-          case 'composite': return item.composite;
-          case 'bazinPrice': return item.valuations.bazinPrice;
-          case 'bazinUpside': return item.valuations.bazinUpside;
-          case 'grahamPrice': return item.valuations.grahamPrice;
-          case 'grahamUpside': return item.valuations.grahamUpside;
-          case 'lynchRatio': return item.valuations.lynchRatio;
-          case 'dcfPrice': return item.valuations.dcfPrice;
-          case 'dcfUpside': return item.valuations.dcfUpside;
-          case 'ticker': return item.ticker;
-          case 'segmentoLabel': return item.segmentoLabel;
-          default: return item[sortKey];
-        }
-      };
-      const va = getVal(a);
-      const vb = getVal(b);
-      if (va === null || va === undefined) return 1;
-      if (vb === null || vb === undefined) return -1;
-      if (typeof va === 'string') return va.localeCompare(vb, 'pt-BR') * dir;
-      return (va - vb) * dir;
+    const getSortVal = (item, key) => {
+      switch (key) {
+        case 'rank':
+        case 'composite': return item.composite;
+        case 'bazinPrice': return item.valuations.bazinPrice;
+        case 'bazinUpside': return item.valuations.bazinUpside;
+        case 'grahamPrice': return item.valuations.grahamPrice;
+        case 'grahamUpside': return item.valuations.grahamUpside;
+        case 'lynchRatio': return item.valuations.lynchRatio;
+        case 'dcfPrice': return item.valuations.dcfPrice;
+        case 'dcfUpside': return item.valuations.dcfUpside;
+        case 'ticker': return item.ticker;
+        case 'segmentoLabel': return item.segmentoLabel;
+        default: return item[key];
+      }
+    };
+    const sortList = (list, key, direction) => {
+      return [...list].sort((a, b) => {
+        const va = getSortVal(a, key);
+        const vb = getSortVal(b, key);
+        if (va === null || va === undefined) return 1;
+        if (vb === null || vb === undefined) return -1;
+        if (typeof va === 'string') return va.localeCompare(vb, 'pt-BR') * direction;
+        return (va - vb) * direction;
+      });
+    };
+
+    // Global rank across ALL stocks (never distorted by filters or search)
+    const canonicalOrder = sortList(enriched, 'composite', -1);
+    const canonicalRankMap = new Map(canonicalOrder.map((item, idx) => [item.ticker, idx + 1]));
+    let rankMap = canonicalRankMap;
+    if (sortKey !== 'rank' && sortKey !== 'composite') {
+      const sortedAll = sortList(enriched, sortKey, dir);
+      rankMap = new Map(sortedAll.map((item, idx) => [item.ticker, idx + 1]));
+    }
+
+    const withGlobalRank = enriched.map(s => ({
+      ...s,
+      rank: rankMap.get(s.ticker) || canonicalRankMap.get(s.ticker) || null
+    }));
+
+    // Search ALWAYS ignores filters and searches across all stocks
+    const hasSearch = Boolean(normalizeText(filters.search));
+    const filtered = withGlobalRank.filter(s => {
+      if (hasSearch) return matchesTickerQuery(s, filters.search);
+      return passesAdvancedAndQuickFilters(s, filters, quickFilters, selectedSegments, favSet, portSet);
     });
 
-    return { items: out, hiddenByFiltersCount };
+    const out = sortList(filtered, sortKey, dir);
+    return { items: out, hiddenByFiltersCount: 0 };
   }
 
   function fmtDatePt(updatedAt) {

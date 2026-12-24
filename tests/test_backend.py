@@ -352,6 +352,12 @@ def test_fastapi_endpoints() -> None:
     assert "btnAiHub" in home.text and "aiHubModal" in home.text
     assert "qfBesst" not in home.text
     assert 'id="searchInput"' not in home.text
+    assert "chkSearchAllStocks" not in home.text
+    assert "btnShowMore" not in home.text
+    assert 'data-prompt-source="top5"' not in home.text
+    assert 'data-prompt-source="topAi"' not in home.text
+    assert "rankingPagination" in home.text
+    assert "Prompt IA" in home.text and "No App (API)" in home.text
     assert "publicIntelCard" in home.text
 
     core = client.get("/valuation_core.js")
