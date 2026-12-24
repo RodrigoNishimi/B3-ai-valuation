@@ -41,21 +41,13 @@
       </div>
 
       <div class="topbar-actions">
-        <div class="search-wrap ranking-only hidden">
-          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-          <input id="searchInput" type="text" placeholder="Buscar ação (ex: PETR4)..." autocomplete="off" />
-          <button type="button" id="searchInputClear" class="search-clear hidden" title="Limpar busca">✕</button>
-        </div>
-        <button id="btnAiRanking" class="btn btn-ai ranking-only hidden" title="Analisar Top 10 do ranking filtrado com IA">
-          <span class="btn-dot"></span> Análise IA Ranking
-        </button>
-        <button type="button" id="btnWebPrompt" class="btn btn-web-prompt ranking-only hidden" title="Gerar prompt com métricas e valuations para colar no Gemini Web (pesquisa na internet • 0 RPD)">
-          Prompt IA Web <span id="webPromptCountBadge" class="prompt-count-badge hidden">0</span>
+        <button type="button" id="btnAiHub" class="btn btn-ai ranking-only hidden" title="Escolher ações e analisar com IA no app (API) ou gerar Prompt para IA Web">
+          <span class="btn-dot"></span> Análise IA <span id="aiHubCountBadge" class="prompt-count-badge hidden">0</span>
         </button>
         <button id="btnSync" class="btn btn-secondary btn-icon-only" aria-label="Sincronizar APIs e cotações" title="Sincronizar APIs e cotações da carteira (Fundamentus, Brapi, Yahoo, Tesouro, BCB)">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
         </button>
-        <a href="/api/export.csv" class="btn btn-secondary ranking-only hidden" title="Baixar ranking completo em CSV">Exportar CSV</a>
+        <a href="/api/export.csv" class="btn btn-secondary ranking-only hidden" title="Baixar ranking completo em CSV">Exportar</a>
         <button id="btnSettings" class="btn btn-secondary btn-icon-only" aria-label="Automação &amp; IA" title="Automação &amp; IA — Configurar IA gratuita, atualização automática e webhook">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
         </button>
@@ -186,8 +178,7 @@
             <button type="button" class="quick-pill" id="qfFavorites">
               <span class="star-glyph">★</span> Favoritos
             </button>
-            <button type="button" class="quick-pill" id="qfBesst">BESST</button>
-            <button type="button" class="quick-pill" id="qfPortfolio">Minha carteira</button>
+            <button type="button" class="quick-pill" id="qfPortfolio" title="Filtra somente os ativos reais presentes na sua aba Minha Carteira">Minha carteira</button>
             <button type="button" class="quick-pill" id="qfPositiveAll">Margem Positiva (4 métodos)</button>
           </div>
         </div>
@@ -236,9 +227,8 @@
           <table class="ranking-table">
             <thead>
               <tr>
-                <th class="col-check" title="Selecionar ações para montar o Prompt IA Web"><input type="checkbox" id="chkSelectAllVisible" aria-label="Selecionar ações visíveis" /></th>
+                <th class="col-check" title="Selecionar ações para Análise IA (no App ou Prompt Web)"><input type="checkbox" id="chkSelectAllVisible" aria-label="Selecionar ações visíveis" /></th>
                 <th class="col-icon" title="Favorito">★</th>
-                <th class="col-icon" title="Minha Carteira">💼</th>
                 <th class="sortable" data-sort="rank">Rank <span class="sort-arrow">⇅</span></th>
                 <th class="sortable text-left" data-sort="ticker">Ticker <span class="sort-arrow">⇅</span></th>
                 <th class="sortable" data-sort="price">Cotação <span class="sort-arrow">⇅</span></th>
@@ -287,7 +277,7 @@
               <h1 id="dTicker">--</h1>
               <span id="dSegmentBadge" class="seg-pill">--</span>
               <button id="dFavBtn" class="icon-btn" title="Favoritar ação">★</button>
-              <button id="dPortBtn" class="icon-btn" title="Adicionar/Remover da Minha Carteira">💼</button>
+              <span id="dInPortfolioBadge" class="seg-pill seg-emerald hidden" title="Ativo presente na sua carteira consolidada">Na Carteira</span>
             </div>
             <div id="dCompanyName" class="detail-company">--</div>
           </div>
@@ -638,28 +628,15 @@
       </div>
     </div>
 
-    <!-- MODAL: AI RANKING ANALYSIS -->
-    <div id="aiRankingModal" class="modal-backdrop hidden">
-      <div class="modal-card modal-lg">
-        <div class="modal-hdr">
-          <h3>Análise IA do Ranking Filtrado (Top 10)</h3>
-          <button type="button" id="closeAiRanking" class="icon-btn">✕</button>
-        </div>
-        <div id="aiRankingBody" class="modal-body ai-content">
-          Analisando ações filtradas...
-        </div>
-      </div>
-    </div>
-
-    <!-- MODAL: WEB AI PROMPT GENERATOR -->
-    <div id="webPromptModal" class="modal-backdrop hidden">
+    <!-- MODAL: UNIFIED AI HUB (API Analysis + Web Prompt Generator) -->
+    <div id="aiHubModal" class="modal-backdrop hidden">
       <div class="modal-card modal-xl">
         <div class="modal-hdr">
-          <h3 id="webPromptTitle">Prompt para IA com Pesquisa Web (Gemini / ChatGPT / Perplexity)</h3>
-          <button type="button" id="closeWebPrompt" class="icon-btn">✕</button>
+          <h3 id="aiHubTitle">Análise IA</h3>
+          <button type="button" id="closeAiHub" class="icon-btn">✕</button>
         </div>
         <div class="modal-body">
-          <div id="webPromptSourceSection" class="prompt-source-section">
+          <div id="aiHubSourceSection" class="prompt-source-section">
             <div class="prompt-source-pills">
               <button type="button" class="prompt-source-pill" data-prompt-source="selected">Selecionadas (0)</button>
               <button type="button" class="prompt-source-pill" data-prompt-source="top5">Top 5 Ranking</button>
@@ -668,28 +645,45 @@
               <button type="button" class="prompt-source-pill" data-prompt-source="favorites">Favoritos</button>
               <button type="button" class="prompt-source-pill" data-prompt-source="portfolio">Minha Carteira</button>
             </div>
-            <div id="webPromptTickersBar" class="prompt-tickers-bar"></div>
+            <div id="aiHubTickersBar" class="prompt-tickers-bar"></div>
           </div>
 
-          <div class="prompt-options-row">
-            <div class="form-group">
-              <label for="webPromptFocus">Foco da Análise</label>
-              <select id="webPromptFocus" class="inp-full">
-                <option value="balanced">Equilibrado (Margem + Dividendos + Qualidade)</option>
-                <option value="dividends">Foco em Dividendos / Renda Passiva (Bazin / Payout)</option>
-                <option value="growth_value">Valor + Crescimento (Graham / Lynch / DCF)</option>
-              </select>
-            </div>
-            <div class="form-group">
-              <label for="webPromptUserNotes">Observações / Perfil do Investidor (opcional)</label>
-              <input id="webPromptUserNotes" type="text" class="inp-full" placeholder="Ex: Foco em dividendos mensais, já tenho 25% em bancos, horizonte 5+ anos..." />
-            </div>
+          <div id="aiHubModeTabs" class="ai-hub-tabs" role="tablist" aria-label="Modo de análise IA">
+            <button type="button" class="ai-hub-tab active" data-ai-hub-tab="api" role="tab" aria-selected="true">Análise IA no App (API)</button>
+            <button type="button" class="ai-hub-tab" data-ai-hub-tab="web" role="tab" aria-selected="false">Prompt IA Web (Gemini / ChatGPT)</button>
           </div>
 
-          <div id="webPromptStats" class="prompt-meta-bar">0 ações incluídas • 0 caracteres (~0 tokens) • 0 RPD gastos na API</div>
-          <textarea id="webPromptTextarea" class="prompt-textarea" rows="15" spellcheck="false"></textarea>
+          <!-- Pane 1: In-app API AI Analysis -->
+          <div id="aiHubPaneApi" class="ai-hub-pane">
+            <div class="ai-hub-api-bar">
+              <span id="aiHubApiProviderHint" class="muted-note">Selecione as ações acima e clique em Gerar Análise IA.</span>
+              <button type="button" id="btnRunAiHubApi" class="btn btn-ai">Gerar Análise IA</button>
+            </div>
+            <div id="aiRankingBody" class="ai-content"></div>
+          </div>
+
+          <!-- Pane 2: External Web AI Prompt -->
+          <div id="aiHubPaneWeb" class="ai-hub-pane hidden">
+            <div class="prompt-options-row">
+              <div class="form-group">
+                <label for="webPromptFocus">Foco da Análise</label>
+                <select id="webPromptFocus" class="inp-full">
+                  <option value="balanced">Equilibrado (Margem + Dividendos + Qualidade)</option>
+                  <option value="dividends">Foco em Dividendos / Renda Passiva (Bazin / Payout)</option>
+                  <option value="growth_value">Valor + Crescimento (Graham / Lynch / DCF)</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="webPromptUserNotes">Observações / Perfil do Investidor (opcional)</label>
+                <input id="webPromptUserNotes" type="text" class="inp-full" placeholder="Ex: Foco em dividendos mensais, já tenho 25% em bancos, horizonte 5+ anos..." />
+              </div>
+            </div>
+
+            <div id="webPromptStats" class="prompt-meta-bar">0 ações incluídas • 0 caracteres (~0 tokens) • 0 RPD gastos na API</div>
+            <textarea id="webPromptTextarea" class="prompt-textarea" rows="15" spellcheck="false"></textarea>
+          </div>
         </div>
-        <div class="modal-ftr modal-ftr-between">
+        <div id="aiHubWebFooter" class="modal-ftr modal-ftr-between hidden">
           <span class="muted-note">No Gemini Web, ative busca na web ou Deep Research e cole com <strong>Ctrl+V</strong>.</span>
           <div class="prompt-ftr-actions">
             <button type="button" id="btnCopyWebPrompt" class="btn btn-secondary">Copiar Prompt</button>

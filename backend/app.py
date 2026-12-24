@@ -38,6 +38,7 @@ from backend.portfolio_engine import (
     compute_rebalancing,
     compute_upcoming_dividends,
     export_portfolio_csv,
+    get_active_portfolio_tickers,
     get_brapi_multi_catalog,
     get_fii_catalog,
     get_upcoming_dividends_catalog,
@@ -372,6 +373,15 @@ async def api_pf_dashboard(refresh_quotes: str = "0"):
         get_vault_status(ROOT_DIR),
         refresh_quotes=(refresh_quotes == "1"),
     )
+
+
+@app.get("/api/portfolio/tickers")
+async def api_pf_tickers() -> dict[str, Any]:
+    try:
+        vault = read_vault(ROOT_DIR)
+    except VaultLockedError:
+        return {"locked": True, "tickers": [], "stockTickers": []}
+    return {"locked": False, **get_active_portfolio_tickers(vault.get("transactions") or [])}
 
 
 @app.get("/api/portfolio/asset-lookup")

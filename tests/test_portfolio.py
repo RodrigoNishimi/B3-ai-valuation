@@ -1372,6 +1372,42 @@ def test_twr_monthly_breakdown_annual_and_accumulated_consistency() -> None:
     assert comp == pytest.approx(bd["summary"]["totalPct"], abs=0.05)
 
 
+def test_active_portfolio_tickers_endpoint_and_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.portfolio_engine import get_active_portfolio_tickers
+
+    txs = [
+        {"id": "1", "date": "2026-01-10", "operation": "compra", "assetClass": "acao", "ticker": "PETR4", "quantity": 100, "unitPrice": 35.0},
+        {"id": "2", "date": "2026-01-12", "operation": "compra", "assetClass": "acao", "ticker": "VALE3", "quantity": 50, "unitPrice": 60.0},
+        {"id": "3", "date": "2026-02-01", "operation": "venda", "assetClass": "acao", "ticker": "VALE3", "quantity": 50, "unitPrice": 65.0},
+        {"id": "4", "date": "2026-02-05", "operation": "compra", "assetClass": "fii", "ticker": "MXRF11", "quantity": 200, "unitPrice": 10.0},
+        {"id": "5", "date": "2026-03-01", "operation": "compra", "assetClass": "renda_fixa", "ticker": "TESOURO IPCA+ 2035", "quantity": 1.0, "unitPrice": 2500.0},
+        {"id": "6", "date": "2026-03-10", "operation": "compra", "assetClass": "renda_fixa", "ticker": "TESOURO PREFIXADO 2025", "quantity": 2.0, "unitPrice": 900.0},
+        {"id": "7", "date": "2026-03-15", "operation": "resgate", "assetClass": "renda_fixa", "ticker": "TESOURO PREFIXADO 2025", "quantity": 2.0, "unitPrice": 1000.0},
+    ]
+    res = get_active_portfolio_tickers(txs)
+    assert res["stockTickers"] == ["PETR4"]
+    assert res["tickers"] == ["MXRF11", "PETR4", "TESOURO IPCA+ 2035"]
+
+    monkeypatch.setattr(app_mod, "ROOT_DIR", tmp_path)
+    monkeypatch.setattr(app_mod, "CACHE_PATH", tmp_path / "data" / "stocks_cache.json")
+    vault = default_vault_data()
+    vault["transactions"] = txs
+    write_vault(tmp_path, vault)
+
+    client = TestClient(app_mod.app)
+    r_open = client.get("/api/portfolio/tickers")
+    assert r_open.status_code == 200
+    assert r_open.json()["locked"] is False
+    assert r_open.json()["stockTickers"] == ["PETR4"]
+    assert "VALE3" not in r_open.json()["tickers"]
+
+    set_vault_password(tmp_path, "", "SenhaTeste123")
+    lock_vault(tmp_path)
+    r_locked = client.get("/api/portfolio/tickers")
+    assert r_locked.status_code == 200
+    assert r_locked.json() == {"locked": True, "tickers": [], "stockTickers": []}
+
+
 
 
 

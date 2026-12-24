@@ -1263,6 +1263,9 @@
       macroEl.textContent = `Ações • FIIs • ETFs • BDRs • Renda Fixa • Cripto — BCB: Selic ${fmtPct(m.selic)} | CDI ${fmtPct(m.cdi)} | IPCA 12M ${fmtPct(m.ipca12m)}`;
     }
     renderVaultStatusUI(dash.vaultStatus);
+    if (window.ValuationApp && typeof window.ValuationApp.setRealPortfolioTickers === 'function') {
+      window.ValuationApp.setRealPortfolioTickers((dash.holdings || []).map(h => h.ticker));
+    }
 
     const setRentPill = (id, val) => {
       const node = el(id);

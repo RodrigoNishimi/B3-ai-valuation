@@ -232,7 +232,6 @@
   function passesAdvancedAndQuickFilters(s, filters, quickFilters, selectedSegments, favSet, portSet) {
     if (quickFilters.favorites && !favSet.has(s.ticker)) return false;
     if (quickFilters.portfolio && !portSet.has(s.ticker)) return false;
-    if (quickFilters.besst && !s.isBesst) return false;
     if (quickFilters.positiveAll) {
       const v = s.valuations;
       if (!(v.bazinUpside > 0 && v.grahamUpside > 0 && v.dcfUpside > 0 && v.lynchRatio >= 1.5)) return false;

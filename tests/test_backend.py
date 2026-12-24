@@ -349,7 +349,9 @@ def test_fastapi_endpoints() -> None:
     home = client.get("/")
     assert home.status_code == 200
     assert "tableTickerSearch" in home.text
-    assert "btnWebPrompt" in home.text and "webPromptModal" in home.text
+    assert "btnAiHub" in home.text and "aiHubModal" in home.text
+    assert "qfBesst" not in home.text
+    assert 'id="searchInput"' not in home.text
     assert "publicIntelCard" in home.text
 
     core = client.get("/valuation_core.js")
@@ -392,3 +394,33 @@ def test_fastapi_endpoints() -> None:
     # Path traversal protection check
     trav = client.get("/../data/config.json")
     assert trav.status_code == 404
+
+
+def test_ranking_ai_custom_source_and_limit_15() -> None:
+    from backend.ai_engine import invoke_ai_analysis
+
+    stocks = [
+        {
+            "ticker": f"TST{i}",
+            "companyName": f"Empresa {i}",
+            "segmentoLabel": "Bancos",
+            "price": 10.0 + i,
+            "dy": 8.0,
+            "pl": 6.0,
+            "roe": 18.0,
+            "margemLiquida": 15.0,
+            "dlEbitda": 1.0,
+            "valuations": {"bazinPrice": 20.0, "grahamPrice": 18.0, "lynchRatio": 1.8, "dcfPrice": 22.0},
+        }
+        for i in range(1, 13)
+    ]
+    res = asyncio.run(
+        invoke_ai_analysis(
+            {"mode": "ranking", "selic": 13.75, "stocks": stocks, "sourceLabel": "Minha Carteira"},
+            {"aiProvider": "local"},
+        )
+    )
+    md = res["markdown"]
+    assert "Minha Carteira" in md
+    assert "(12 ações)" in md
+    assert "TST1" in md and "TST12" in md

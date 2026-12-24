@@ -197,7 +197,7 @@
       ];
       const defaultParams = { bazinRate: 6.0, grahamCoef: 22.5, lynchGrowth: 3.0, dcfGrowth: 6.0, dcfDiscount: 14.5, dcfPerp: 2.5 };
       const defaultFilters = { search: '', dyMin: 6, dyMax: null, plMin: 3, plMax: 15, dlMin: null, dlMax: 5, roeMin: 10, liqMin: 1000000, marginMin: 10, includeNoMargin: true };
-      const emptyQuick = { favorites: false, besst: false, portfolio: false, positiveAll: false };
+      const emptyQuick = { favorites: false, portfolio: false, positiveAll: false };
 
       test('Busca Ticker', 'Pesquisa exata, sem acento e múltipla (separada por vírgula)', () => {
         assert(C.matchesTickerQuery(sampleStocks[0], 'bbse3'), 'ticker lowercase');
@@ -232,7 +232,7 @@
         assert(r2.items.length === 1 && r2.items[0].ticker === 'WEGE3', 'Buscar em todas deve exibir WEGE3');
       });
 
-      test('Filtros e Ordenação', 'includeNoMargin mantém BBSE3 e filtro BESST filtra apenas BESST', () => {
+      test('Filtros e Ordenação', 'includeNoMargin mantém BBSE3 e filtros Minha carteira / Favoritos funcionam', () => {
         const enriched = sampleStocks.map(s => C.enrichStock(s, defaultParams, 13.75));
         const rAll = C.filterAndSortStocks({
           enriched, filters: defaultFilters, quickFilters: emptyQuick,
@@ -240,11 +240,17 @@
         });
         assert(rAll.items.some(x => x.ticker === 'BBSE3'), 'BBSE3 presente com includeNoMargin=true');
 
-        const rBesst = C.filterAndSortStocks({
-          enriched, filters: defaultFilters, quickFilters: { ...emptyQuick, besst: true },
-          selectedSegments: new Set(), favSet: new Set(), portSet: new Set()
+        const rPort = C.filterAndSortStocks({
+          enriched, filters: defaultFilters, quickFilters: { ...emptyQuick, portfolio: true },
+          selectedSegments: new Set(), favSet: new Set(), portSet: new Set(['PETR4'])
         });
-        assert(rBesst.items.length === 1 && rBesst.items[0].ticker === 'BBSE3', 'Somente BBSE3 é BESST na amostra');
+        assert(rPort.items.length === 1 && rPort.items[0].ticker === 'PETR4', 'Somente PETR4 está na carteira na amostra');
+
+        const rFav = C.filterAndSortStocks({
+          enriched, filters: defaultFilters, quickFilters: { ...emptyQuick, favorites: true },
+          selectedSegments: new Set(), favSet: new Set(['ITSA4']), portSet: new Set()
+        });
+        assert(rFav.items.length === 1 && rFav.items[0].ticker === 'ITSA4', 'Somente ITSA4 é favorito na amostra');
       });
 
       // 5. Web AI Prompt Generator

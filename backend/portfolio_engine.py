@@ -3927,6 +3927,30 @@ def build_portfolio_ai_prompt(dashboard: dict[str, Any]) -> str:
     )
 
 
+def get_active_portfolio_tickers(transactions: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """Calcula rapidamente (em memória, sem rede) os tickers com posição ativa no cofre."""
+    qtys: dict[tuple[str, str], float] = defaultdict(float)
+    ordered = sorted(transactions or [], key=lambda t: (str(t.get("date") or ""), str(t.get("id") or "")))
+    for tx in ordered:
+        ac = str(tx.get("assetClass") or "acao").strip().lower()
+        tk = str(tx.get("ticker") or "").strip().upper()
+        if not tk:
+            continue
+        op = str(tx.get("operation") or "compra").strip().lower()
+        q = float(parse_pt_number(tx.get("quantity")) or 0.0)
+        key = (ac, tk)
+        if op in ("compra", "aplicacao", "bonificacao"):
+            qtys[key] += q
+        elif op in ("venda", "resgate", "fracao"):
+            qtys[key] = max(0.0, qtys[key] - q)
+        elif op in ("desdobramento", "grupamento") and q > 0 and qtys[key] > 0:
+            qtys[key] *= q
+
+    all_active = sorted({tk for (_ac, tk), qty in qtys.items() if qty > 1e-12})
+    stock_active = sorted({tk for (ac, tk), qty in qtys.items() if ac == "acao" and qty > 1e-12})
+    return {"tickers": all_active, "stockTickers": stock_active}
+
+
 def export_portfolio_csv(holdings: list[dict[str, Any]]) -> bytes:
     def _fmt(v: Any) -> str:
         if v is None:

@@ -617,7 +617,13 @@ async def invoke_ai_analysis(
         use_web_intel = True
 
     if mode == "ranking":
-        items = list((payload.get("stocks") or [])[:10])
+        items = list((payload.get("stocks") or [])[:15])
+        source_label = str(payload.get("sourceLabel") or "").strip()
+        report_title = (
+            f"### Síntese Quantitativa — {source_label} ({len(items)} ações)"
+            if source_label
+            else f"### Síntese Quantitativa do Ranking ({len(items)} ações)"
+        )
         summaries: list[str] = []
         compact_rows: list[str] = []
         for it in items:
@@ -644,7 +650,7 @@ async def invoke_ai_analysis(
 
         local_report = "\n".join(
             [
-                f"### Síntese Quantitativa do Ranking (Top {len(items)})",
+                report_title,
                 "",
                 f"Selic atual considerada: **{format_pt_num(selic)}% a.a.**",
                 "",
@@ -658,7 +664,7 @@ async def invoke_ai_analysis(
         )
 
         cache_key = get_ai_cache_key(
-            f"ranking|{provider_name}|{cfg_model}|{cfg_think}|webIntel={use_web_intel}|{format_pt_num(selic)}|"
+            f"ranking|{provider_name}|{cfg_model}|{cfg_think}|webIntel={use_web_intel}|{source_label}|{format_pt_num(selic)}|"
             + ";".join(compact_rows)
         )
         if provider_name != "local" and not force_refresh and root_dir:
@@ -721,24 +727,25 @@ async def invoke_ai_analysis(
         llm_used = False
         llm_error = None
         if provider_name != "local":
+            origin_hint = f" (origem: {source_label})" if source_label else ""
             if web_intel_used:
                 prompt = (
-                    f"Analista CNPI B3 (Selic {format_pt_num(selic)}%): avalie o Top {len(items)} abaixo "
+                    f"Analista CNPI B3 (Selic {format_pt_num(selic)}%): avalie as {len(items)} ações abaixo{origin_hint} "
                     "cruzando os múltiplos com o contexto recente de CVM e notícias.\n"
                     "Ticker|Setor|R$|DY|PL|ROE|DL/EBITDA|Bazin|Graham|Lynch|DCF|Score\n"
                     + "\n".join(compact_rows)
                     + f"\n{intel_block}\n"
-                    "Responda em português objetivo (máximo 360 palavras):\n"
+                    "Responda em português objetivo (máximo 400 palavras):\n"
                     "1. Ranking Final Recomendado (Top 5 para investir agora), cruzando margem de segurança, qualidade e os fatos/notícias recentes;\n"
                     "2. Riscos setoriais, notícias negativas ou possíveis value traps identificados;\n"
                     "3. O que monitorar nos próximos balanços e proventos."
                 )
             else:
                 prompt = (
-                    f"Analista CNPI B3 (Selic {format_pt_num(selic)}%): avalie o Top {len(items)} abaixo.\n"
+                    f"Analista CNPI B3 (Selic {format_pt_num(selic)}%): avalie as {len(items)} ações abaixo{origin_hint}.\n"
                     "Ticker|Setor|R$|DY|PL|ROE|DL/EBITDA|Bazin|Graham|Lynch|DCF|Score\n"
                     + "\n".join(compact_rows)
-                    + "\n\nResponda em português objetivo (máximo 260 palavras):\n"
+                    + "\n\nResponda em português objetivo (máximo 280 palavras):\n"
                     "1. Top 3 destaques por margem de segurança combinada e qualidade;\n"
                     "2. Riscos setoriais ou possíveis value traps na lista;\n"
                     "3. O que acompanhar nos próximos resultados trimestrais."

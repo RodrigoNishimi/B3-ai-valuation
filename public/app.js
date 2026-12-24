@@ -32,11 +32,12 @@ const state = {
   limit: 60,
   selectedSegments: new Set(),
   selectedPromptTickers: new Set(),
-  webPromptMode: 'ranking',
-  webPromptSource: 'top5',
+  realPortfolioTickers: new Set(),
+  aiHubMode: 'ranking',
+  aiHubTab: 'api',
+  aiHubSource: 'top10',
   quickFilters: {
     favorites: false,
-    besst: false,
     portfolio: false,
     positiveAll: false
   },
@@ -121,7 +122,7 @@ function getValuationParams() {
 
 // ===== Filtering & Sorting =====
 function getFilterValues() {
-  const q = document.getElementById('tableTickerSearch').value || document.getElementById('searchInput').value || '';
+  const q = document.getElementById('tableTickerSearch').value || '';
   return {
     search: q.trim(),
     dyMin: parsePt(document.getElementById('fDyMin').value),
@@ -137,21 +138,19 @@ function getFilterValues() {
   };
 }
 
-function syncSearchInputs(val, sourceId) {
-  const topEl = document.getElementById('searchInput');
+function syncSearchInputs(val) {
   const tblEl = document.getElementById('tableTickerSearch');
-  if (sourceId !== 'searchInput') topEl.value = val;
-  if (sourceId !== 'tableTickerSearch') tblEl.value = val;
-  const hasTxt = val.trim().length > 0;
-  document.getElementById('searchInputClear').classList.toggle('hidden', !hasTxt);
-  document.getElementById('tableTickerSearchClear').classList.toggle('hidden', !hasTxt);
+  if (tblEl && tblEl.value !== val) tblEl.value = val;
+  const hasTxt = String(val || '').trim().length > 0;
+  const clearBtn = document.getElementById('tableTickerSearchClear');
+  if (clearBtn) clearBtn.classList.toggle('hidden', !hasTxt);
 }
 
 function applyFiltersAndRender() {
   const params = getValuationParams();
   const f = getFilterValues();
   const favSet = new Set(state.userState.favorites || []);
-  const portSet = new Set(state.userState.portfolio || []);
+  const portSet = state.realPortfolioTickers;
   const ignoreAdvancedOnSearch = document.getElementById('chkSearchAllStocks').checked;
 
   const enriched = state.stocks.map(s => enrichStock(s, params, state.selic));
@@ -191,7 +190,6 @@ function renderRankingTable() {
   const tbody = document.getElementById('rankingTbody');
   const slice = state.filtered.slice(0, state.limit);
   const favSet = new Set(state.userState.favorites || []);
-  const portSet = new Set(state.userState.portfolio || []);
 
   document.getElementById('filteredCount').textContent = state.filtered.length;
   document.getElementById('shownCount').textContent = slice.length;
@@ -205,14 +203,13 @@ function renderRankingTable() {
   }
 
   if (slice.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="17" style="padding:28px;color:#8b9bb4;">Nenhuma ação encontrada com os filtros atuais. Clique em "Limpar tudo" ou ajuste os critérios.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="16" style="padding:28px;color:#8b9bb4;">Nenhuma ação encontrada com os filtros atuais. Clique em "Limpar tudo" ou ajuste os critérios.</td></tr>`;
     syncPromptSelectionUi();
     return;
   }
 
   const rowsHtml = slice.map((s, idx) => {
     const isFav = favSet.has(s.ticker);
-    const isPort = portSet.has(s.ticker);
     const isSel = state.selectedPromptTickers.has(s.ticker);
     const v = s.valuations;
     const initials = s.ticker.slice(0, 2);
@@ -230,13 +227,10 @@ function renderRankingTable() {
     return `
       <tr data-ticker="${escapeHtml(s.ticker)}" class="${isSel ? 'row-selected' : ''}">
         <td class="col-check">
-          <input type="checkbox" class="row-prompt-cb" data-action="select-prompt" data-ticker="${escapeHtml(s.ticker)}" aria-label="Selecionar ${escapeHtml(s.ticker)} para Prompt IA Web" ${isSel ? 'checked' : ''} />
+          <input type="checkbox" class="row-prompt-cb" data-action="select-prompt" data-ticker="${escapeHtml(s.ticker)}" aria-label="Selecionar ${escapeHtml(s.ticker)} para Análise IA" ${isSel ? 'checked' : ''} />
         </td>
         <td class="col-icon">
           <button type="button" class="row-icon-btn ${isFav ? 'fav-active' : ''}" data-action="fav" data-ticker="${escapeHtml(s.ticker)}" title="Favoritar">★</button>
-        </td>
-        <td class="col-icon">
-          <button type="button" class="row-icon-btn ${isPort ? 'port-active' : ''}" data-action="port" data-ticker="${escapeHtml(s.ticker)}" title="Minha Carteira">💼</button>
         </td>
         <td class="rank-num">#${idx + 1}</td>
         <td class="td-ticker">
@@ -271,7 +265,7 @@ function renderRankingTable() {
 
 function syncPromptSelectionUi() {
   const count = state.selectedPromptTickers.size;
-  const badge = document.getElementById('webPromptCountBadge');
+  const badge = document.getElementById('aiHubCountBadge');
   if (badge) {
     badge.textContent = String(count);
     badge.classList.toggle('hidden', count === 0);
@@ -335,29 +329,51 @@ function getStocksForPromptSource(source) {
         .slice(0, 15);
     }
     case 'portfolio': {
-      const portSet = new Set(state.userState.portfolio || []);
+      const portSet = state.realPortfolioTickers;
       return allEnriched
         .filter(s => portSet.has(s.ticker))
         .sort((a, b) => b.composite - a.composite)
         .slice(0, 15);
     }
     default:
-      return state.filtered.slice(0, 5);
+      return state.filtered.slice(0, 10);
   }
 }
 
-function refreshWebPromptModal() {
-  const srcSection = document.getElementById('webPromptSourceSection');
-  const tickersBar = document.getElementById('webPromptTickersBar');
+function switchAiHubTab(tabName) {
+  state.aiHubTab = tabName === 'web' ? 'web' : 'api';
+  const isWeb = state.aiHubTab === 'web';
+  document.querySelectorAll('.ai-hub-tab').forEach(btn => {
+    const active = btn.dataset.aiHubTab === state.aiHubTab;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  const paneApi = document.getElementById('aiHubPaneApi');
+  const paneWeb = document.getElementById('aiHubPaneWeb');
+  const webFooter = document.getElementById('aiHubWebFooter');
+  if (paneApi) paneApi.classList.toggle('hidden', isWeb);
+  if (paneWeb) paneWeb.classList.toggle('hidden', !isWeb);
+  if (webFooter) webFooter.classList.toggle('hidden', !isWeb);
+}
+
+function refreshAiHubModal() {
+  const srcSection = document.getElementById('aiHubSourceSection');
+  const modeTabs = document.getElementById('aiHubModeTabs');
+  const tickersBar = document.getElementById('aiHubTickersBar');
   const focusMode = document.getElementById('webPromptFocus').value || 'balanced';
   const userNotes = document.getElementById('webPromptUserNotes').value || '';
   const textarea = document.getElementById('webPromptTextarea');
   const stats = document.getElementById('webPromptStats');
   const btnCopy = document.getElementById('btnCopyWebPrompt');
   const btnCopyOpen = document.getElementById('btnCopyOpenGemini');
+  const btnRunApi = document.getElementById('btnRunAiHubApi');
+  const apiHint = document.getElementById('aiHubApiProviderHint');
+  const apiBody = document.getElementById('aiRankingBody');
 
-  if (state.webPromptMode === 'stock') {
-    srcSection.classList.add('hidden');
+  if (state.aiHubMode === 'stock') {
+    if (srcSection) srcSection.classList.add('hidden');
+    if (modeTabs) modeTabs.classList.add('hidden');
+    switchAiHubTab('web');
     const base = state.stocks.find(s => s.ticker === state.currentTicker);
     if (!base) {
       textarea.value = 'Nenhuma ação aberta no momento.';
@@ -425,22 +441,42 @@ function refreshWebPromptModal() {
     return;
   }
 
-  srcSection.classList.remove('hidden');
+  if (srcSection) srcSection.classList.remove('hidden');
+  if (modeTabs) modeTabs.classList.remove('hidden');
+  switchAiHubTab(state.aiHubTab);
+
   const selCount = state.selectedPromptTickers.size;
   const selPill = document.querySelector('[data-prompt-source="selected"]');
   if (selPill) selPill.textContent = `Selecionadas (${selCount})`;
 
   document.querySelectorAll('.prompt-source-pill').forEach(p => {
-    p.classList.toggle('active', p.dataset.promptSource === state.webPromptSource);
+    p.classList.toggle('active', p.dataset.promptSource === state.aiHubSource);
   });
 
-  const chosen = getStocksForPromptSource(state.webPromptSource);
+  const chosen = getStocksForPromptSource(state.aiHubSource);
+  const prov = (state.config.aiProvider || 'local').toUpperCase();
+  const mdl = state.config.model || 'gemini-helium';
+  const srcLabel = getPromptSourceLabel(state.aiHubSource);
+
+  if (apiHint) {
+    apiHint.innerHTML = chosen.length > 0
+      ? `<strong>${chosen.length}</strong> ${chosen.length === 1 ? 'ação selecionada' : 'ações selecionadas'} (${escapeHtml(srcLabel)}) • Provedor: <strong>${escapeHtml(prov)}</strong>${prov !== 'LOCAL' ? ` (${escapeHtml(mdl)})` : ''}`
+      : 'Nenhuma ação nesta origem. Marque ações na tabela ou escolha outro atalho acima.';
+  }
+  if (btnRunApi) {
+    btnRunApi.disabled = chosen.length === 0;
+    btnRunApi.textContent = chosen.length > 0 ? `Gerar Análise IA (${chosen.length})` : 'Gerar Análise IA';
+  }
+
   if (chosen.length === 0) {
     tickersBar.innerHTML = '<span class="muted-note">Nenhuma ação encontrada nesta origem. Marque checkboxes na tabela ou escolha outro atalho acima.</span>';
     textarea.value = 'Nenhuma ação selecionada para gerar o prompt. Selecione ações na tabela ou clique em "Top 5 Ranking" / "Top 10 Ranking" acima.';
     stats.textContent = '0 ações incluídas • 0 caracteres (~0 tokens) • 0 RPD gastos na API';
     btnCopy.disabled = true;
     btnCopyOpen.disabled = true;
+    if (apiBody && !apiBody.dataset.hasResult) {
+      apiBody.innerHTML = '<div class="ai-hub-empty-state">Escolha um grupo de ações acima (ou marque os checkboxes na tabela) para habilitar a análise IA.</div>';
+    }
     return;
   }
 
@@ -454,9 +490,13 @@ function refreshWebPromptModal() {
     clearBtn.addEventListener('click', () => {
       state.selectedPromptTickers.clear();
       renderRankingTable();
-      if (state.webPromptSource === 'selected') state.webPromptSource = 'top5';
-      refreshWebPromptModal();
+      if (state.aiHubSource === 'selected') state.aiHubSource = 'top10';
+      refreshAiHubModal();
     });
+  }
+
+  if (apiBody && !apiBody.dataset.hasResult) {
+    apiBody.innerHTML = `<div class="ai-hub-empty-state">Clique em <strong>Gerar Análise IA (${chosen.length})</strong> para consultar a API configurada (${escapeHtml(prov)}) com as ações selecionadas acima, ou mude para a aba <strong>Prompt IA Web (Gemini / ChatGPT)</strong> para copiar o prompt gratuito com pesquisa na internet.</div>`;
   }
 
   const prompt = buildWebAiRankingPrompt({
@@ -466,7 +506,7 @@ function refreshWebPromptModal() {
     updatedAt: state.updatedAt,
     userNotes,
     focusMode,
-    sourceLabel: getPromptSourceLabel(state.webPromptSource)
+    sourceLabel: srcLabel
   });
   textarea.value = prompt;
   const estTok = Math.ceil(prompt.length / 3.5);
@@ -475,17 +515,24 @@ function refreshWebPromptModal() {
   btnCopyOpen.disabled = false;
 }
 
-function openWebPromptModal(mode) {
-  state.webPromptMode = mode === 'stock' ? 'stock' : 'ranking';
-  const titleEl = document.getElementById('webPromptTitle');
-  if (state.webPromptMode === 'stock') {
+function openAiHubModal(mode = 'ranking', initialTab = 'api') {
+  state.aiHubMode = mode === 'stock' ? 'stock' : 'ranking';
+  const titleEl = document.getElementById('aiHubTitle');
+  if (state.aiHubMode === 'stock') {
+    state.aiHubTab = 'web';
     titleEl.textContent = `Prompt Deep Dive para IA Web — ${state.currentTicker || ''}`;
   } else {
-    state.webPromptSource = state.selectedPromptTickers.size > 0 ? 'selected' : 'top5';
-    titleEl.textContent = 'Prompt para IA com Pesquisa Web (Gemini / ChatGPT / Perplexity)';
+    state.aiHubTab = initialTab === 'web' ? 'web' : 'api';
+    state.aiHubSource = state.selectedPromptTickers.size > 0 ? 'selected' : 'top10';
+    titleEl.textContent = 'Análise IA — Escolha as ações e o modo';
+    const apiBody = document.getElementById('aiRankingBody');
+    if (apiBody) {
+      delete apiBody.dataset.hasResult;
+      apiBody.innerHTML = '';
+    }
   }
-  refreshWebPromptModal();
-  document.getElementById('webPromptModal').classList.remove('hidden');
+  refreshAiHubModal();
+  document.getElementById('aiHubModal').classList.remove('hidden');
 }
 
 async function copyPromptText(text) {
@@ -643,9 +690,9 @@ async function openStockDetail(ticker) {
 function syncDetailActionButtons() {
   const tk = state.currentTicker;
   const isFav = (state.userState.favorites || []).includes(tk);
-  const isPort = (state.userState.portfolio || []).includes(tk);
   document.getElementById('dFavBtn').classList.toggle('fav-active', isFav);
-  document.getElementById('dPortBtn').classList.toggle('port-active', isPort);
+  const badge = document.getElementById('dInPortfolioBadge');
+  if (badge) badge.classList.toggle('hidden', !state.realPortfolioTickers.has(tk));
 }
 
 function recalculateDetailView() {
@@ -1124,12 +1171,21 @@ async function runSingleStockAi(forceRefresh = false, overrideModel = null) {
 }
 
 async function runRankingAi(forceRefresh = false, overrideModel = null) {
-  const modal = document.getElementById('aiRankingModal');
+  const chosen = getStocksForPromptSource(state.aiHubSource);
+  const srcLabel = getPromptSourceLabel(state.aiHubSource);
   const body = document.getElementById('aiRankingBody');
-  modal.classList.remove('hidden');
-  body.innerHTML = `<p>${getAiLoadingMessage('Consultando IA para Top 10', overrideModel)}</p>`;
+  const runBtn = document.getElementById('btnRunAiHubApi');
+  if (chosen.length === 0) {
+    showToast('Selecione ao menos uma ação para analisar.');
+    return;
+  }
 
-  const top10 = state.filtered.slice(0, 10).map(s => ({
+  switchAiHubTab('api');
+  if (runBtn) runBtn.disabled = true;
+  body.dataset.hasResult = '1';
+  body.innerHTML = `<p>${getAiLoadingMessage(`Consultando IA para ${chosen.length} ações (${escapeHtml(srcLabel)})`, overrideModel)}</p>`;
+
+  const payloadStocks = chosen.map(s => ({
     ticker: s.ticker,
     companyName: s.companyName,
     segmentoLabel: s.segmentoLabel,
@@ -1152,7 +1208,13 @@ async function runRankingAi(forceRefresh = false, overrideModel = null) {
   }));
 
   try {
-    const reqBody = { mode: 'ranking', selic: state.selic, stocks: top10, forceRefresh: Boolean(forceRefresh) };
+    const reqBody = {
+      mode: 'ranking',
+      selic: state.selic,
+      stocks: payloadStocks,
+      sourceLabel: srcLabel,
+      forceRefresh: Boolean(forceRefresh)
+    };
     if (overrideModel) reqBody.overrideModel = overrideModel;
     const resp = await fetch('/api/ai-analyze', {
       method: 'POST',
@@ -1176,6 +1238,8 @@ async function runRankingAi(forceRefresh = false, overrideModel = null) {
       ? 'Servidor local indisponível em http://localhost:8787. Execute Iniciar_Valuation.bat (ou Reiniciar_Servidor.bat).'
       : err.message;
     body.innerHTML = `<div class="ai-warn-box"><strong>Falha na análise:</strong> ${escapeHtml(friendly)}</div>`;
+  } finally {
+    if (runBtn) runBtn.disabled = getStocksForPromptSource(state.aiHubSource).length === 0;
   }
 }
 
@@ -1200,14 +1264,18 @@ function toggleFavorite(ticker) {
   if (state.currentTicker === ticker) syncDetailActionButtons();
 }
 
-function togglePortfolio(ticker) {
-  const arr = state.userState.portfolio || [];
-  const i = arr.indexOf(ticker);
-  if (i >= 0) arr.splice(i, 1); else arr.push(ticker);
-  state.userState.portfolio = arr;
-  saveUserState();
-  renderRankingTable();
-  if (state.currentTicker === ticker) syncDetailActionButtons();
+function setRealPortfolioTickers(tickers) {
+  state.realPortfolioTickers = new Set(
+    (Array.isArray(tickers) ? tickers : [])
+      .map(t => String(t || '').trim().toUpperCase())
+      .filter(Boolean)
+  );
+  if (state.quickFilters.portfolio) applyFiltersAndRender();
+  if (state.currentTicker) syncDetailActionButtons();
+  const modal = document.getElementById('aiHubModal');
+  if (modal && !modal.classList.contains('hidden') && state.aiHubMode === 'ranking' && state.aiHubSource === 'portfolio') {
+    refreshAiHubModal();
+  }
 }
 
 // ===== Data Loading & Auto-Sync =====
@@ -1281,13 +1349,20 @@ function hydrateMarketPayload(data) {
 
 async function initApp() {
   try {
-    const [stocksRes, userRes, cfgRes] = await Promise.all([
+    const [stocksRes, userRes, cfgRes, pfTksRes] = await Promise.all([
       fetch('/api/stocks'),
       fetch('/api/user-state'),
-      fetch('/api/config')
+      fetch('/api/config'),
+      fetch('/api/portfolio/tickers').catch(() => null)
     ]);
     state.userState = await userRes.json();
     state.config = await cfgRes.json();
+    if (pfTksRes && pfTksRes.ok) {
+      const pfData = await pfTksRes.json().catch(() => null);
+      if (pfData && Array.isArray(pfData.tickers)) {
+        state.realPortfolioTickers = new Set(pfData.tickers.map(t => String(t || '').trim().toUpperCase()).filter(Boolean));
+      }
+    }
     const market = await stocksRes.json();
     hydrateMarketPayload(market);
     setupAutoSyncTimer();
@@ -1328,11 +1403,11 @@ function bindEvents() {
   });
 
   document.getElementById('btnClearFilters').addEventListener('click', () => {
-    ['fDyMin', 'fDyMax', 'fPlMin', 'fPlMax', 'fDlMin', 'fDlMax', 'fRoeMin', 'fLiqMin', 'fMarginMin', 'searchInput', 'tableTickerSearch'].forEach(id => {
+    ['fDyMin', 'fDyMax', 'fPlMin', 'fPlMax', 'fDlMin', 'fDlMax', 'fRoeMin', 'fLiqMin', 'fMarginMin', 'tableTickerSearch'].forEach(id => {
       document.getElementById(id).value = '';
     });
     document.getElementById('chkSearchAllStocks').checked = false;
-    syncSearchInputs('', 'clear');
+    syncSearchInputs('');
     state.selectedSegments.clear();
     Object.keys(state.quickFilters).forEach(k => { state.quickFilters[k] = false; });
     document.querySelectorAll('.quick-pill').forEach(p => p.classList.remove('active'));
@@ -1340,24 +1415,17 @@ function bindEvents() {
     applyFiltersAndRender();
   });
 
-  // Search inputs (topbar + table toolbar synchronized)
-  ['searchInput', 'tableTickerSearch'].forEach(id => {
-    document.getElementById(id).addEventListener('input', (e) => {
-      syncSearchInputs(e.target.value, id);
-      if (id === 'searchInput' && document.getElementById('rankingView').classList.contains('hidden')) {
-        switchMainView('ranking');
-      }
-      state.limit = 60;
-      applyFiltersAndRender();
-    });
+  // Table search input
+  document.getElementById('tableTickerSearch').addEventListener('input', (e) => {
+    syncSearchInputs(e.target.value);
+    state.limit = 60;
+    applyFiltersAndRender();
   });
 
-  ['searchInputClear', 'tableTickerSearchClear'].forEach(btnId => {
-    document.getElementById(btnId).addEventListener('click', () => {
-      syncSearchInputs('', 'clear');
-      state.limit = 60;
-      applyFiltersAndRender();
-    });
+  document.getElementById('tableTickerSearchClear').addEventListener('click', () => {
+    syncSearchInputs('');
+    state.limit = 60;
+    applyFiltersAndRender();
   });
 
   document.getElementById('chkSearchAllStocks').addEventListener('change', () => {
@@ -1376,7 +1444,7 @@ function bindEvents() {
   document.getElementById('fIncludeNoMargin').addEventListener('change', applyFiltersAndRender);
 
   // Quick filters
-  const qMap = { qfFavorites: 'favorites', qfBesst: 'besst', qfPortfolio: 'portfolio', qfPositiveAll: 'positiveAll' };
+  const qMap = { qfFavorites: 'favorites', qfPortfolio: 'portfolio', qfPositiveAll: 'positiveAll' };
   Object.entries(qMap).forEach(([btnId, key]) => {
     document.getElementById(btnId).addEventListener('click', () => {
       state.quickFilters[key] = !state.quickFilters[key];
@@ -1439,7 +1507,6 @@ function bindEvents() {
       e.stopPropagation();
       const tk = btn.dataset.ticker;
       if (btn.dataset.action === 'fav') toggleFavorite(tk);
-      if (btn.dataset.action === 'port') togglePortfolio(tk);
       return;
     }
     const tr = e.target.closest('tr[data-ticker]');
@@ -1476,7 +1543,6 @@ function bindEvents() {
   document.getElementById('btnBackRanking').addEventListener('click', goRanking);
   document.getElementById('brandHome').addEventListener('click', goHome);
   document.getElementById('dFavBtn').addEventListener('click', () => toggleFavorite(state.currentTicker));
-  document.getElementById('dPortBtn').addEventListener('click', () => togglePortfolio(state.currentTicker));
 
   // Detail live recalculation
   ['dBazinDpa', 'dBazinDy', 'dGrahamLpa', 'dGrahamVpa', 'dLynchGrowth', 'dProjDy', 'dProjPayout', 'dProjLucro', 'dProjGrowth', 'dDcfGrowth', 'dDcfDiscount', 'dDcfFcl', 'dDcfPerp'].forEach(id => {
@@ -1579,24 +1645,28 @@ function bindEvents() {
     });
   });
   document.getElementById('dBtnRunAi').addEventListener('click', () => runSingleStockAi(false));
-  document.getElementById('btnAiRanking').addEventListener('click', () => runRankingAi(false));
-  document.getElementById('closeAiRanking').addEventListener('click', () => document.getElementById('aiRankingModal').classList.add('hidden'));
 
-  // Web AI Prompt Generator modal
-  document.getElementById('btnWebPrompt').addEventListener('click', () => openWebPromptModal('ranking'));
-  document.getElementById('dBtnWebPrompt').addEventListener('click', () => openWebPromptModal('stock'));
-  document.getElementById('closeWebPrompt').addEventListener('click', () => document.getElementById('webPromptModal').classList.add('hidden'));
-  document.getElementById('webPromptModal').addEventListener('click', (e) => {
-    if (e.target.id === 'webPromptModal') e.target.classList.add('hidden');
+  // Unified AI Hub modal (in-app API analysis + Web AI prompt generator)
+  document.getElementById('btnAiHub').addEventListener('click', () => openAiHubModal('ranking', 'api'));
+  document.getElementById('dBtnWebPrompt').addEventListener('click', () => openAiHubModal('stock', 'web'));
+  document.getElementById('closeAiHub').addEventListener('click', () => document.getElementById('aiHubModal').classList.add('hidden'));
+  document.getElementById('aiHubModal').addEventListener('click', (e) => {
+    if (e.target.id === 'aiHubModal') e.target.classList.add('hidden');
+  });
+  document.querySelectorAll('.ai-hub-tab').forEach(tab => {
+    tab.addEventListener('click', () => switchAiHubTab(tab.dataset.aiHubTab));
   });
   document.querySelectorAll('.prompt-source-pill').forEach(pill => {
     pill.addEventListener('click', () => {
-      state.webPromptSource = pill.dataset.promptSource;
-      refreshWebPromptModal();
+      state.aiHubSource = pill.dataset.promptSource;
+      const apiBody = document.getElementById('aiRankingBody');
+      if (apiBody) delete apiBody.dataset.hasResult;
+      refreshAiHubModal();
     });
   });
-  document.getElementById('webPromptFocus').addEventListener('change', refreshWebPromptModal);
-  document.getElementById('webPromptUserNotes').addEventListener('input', refreshWebPromptModal);
+  document.getElementById('btnRunAiHubApi').addEventListener('click', () => runRankingAi(false));
+  document.getElementById('webPromptFocus').addEventListener('change', refreshAiHubModal);
+  document.getElementById('webPromptUserNotes').addEventListener('input', refreshAiHubModal);
   document.getElementById('btnCopyWebPrompt').addEventListener('click', async () => {
     const txt = document.getElementById('webPromptTextarea').value;
     const ok = await copyPromptText(txt);
@@ -1792,6 +1862,7 @@ window.ValuationApp = {
   openStockDetail,
   showToast,
   switchMainView,
+  setRealPortfolioTickers,
   mdToHtml,
   escapeHtml,
   state
