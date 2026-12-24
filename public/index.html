@@ -41,7 +41,7 @@
       </div>
 
       <div class="topbar-actions">
-        <div class="search-wrap">
+        <div class="search-wrap ranking-only hidden">
           <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
           <input id="searchInput" type="text" placeholder="Buscar ação (ex: PETR4)..." autocomplete="off" />
           <button type="button" id="searchInputClear" class="search-clear hidden" title="Limpar busca">✕</button>
@@ -52,14 +52,12 @@
         <button type="button" id="btnWebPrompt" class="btn btn-web-prompt ranking-only hidden" title="Gerar prompt com métricas e valuations para colar no Gemini Web (pesquisa na internet • 0 RPD)">
           Prompt IA Web <span id="webPromptCountBadge" class="prompt-count-badge hidden">0</span>
         </button>
-        <button id="btnSync" class="btn btn-secondary" title="Buscar dados atualizados no Fundamentus, Brapi, Yahoo Finance e BCB">
-          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
-          <span class="btn-label">Sincronizar APIs</span>
+        <button id="btnSync" class="btn btn-secondary btn-icon-only" aria-label="Sincronizar APIs e cotações" title="Sincronizar APIs e cotações da carteira (Fundamentus, Brapi, Yahoo, Tesouro, BCB)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
         </button>
         <a href="/api/export.csv" class="btn btn-secondary ranking-only hidden" title="Baixar ranking completo em CSV">Exportar CSV</a>
-        <button id="btnSettings" class="btn btn-secondary" title="Configurar IA gratuita, atualização automática e webhook">
-          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
-          <span>Automação &amp; IA</span>
+        <button id="btnSettings" class="btn btn-secondary btn-icon-only" aria-label="Automação &amp; IA" title="Automação &amp; IA — Configurar IA gratuita, atualização automática e webhook">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
         </button>
       </div>
     </header>
@@ -707,15 +705,12 @@
         <div>
           <div class="pf-title-row">
             <h1>Minha Carteira Consolidada</h1>
-            <span id="pfVaultBadge" class="pf-vault-pill" title="Todos os seus lançamentos e proventos são criptografados localmente em disco">🔒 Cofre AES • Windows DPAPI</span>
           </div>
-          <p class="pf-subtitle" id="pfMacroLine">Ações • FIIs • ETFs • BDRs • Renda Fixa • Cripto — Macro BCB: carregando...</p>
         </div>
         <div class="pf-header-actions">
-          <button type="button" id="pfBtnAddTx" class="btn btn-primary">+ Novo Lançamento</button>
-          <button type="button" id="pfBtnGoImport" class="btn btn-secondary">Importar B3 (.xlsx/.csv)</button>
-          <button type="button" id="pfBtnRefreshQuotes" class="btn btn-secondary">Sincronizar Cotações</button>
-          <button type="button" id="pfBtnAnalyzeAi" class="btn btn-ai">Analisar Carteira IA</button>
+          <button type="button" id="pfBtnAddTx" class="btn btn-pf-add">+ Novo Lançamento</button>
+          <button type="button" id="pfBtnGoImport" class="btn btn-secondary">Importar B3</button>
+          <button type="button" id="pfBtnAnalyzeAi" class="btn btn-ai">Análise IA</button>
           <button type="button" id="pfBtnPrivacy" class="btn btn-secondary" title="Ocultar ou mostrar valores monetários">👁 Ocultar</button>
         </div>
       </div>
@@ -889,23 +884,6 @@
           </div>
         </section>
 
-        <!-- Monthly Dividends Full-Width Chart -->
-        <section class="card pf-chart-card pf-div-chart-card">
-          <div class="pf-chart-hdr">
-            <h3>Proventos Recebidos Mês a Mês</h3>
-            <div class="pf-chart-controls">
-              <div id="pfDivLegend" class="pf-inline-legend"></div>
-              <select id="pfDivPeriod" class="pf-chart-select" title="Selecionar período de proventos">
-                <option value="6m">Últimos 6 Meses</option>
-                <option value="12m" selected>Últimos 12 Meses</option>
-                <option value="24m">Últimos 24 Meses</option>
-                <option value="all">Todo o período</option>
-              </select>
-            </div>
-          </div>
-          <div id="pfChartDividends" class="svg-chart-wrap"></div>
-        </section>
-
         <div id="pfChartTooltip" class="pf-chart-tooltip hidden"></div>
 
         <!-- Sub-tabs Navigation -->
@@ -1039,7 +1017,7 @@
           <div id="pfTabTransactions" class="pf-tab-pane hidden">
             <div class="pf-pane-toolbar">
               <input type="text" id="pfTxSearch" class="inp-sm-wide" placeholder="Filtrar lançamentos por ticker, tipo ou operação..." />
-              <button type="button" id="pfBtnAddTxInline" class="btn btn-primary btn-sm">+ Novo Lançamento</button>
+              <button type="button" id="pfBtnAddTxInline" class="btn btn-pf-add btn-sm">+ Novo Lançamento</button>
             </div>
             <div class="table-scroll">
               <table class="ranking-table pf-table">
@@ -1063,6 +1041,22 @@
 
           <!-- Tab: Dividends -->
           <div id="pfTabDividends" class="pf-tab-pane hidden">
+            <div class="pf-div-chart-box">
+              <div class="pf-chart-hdr">
+                <h3>Proventos Recebidos</h3>
+                <div class="pf-chart-controls">
+                  <div id="pfDivLegend" class="pf-inline-legend"></div>
+                  <select id="pfDivPeriod" class="pf-chart-select" title="Selecionar período de proventos">
+                    <option value="6m">Últimos 6 Meses</option>
+                    <option value="12m" selected>Últimos 12 Meses</option>
+                    <option value="24m">Últimos 24 Meses</option>
+                    <option value="all">Todo o período</option>
+                  </select>
+                </div>
+              </div>
+              <div id="pfChartDividends" class="svg-chart-wrap"></div>
+            </div>
+
             <div class="pf-div-section-hdr">
               <div>
                 <h4 class="pf-div-section-title">Proventos Futuros (A Receber) <span id="pfUpDivCount" class="muted-note">(0)</span></h4>

@@ -1258,7 +1258,10 @@
 
     const k = dash.kpis || {};
     const m = dash.macro || {};
-    el('pfMacroLine').textContent = `Ações • FIIs • ETFs • BDRs • Renda Fixa • Cripto — BCB: Selic ${fmtPct(m.selic)} | CDI ${fmtPct(m.cdi)} | IPCA 12M ${fmtPct(m.ipca12m)}`;
+    const macroEl = el('pfMacroLine');
+    if (macroEl) {
+      macroEl.textContent = `Ações • FIIs • ETFs • BDRs • Renda Fixa • Cripto — BCB: Selic ${fmtPct(m.selic)} | CDI ${fmtPct(m.cdi)} | IPCA 12M ${fmtPct(m.ipca12m)}`;
+    }
     renderVaultStatusUI(dash.vaultStatus);
 
     const setRentPill = (id, val) => {
@@ -1352,6 +1355,7 @@
     };
     Object.entries(map).forEach(([k, id]) => el(id).classList.toggle('hidden', k !== tabName));
     if (tabName === 'profitability') renderProfitabilityTab();
+    if (tabName === 'dividends') renderMonthlyDividendsChart();
   }
 
   function openTxModal(tx = null) {
@@ -1397,13 +1401,15 @@
     });
 
     el('pfBtnGoImport').addEventListener('click', () => switchPfTab('import'));
-    el('pfBtnRefreshQuotes').addEventListener('click', async () => {
-      const btn = el('pfBtnRefreshQuotes');
-      btn.disabled = true; btn.textContent = 'Sincronizando...';
-      await loadPortfolioDashboard(true);
-      btn.disabled = false; btn.textContent = 'Sincronizar Cotações';
-      toast('Cotações da carteira atualizadas!');
-    });
+    const refQuotesBtn = el('pfBtnRefreshQuotes');
+    if (refQuotesBtn) {
+      refQuotesBtn.addEventListener('click', async () => {
+        refQuotesBtn.disabled = true; refQuotesBtn.textContent = 'Sincronizando...';
+        await loadPortfolioDashboard(true);
+        refQuotesBtn.disabled = false; refQuotesBtn.textContent = 'Sincronizar Cotações';
+        toast('Cotações da carteira atualizadas!');
+      });
+    }
 
     el('pfBtnPrivacy').addEventListener('click', () => {
       pfState.privacy = !pfState.privacy;
@@ -2036,6 +2042,10 @@
       }
     });
   }
+
+  window.ValuationPortfolio = {
+    refreshQuotes: () => loadPortfolioDashboard(true)
+  };
 
   bindPortfolioEvents();
   if (!el('portfolioView').classList.contains('hidden')) {

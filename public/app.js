@@ -1219,12 +1219,14 @@ function setupAutoSyncTimer() {
   }
 }
 
-function setSyncBtnLabel(text) {
+function setSyncBtnState(busy) {
   const btn = document.getElementById('btnSync');
   if (!btn) return;
-  const lbl = btn.querySelector('.btn-label');
-  if (lbl) lbl.textContent = text;
-  else btn.textContent = text;
+  btn.classList.toggle('is-syncing', Boolean(busy));
+  btn.setAttribute('aria-busy', busy ? 'true' : 'false');
+  btn.title = busy
+    ? 'Sincronizando APIs e cotações da carteira...'
+    : 'Sincronizar APIs e cotações da carteira (Fundamentus, Brapi, Yahoo, Tesouro, BCB)';
 }
 
 function formatShortDateTime(input) {
@@ -1242,17 +1244,20 @@ function formatShortDateTime(input) {
 async function syncMarketData(silent = false) {
   const btn = document.getElementById('btnSync');
   btn.disabled = true;
-  setSyncBtnLabel('Sincronizando...');
+  setSyncBtnState(true);
   try {
     const resp = await fetch('/api/sync', { method: 'POST' });
     const data = await resp.json();
     hydrateMarketPayload(data);
-    if (!silent) showToast(`Sincronizadas ${data.count} ações da B3 com sucesso!`);
+    if (window.ValuationPortfolio && typeof window.ValuationPortfolio.refreshQuotes === 'function') {
+      await window.ValuationPortfolio.refreshQuotes();
+    }
+    if (!silent) showToast(`Sincronizadas ${data.count} ações e cotações da carteira!`);
   } catch (err) {
     if (!silent) showToast('Erro ao sincronizar APIs: ' + err.message);
   } finally {
     btn.disabled = false;
-    setSyncBtnLabel('Sincronizar APIs');
+    setSyncBtnState(false);
   }
 }
 
