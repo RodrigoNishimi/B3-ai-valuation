@@ -398,6 +398,19 @@ def _normalize_tesouro_key(name: str) -> str:
     return _norm_header(name).upper()
 
 
+def _tesouro_row_keys(tipo: str, yr_str: str) -> tuple[str, ...]:
+    keys = [_normalize_tesouro_key(f"{tipo} {yr_str}")]
+    if yr_str.isdigit():
+        yr_num = int(yr_str)
+        tipo_norm = _norm_header(tipo)
+        if "renda+" in tipo_norm and "aposentadoria" in tipo_norm:
+            keys.append(_normalize_tesouro_key(f"{tipo} {yr_num - 19}"))
+            keys.append(_normalize_tesouro_key(f"Tesouro Renda+ {yr_num - 19}"))
+        elif "educa+" in tipo_norm:
+            keys.append(_normalize_tesouro_key(f"{tipo} {yr_num - 4}"))
+    return tuple(dict.fromkeys(k for k in keys if k))
+
+
 def _lookup_tesouro_bond(
     tesouro_catalog: dict[str, dict[str, Any]],
     ticker: str,
@@ -448,7 +461,8 @@ async def get_tesouro_direto_catalog(
                         continue
                     yr_str = venc_parts[2]
                     iso_venc = f"{yr_str}-{venc_parts[1]}-{venc_parts[0]}"
-                    key = _normalize_tesouro_key(f"{tipo} {yr_str}")
+                    row_keys = _tesouro_row_keys(tipo, yr_str)
+                    key = row_keys[0]
                     if key not in catalog:
                         pu_v = parse_pt_number(pu_v_s)
                         if pu_v is None or pu_v <= 0:
@@ -468,16 +482,8 @@ async def get_tesouro_direto_catalog(
                             "taxaVenda": round(tx_v, 2) if tx_v is not None else None,
                         }
                         catalog[key] = entry
-                        # Aliases for Renda+ (yr - 19) and Educa+ (yr - 4)
-                        if yr_str.isdigit():
-                            yr_num = int(yr_str)
-                            tipo_norm = _norm_header(tipo)
-                            if "renda+" in tipo_norm and "aposentadoria" in tipo_norm:
-                                alias_k = _normalize_tesouro_key(f"{tipo} {yr_num - 19}")
-                                catalog.setdefault(alias_k, entry)
-                            elif "educa+" in tipo_norm:
-                                alias_k = _normalize_tesouro_key(f"{tipo} {yr_num - 4}")
-                                catalog.setdefault(alias_k, entry)
+                        for alias_k in row_keys[1:]:
+                            catalog.setdefault(alias_k, entry)
                     if line_count >= 650:
                         break
         if catalog:
@@ -488,6 +494,149 @@ async def get_tesouro_direto_catalog(
             if isinstance(fallback, dict):
                 return fallback
     return catalog
+
+
+async def get_tesouro_direto_history(
+    root_dir: str | Path,
+    bond_tickers: list[str] | dict[str, set[str] | list[str] | str],
+    earliest_date: date | None = None,
+    force_refresh: bool = False,
+) -> dict[str, dict[str, float]]:
+    aliases_by_tk: dict[str, set[str]] = {}
+    if isinstance(bond_tickers, dict):
+        for raw_tk, raw_aliases in bond_tickers.items():
+            tk = str(raw_tk or "").strip().upper()
+            if not tk:
+                continue
+            al_set = aliases_by_tk.setdefault(tk, set())
+            nk = _normalize_tesouro_key(tk)
+            if nk:
+                al_set.add(nk)
+            if isinstance(raw_aliases, str):
+                items_iter: list[str] = [raw_aliases]
+            else:
+                items_iter = list(raw_aliases or [])
+            for a in items_iter:
+                na = _normalize_tesouro_key(str(a or ""))
+                if na:
+                    al_set.add(na)
+    else:
+        for raw_tk in bond_tickers or []:
+            tk = str(raw_tk or "").strip().upper()
+            if not tk:
+                continue
+            nk = _normalize_tesouro_key(tk)
+            if nk:
+                aliases_by_tk.setdefault(tk, set()).add(nk)
+
+    if not aliases_by_tk:
+        return {}
+
+    cache_path = Path(root_dir) / "data" / "tesouro_history_cache.json"
+    raw_cache = read_json_file(cache_path)
+    cache: dict[str, Any] = raw_cache if isinstance(raw_cache, dict) else {}
+    now = time.time()
+    ttl_sec = 12.0 * 3600.0
+    effective_earliest = earliest_date or (date.today() - timedelta(days=365 * 6))
+    earliest_iso = effective_earliest.strftime("%Y-%m-%d")
+
+    to_fetch: list[str] = []
+    for tk in sorted(aliases_by_tk.keys()):
+        entry = cache.get(tk)
+        if (
+            force_refresh
+            or not isinstance(entry, dict)
+            or (now - float(entry.get("fetchedAt") or 0.0)) >= ttl_sec
+            or not isinstance(entry.get("series"), dict)
+            or str(entry.get("earliestDate") or "9999-12-31") > earliest_iso
+        ):
+            to_fetch.append(tk)
+
+    if to_fetch:
+        key_to_tickers: dict[str, set[str]] = defaultdict(set)
+        for tk in to_fetch:
+            for k in aliases_by_tk[tk]:
+                key_to_tickers[k].add(tk)
+
+        cutoff_iso = (effective_earliest - timedelta(days=14)).strftime("%Y-%m-%d")
+        fetched: dict[str, dict[str, float]] = {tk: {} for tk in to_fetch}
+        row_keys_cache: dict[tuple[str, str], tuple[str, ...]] = {}
+        rows_seen = 0
+        older_streak = 0
+        stream_ok = False
+
+        try:
+            async with create_async_client(timeout=60.0) as client:
+                async with client.stream("GET", TESOURO_CSV_URL) as resp:
+                    resp.raise_for_status()
+                    line_count = 0
+                    async for raw_line in resp.aiter_lines():
+                        line = raw_line.strip().lstrip("\ufeff")
+                        if not line:
+                            continue
+                        line_count += 1
+                        if line_count == 1:
+                            continue
+                        parts = line.split(";")
+                        if len(parts) < 8:
+                            continue
+                        rows_seen += 1
+                        tipo, venc, dt_base, _tx_c, _tx_v, _pu_c, pu_v_s, _pu_b = [p.strip() for p in parts[:8]]
+                        if len(dt_base) != 10 or dt_base[2] != "/" or dt_base[5] != "/":
+                            continue
+                        iso_base = f"{dt_base[6:10]}-{dt_base[3:5]}-{dt_base[0:2]}"
+                        if iso_base < cutoff_iso:
+                            older_streak += 1
+                            if older_streak >= 300:
+                                break
+                            continue
+                        older_streak = 0
+
+                        venc_parts = venc.split("/")
+                        if len(venc_parts) != 3:
+                            continue
+                        yr_str = venc_parts[2]
+                        rk_id = (tipo, yr_str)
+                        row_keys = row_keys_cache.get(rk_id)
+                        if row_keys is None:
+                            row_keys = _tesouro_row_keys(tipo, yr_str)
+                            row_keys_cache[rk_id] = row_keys
+
+                        matched_tks: set[str] = set()
+                        for rk in row_keys:
+                            tks = key_to_tickers.get(rk)
+                            if tks:
+                                matched_tks.update(tks)
+                        if not matched_tks:
+                            continue
+
+                        pu_v = parse_pt_number(pu_v_s)
+                        if pu_v is None or pu_v <= 0:
+                            continue
+                        pu_r = round(pu_v, 2)
+                        for tk in matched_tks:
+                            fetched[tk].setdefault(iso_base, pu_r)
+            stream_ok = True
+        except Exception:
+            pass
+
+        if stream_ok and rows_seen > 0:
+            for tk in to_fetch:
+                cache[tk] = {
+                    "fetchedAt": now,
+                    "earliestDate": earliest_iso,
+                    "series": fetched.get(tk, {}),
+                }
+            write_json_file(cache_path, cache)
+
+    out: dict[str, dict[str, float]] = {}
+    for tk in aliases_by_tk:
+        entry = cache.get(tk)
+        if isinstance(entry, dict) and isinstance(entry.get("series"), dict):
+            out[tk] = entry["series"]
+        else:
+            out[tk] = {}
+    return out
 
 
 def _round_asset_price(val: float) -> float:
@@ -1561,7 +1710,7 @@ def compute_holdings_from_ledger(
                     "dividends12m": 0.0,
                     "totalReturn": total_ret,
                     "totalReturnPct": total_ret_pct,
-                    "twrPct": compute_asset_twr(tx_list, [], None, fi["currentPrice"], as_of=ref_date),
+                    "twrPct": compute_asset_twr(tx_list, [], hist_map.get(tk), fi["currentPrice"], as_of=ref_date),
                     "yocPct": 0.0,
                     "dy": round(ann_rate * 100.0, 2),
                     "projectedAnnualDividend": proj_div,
@@ -2900,11 +3049,25 @@ async def compute_portfolio_dashboard(
         }
     )
 
-    has_tesouro = any(
-        str(tx.get("assetClass") or "").lower() == "renda_fixa"
-        and "TESOURO" in f"{tx.get('ticker', '')} {tx.get('name', '')}".upper()
-        for tx in txs
-    )
+    tesouro_bond_aliases: dict[str, set[str]] = {}
+    earliest_tesouro_dt: date | None = None
+    for tx in txs:
+        if str(tx.get("assetClass") or "").lower() != "renda_fixa":
+            continue
+        tk = str(tx.get("ticker") or "").strip().upper()
+        nm = str(tx.get("name") or "").strip()
+        if not tk or "TESOURO" not in f"{tk} {nm}".upper():
+            continue
+        aliases = tesouro_bond_aliases.setdefault(tk, set())
+        aliases.add(_normalize_tesouro_key(tk))
+        if nm:
+            aliases.add(_normalize_tesouro_key(nm))
+        d_s = str(tx.get("date") or "")[:10]
+        if d_s:
+            d_obj = _parse_iso_date(d_s)
+            if earliest_tesouro_dt is None or d_obj < earliest_tesouro_dt:
+                earliest_tesouro_dt = d_obj
+    has_tesouro = bool(tesouro_bond_aliases)
 
     earliest_dt: date | None = None
     for tx in txs:
@@ -2920,14 +3083,21 @@ async def compute_portfolio_dashboard(
         if str(tx.get("assetClass") or "").lower() in ("acao", "fii", "bdr", "etf") and tx.get("ticker")
     }
 
-    macro_rates, quotes_map, tesouro_catalog, price_history, fii_meta, upcoming_cat = await asyncio.gather(
+    macro_rates, quotes_map, tesouro_catalog, tesouro_history, price_history, fii_meta, upcoming_cat = await asyncio.gather(
         get_bcb_macro_rates(),
         fetch_live_quotes_for_tickers(root_dir, var_tickers, force_refresh=refresh_quotes, crypto_tickers=crypto_tickers) if var_tickers else asyncio.sleep(0, result={}),
         get_tesouro_direto_catalog(root_dir, force_refresh=refresh_quotes) if has_tesouro else asyncio.sleep(0, result={}),
+        get_tesouro_direto_history(root_dir, tesouro_bond_aliases, earliest_date=earliest_tesouro_dt, force_refresh=refresh_quotes) if has_tesouro else asyncio.sleep(0, result={}),
         get_portfolio_price_history(root_dir, var_tickers, earliest_date=earliest_dt, force_refresh=refresh_quotes, crypto_tickers=crypto_tickers) if var_tickers else asyncio.sleep(0, result={}),
         get_fii_classification_map(root_dir, fii_tickers, force_refresh=refresh_quotes) if fii_tickers else asyncio.sleep(0, result={}),
         get_upcoming_dividends_catalog(root_dir, div_tickers_by_class, force_refresh=refresh_quotes) if div_tickers_by_class else asyncio.sleep(0, result={}),
     )
+
+    if tesouro_history:
+        price_history = dict(price_history)
+        for tk, series in tesouro_history.items():
+            if series:
+                price_history[tk] = series
 
     stocks_cache = read_json_file(Path(root_dir) / "data" / "stocks_cache.json") or {}
     stocks_by_tk = {s["ticker"]: s for s in (stocks_cache.get("stocks") or [])}

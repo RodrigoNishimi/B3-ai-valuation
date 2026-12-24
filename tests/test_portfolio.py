@@ -997,5 +997,207 @@ def test_dividend_sync_dedup_against_b3_and_removes_legacy_yahoo(
     assert res2["skippedDuplicates"] == 3
 
 
+def test_tesouro_direto_history_exact_matching_cache_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import httpx
+    import backend.portfolio_engine as pe_mod
+    from backend.portfolio_engine import get_tesouro_direto_history
+
+    lines = [
+        "Tipo Titulo;Data Vencimento;Data Base;Taxa Compra Manha;Taxa Venda Manha;PU Compra Manha;PU Venda Manha;PU Base Manha",
+        # Recent rows (newest first)
+        "Tesouro IPCA+ com Juros Semestrais;15/05/2035;23/12/2026;7,50;7,62;4427,10;4420,55;4420,55",
+        "Tesouro IPCA+;15/05/2035;23/12/2026;7,45;7,57;2632,10;2629,19;2629,19",
+        "Tesouro Renda+ Aposentadoria Extra;15/12/2049;23/12/2026;7,30;7,42;2070,00;2069,81;2069,81",
+        "Tesouro Educa+;15/12/2030;23/12/2026;6,95;7,07;3360,00;3358,39;3358,39",
+        "Tesouro IPCA+ com Juros Semestrais;15/05/2035;22/12/2025;7,60;7,72;4100,00;4090,98;4090,98",
+        "Tesouro IPCA+;15/05/2035;22/12/2025;7,55;7,67;2155,00;2150,00;2150,00",
+        "Tesouro Prefixado;01/01/2025;30/12/2024;12,00;12,12;999,50;999,07;999,07",
+        "Tesouro IPCA+;15/05/2035;01/09/2022;5,80;5,92;1945,00;1942,69;1942,69",
+        "Tesouro Prefixado;01/01/2025;02/09/2022;11,90;12,02;771,00;770,27;770,27",
+    ]
+    # 310 old lines well before 2022-09-01 cutoff to verify early stop (older_streak >= 300)
+    for idx in range(310):
+        day = 1 + (idx % 28)
+        month = 1 + ((idx // 28) % 12)
+        lines.append(
+            f"Tesouro IPCA+;15/05/2035;{day:02d}/{month:02d}/2021;5,00;5,12;1800,00;1799,00;1799,00"
+        )
+    # Sentinel row after 310 old lines: must NOT be read when early stop triggers
+    lines.append("Tesouro IPCA+;15/05/2035;01/01/2019;4,00;4,12;1500,00;1499,00;1499,00")
+
+    calls = {"count": 0, "fail": False}
+
+    class _FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_lines(self):
+            for ln in lines:
+                yield ln
+
+    class _FakeStreamCtx:
+        async def __aenter__(self):
+            if calls["fail"]:
+                raise httpx.ReadTimeout("simulated timeout")
+            return _FakeResp()
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, method: str, url: str):
+            calls["count"] += 1
+            return _FakeStreamCtx()
+
+    monkeypatch.setattr(pe_mod, "create_async_client", lambda timeout=60.0: _FakeClient())
+
+    requested = {
+        "TESOURO IPCA+ 2035": {"Tesouro IPCA+ 2035"},
+        "TESOURO PREFIXADO 2025": {"Tesouro Prefixado 2025"},
+        "TESOURO RENDA+ APOSENTADORIA EXTRA 2030": {"Tesouro Renda+ Aposentadoria Extra 2030"},
+        "TESOURO EDUCA+ 2026": {"Tesouro Educa+ 2026"},
+    }
+
+    # 1) Cold fetch: exact key matching (no IPCA+ com Juros Semestrais collision) + early stop
+    res1 = asyncio.run(get_tesouro_direto_history(tmp_path, requested, earliest_date=date(2022, 9, 1)))
+    assert calls["count"] == 1
+    assert (tmp_path / "data" / "tesouro_history_cache.json").exists()
+    assert res1["TESOURO IPCA+ 2035"]["2026-12-23"] == pytest.approx(2629.19)
+    assert res1["TESOURO IPCA+ 2035"]["2025-12-22"] == pytest.approx(2150.00)
+    assert res1["TESOURO IPCA+ 2035"]["2022-09-01"] == pytest.approx(1942.69)
+    assert all(v < 3500.0 for v in res1["TESOURO IPCA+ 2035"].values())
+    assert "2019-01-01" not in res1["TESOURO IPCA+ 2035"]  # early stop respected
+    assert res1["TESOURO PREFIXADO 2025"]["2024-12-30"] == pytest.approx(999.07)
+    assert res1["TESOURO RENDA+ APOSENTADORIA EXTRA 2030"]["2026-12-23"] == pytest.approx(2069.81)
+    assert res1["TESOURO EDUCA+ 2026"]["2026-12-23"] == pytest.approx(3358.39)
+
+    # 2) Warm cache with same earliest_date -> 0 HTTP calls
+    res2 = asyncio.run(get_tesouro_direto_history(tmp_path, requested, earliest_date=date(2022, 9, 1)))
+    assert calls["count"] == 1
+    assert res2 == res1
+
+    # 3) Earlier earliest_date triggers refetch
+    asyncio.run(get_tesouro_direto_history(tmp_path, requested, earliest_date=date(2021, 1, 1)))
+    assert calls["count"] == 2
+
+    # 4) Network timeout with force_refresh=True gracefully falls back to stale cache
+    calls["fail"] = True
+    res_fb = asyncio.run(get_tesouro_direto_history(tmp_path, requested, earliest_date=date(2022, 9, 1), force_refresh=True))
+    assert calls["count"] == 3
+    assert res_fb["TESOURO IPCA+ 2035"]["2026-12-23"] == pytest.approx(2629.19)
+
+    # 5) Network timeout with NO cache returns {} without raising
+    empty_dir = tmp_path / "empty_no_cache"
+    empty_dir.mkdir()
+    res_empty = asyncio.run(get_tesouro_direto_history(empty_dir, ["TESOURO IPCA+ 2035"], earliest_date=date(2022, 9, 1)))
+    assert res_empty == {"TESOURO IPCA+ 2035": {}}
+
+
+def test_tesouro_direto_real_history_impacts_twr_and_evolution() -> None:
+    from backend.portfolio_engine import (
+        _build_evolution_by_group,
+        compute_group_twr,
+        compute_portfolio_twr_series,
+    )
+
+    as_of = date(2026, 12, 22)
+    txs = [
+        {
+            "id": "1",
+            "date": "2022-09-01",
+            "operation": "compra",
+            "assetClass": "renda_fixa",
+            "ticker": "TESOURO IPCA+ 2035",
+            "name": "Tesouro IPCA+ 2035",
+            "quantity": 10.0,
+            "unitPrice": 1942.69,
+        },
+        {
+            "id": "2",
+            "date": "2022-09-02",
+            "operation": "compra",
+            "assetClass": "renda_fixa",
+            "ticker": "TESOURO PREFIXADO 2025",
+            "name": "Tesouro Prefixado 2025",
+            "quantity": 6.5,
+            "unitPrice": 770.27,
+        },
+        {
+            "id": "3",
+            "date": "2025-01-02",
+            "operation": "venda",
+            "assetClass": "renda_fixa",
+            "ticker": "TESOURO PREFIXADO 2025",
+            "name": "Tesouro Prefixado 2025",
+            "quantity": 6.5,
+            "unitPrice": 1000.00,
+        },
+    ]
+    real_hist = {
+        "TESOURO IPCA+ 2035": {
+            "2022-09-01": 1942.69,
+            "2025-01-02": 2050.00,
+            "2025-11-30": 2150.00,
+            "2025-12-22": 2150.00,
+            "2025-12-31": 2150.00,
+            "2026-12-22": 2629.19,
+        },
+        "TESOURO PREFIXADO 2025": {
+            "2022-09-02": 770.27,
+            "2025-01-02": 1000.00,
+        },
+    }
+    td_catalog = {
+        "TESOURO IPCA+ 2035": {
+            "name": "Tesouro IPCA+ 2035",
+            "tipo": "Tesouro IPCA+",
+            "maturityDate": "2035-05-15",
+            "maturityLabel": "15/05/2035",
+            "baseDate": "22/12/2026",
+            "puCompra": 2632.00,
+            "puVenda": 2629.19,
+            "taxaVenda": 7.57,
+        }
+    }
+    macro = {"selic": 13.75, "cdi": 13.65, "ipca12m": 4.82}
+    cur_prices = {"TESOURO IPCA+ 2035": 2629.19}
+
+    twr_interp = compute_portfolio_twr_series(txs, [], {}, cur_prices, as_of=as_of)
+    twr_real = compute_portfolio_twr_series(txs, [], real_hist, cur_prices, as_of=as_of)
+    # Real 12M rally from 2150 -> 2629.19 is ~+22.29% vs smooth log-linear interpolation (~+7.3%)
+    assert twr_real["twr12mPct"] == pytest.approx(((2629.19 / 2150.0) - 1.0) * 100.0, abs=0.25)
+    assert twr_real["twr12mPct"] > twr_interp["twr12mPct"] + 10.0
+
+    # Group TWR differs materially from smooth interpolation when real mark-to-market dip occurred
+    grp_interp = compute_group_twr(txs, [], {}, cur_prices, as_of=as_of)
+    grp_real = compute_group_twr(txs, [], real_hist, cur_prices, as_of=as_of)
+    assert grp_real > grp_interp
+
+    # Holdings passes real history into renda_fixa asset TWR
+    holdings_real = compute_holdings_from_ledger(
+        txs, [], {}, macro, as_of=as_of, tesouro_catalog=td_catalog, price_history=real_hist
+    )
+    assert len(holdings_real) == 1
+    assert holdings_real[0]["twrPct"] == pytest.approx(((2629.19 / 1942.69) - 1.0) * 100.0, abs=0.1)
+
+    # Monthly evolution reflects exact real mark-to-market value in 2025-12
+    evo_real = _build_evolution_by_group(txs, holdings_real, real_hist, as_of=as_of)
+    evo_interp = _build_evolution_by_group(txs, holdings_real, {}, as_of=as_of)
+    dec25_real = next(r for r in evo_real["tesouro_direto"] if r["month"] == "2025-12")
+    dec25_interp = next(r for r in evo_interp["tesouro_direto"] if r["month"] == "2025-12")
+    assert dec25_real["equity"] == pytest.approx(21500.0, abs=0.05)
+    assert dec25_interp["equity"] > dec25_real["equity"] + 2000.0
+
+
+
 
 
