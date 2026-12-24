@@ -1758,6 +1758,9 @@ function bindEvents() {
     renderQuotaSummary(state.config.quota);
     document.getElementById('cfgAiTestResult').classList.add('hidden');
     updateProviderVisibility();
+    if (window.ValuationPortfolio && typeof window.ValuationPortfolio.refreshVaultStatus === 'function') {
+      window.ValuationPortfolio.refreshVaultStatus();
+    }
     document.getElementById('settingsModal').classList.remove('hidden');
   });
 
@@ -1850,7 +1853,7 @@ function bindEvents() {
       state.config = await cfgResp.json();
       setupAutoSyncTimer();
       document.getElementById('settingsModal').classList.add('hidden');
-      showToast('Configurações de Automação & IA salvas!');
+      showToast('Configurações salvas!');
     }
   });
 
@@ -1880,6 +1883,9 @@ function switchMainView(viewName) {
   if (np) np.classList.toggle('active', viewName === 'portfolio');
   document.querySelectorAll('.ranking-only').forEach(node => {
     node.classList.toggle('hidden', viewName === 'portfolio');
+  });
+  document.querySelectorAll('.portfolio-only').forEach(node => {
+    node.classList.toggle('hidden', viewName !== 'portfolio');
   });
 }
 

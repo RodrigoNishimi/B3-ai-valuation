@@ -359,6 +359,12 @@ def test_fastapi_endpoints() -> None:
     assert "rankingPagination" in home.text
     assert "Prompt IA" in home.text and "No App (API)" in home.text
     assert "publicIntelCard" in home.text
+    assert "<h3>Configurações</h3>" in home.text
+    assert 'id="pfTabAnalysis"' in home.text
+    assert 'id="pfBtnPrivacy"' in home.text and "portfolio-only" in home.text
+    assert 'id="pfTabImport"' not in home.text
+    assert 'id="pfBtnGoImport"' not in home.text
+    assert "Minha Carteira Consolidada" not in home.text
 
     core = client.get("/valuation_core.js")
     assert core.status_code == 200 and "buildWebAiRankingPrompt" in core.text

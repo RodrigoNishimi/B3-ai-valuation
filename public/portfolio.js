@@ -61,6 +61,8 @@
 
   const ICON_EDIT = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>';
   const ICON_TRASH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>';
+  const ICON_EYE = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
+  const ICON_EYE_OFF = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>';
 
   function fmtQty(raw) {
     const q = Number(raw);
@@ -1307,11 +1309,17 @@
     setRentPill('pfKpiTwrTotal', twrTot);
 
     const strip = el('pfInsightsStrip');
-    strip.innerHTML = (dash.insights || []).map(ins => `
-      <div class="pf-insight-chip ${esc(ins.level)}">
-        <strong>${esc(ins.title)}:</strong> ${esc(ins.text)}
-      </div>
-    `).join('');
+    if (strip) {
+      const insights = dash.insights || [];
+      strip.innerHTML = insights.length > 0
+        ? insights.map(ins => `
+          <div class="pf-insight-chip ${esc(ins.level)}">
+            <strong>${esc(ins.title)}</strong>
+            <span>${esc(ins.text)}</span>
+          </div>
+        `).join('')
+        : '<div class="muted-note">Nenhum insight disponível ainda. Adicione lançamentos para gerar a análise automática da carteira.</div>';
+    }
 
     populateChartTypeSelects(dash);
     renderEvolutionChart();
@@ -1354,9 +1362,12 @@
       transactions: 'pfTabTransactions',
       dividends: 'pfTabDividends',
       rebalance: 'pfTabRebalance',
-      import: 'pfTabImport'
+      analysis: 'pfTabAnalysis'
     };
-    Object.entries(map).forEach(([k, id]) => el(id).classList.toggle('hidden', k !== tabName));
+    Object.entries(map).forEach(([k, id]) => {
+      const pane = el(id);
+      if (pane) pane.classList.toggle('hidden', k !== tabName);
+    });
     if (tabName === 'profitability') renderProfitabilityTab();
     if (tabName === 'dividends') renderMonthlyDividendsChart();
   }
@@ -1403,7 +1414,6 @@
       }
     });
 
-    el('pfBtnGoImport').addEventListener('click', () => switchPfTab('import'));
     const refQuotesBtn = el('pfBtnRefreshQuotes');
     if (refQuotesBtn) {
       refQuotesBtn.addEventListener('click', async () => {
@@ -1414,11 +1424,26 @@
       });
     }
 
-    el('pfBtnPrivacy').addEventListener('click', () => {
-      pfState.privacy = !pfState.privacy;
-      el('portfolioView').classList.toggle('privacy-on', pfState.privacy);
-      el('pfBtnPrivacy').textContent = pfState.privacy ? '👁 Mostrar' : '👁 Ocultar';
-    });
+    const privacyBtn = el('pfBtnPrivacy');
+    if (privacyBtn) {
+      privacyBtn.addEventListener('click', () => {
+        pfState.privacy = !pfState.privacy;
+        el('portfolioView').classList.toggle('privacy-on', pfState.privacy);
+        privacyBtn.classList.toggle('active', pfState.privacy);
+        privacyBtn.innerHTML = pfState.privacy ? ICON_EYE_OFF : ICON_EYE;
+        const label = pfState.privacy ? 'Mostrar valores monetários' : 'Ocultar valores monetários';
+        privacyBtn.setAttribute('aria-label', label);
+        privacyBtn.setAttribute('title', label);
+      });
+    }
+
+    const inlineAiBtn = el('pfBtnAnalyzeAiInline');
+    if (inlineAiBtn) {
+      inlineAiBtn.addEventListener('click', () => {
+        const aiBtn = el('pfBtnAnalyzeAi');
+        if (aiBtn) aiBtn.click();
+      });
+    }
 
     // Sub-tabs
     document.querySelectorAll('.pf-subtab').forEach(btn => {
@@ -2046,8 +2071,16 @@
     });
   }
 
+  async function refreshVaultStatus() {
+    try {
+      const resp = await fetch('/api/portfolio/vault-status');
+      if (resp.ok) renderVaultStatusUI(await resp.json());
+    } catch {}
+  }
+
   window.ValuationPortfolio = {
-    refreshQuotes: () => loadPortfolioDashboard(true)
+    refreshQuotes: () => loadPortfolioDashboard(true),
+    refreshVaultStatus
   };
 
   bindPortfolioEvents();

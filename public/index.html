@@ -41,6 +41,9 @@
       </div>
 
       <div class="topbar-actions">
+        <button type="button" id="pfBtnPrivacy" class="btn btn-secondary btn-icon-only portfolio-only" aria-label="Ocultar valores" title="Ocultar valores monetários">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
         <button type="button" id="btnAiHub" class="btn btn-ai ranking-only hidden" title="Escolher ações e analisar com IA no app (API) ou gerar Prompt para IA Web">
           <span class="btn-dot"></span> Análise IA <span id="aiHubCountBadge" class="prompt-count-badge hidden">0</span>
         </button>
@@ -48,7 +51,7 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
         </button>
         <a href="/api/export.csv" class="btn btn-secondary ranking-only hidden" title="Baixar ranking completo em CSV">Exportar</a>
-        <button id="btnSettings" class="btn btn-secondary btn-icon-only" aria-label="Automação &amp; IA" title="Automação &amp; IA — Configurar IA gratuita, atualização automática e webhook">
+        <button id="btnSettings" class="btn btn-secondary btn-icon-only" aria-label="Configurações" title="Configurações — Importar B3, Segurança do Cofre, Automação e IA">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
         </button>
       </div>
@@ -522,14 +525,67 @@
       </section>
     </main>
 
-    <!-- MODAL: AUTOMATION & AI SETTINGS -->
+    <!-- MODAL: SETTINGS (Importar B3, Segurança do Cofre, Automação & IA) -->
     <div id="settingsModal" class="modal-backdrop hidden">
-      <div class="modal-card">
+      <div class="modal-card modal-xl">
         <div class="modal-hdr">
-          <h3>Automação, APIs &amp; Inteligência Artificial</h3>
+          <h3>Configurações</h3>
           <button type="button" id="closeSettings" class="icon-btn">✕</button>
         </div>
         <div class="modal-body">
+          <div class="cfg-section-hdr">
+            <h4>Importar B3 &amp; Segurança do Cofre</h4>
+          </div>
+          <div class="pf-import-sec-grid">
+            <div class="pf-box">
+              <h4>Importar Planilha Oficial da B3 (Área do Investidor)</h4>
+              <ol class="pf-steps-list">
+                <li>Acesse <strong>investidor.b3.com.br</strong> → faça login com seu CPF.</li>
+                <li>Em <strong>Extratos → Movimentação</strong>, selecione o período desejado e baixe o arquivo em <code>.xlsx</code>.</li>
+                <li>Envie o arquivo abaixo — o extrato de <strong>Movimentação</strong> já inclui compras, vendas, Tesouro Direto, proventos e eventos corporativos, com deduplicação automática.</li>
+              </ol>
+              <div class="pf-dropzone" id="pfDropzone">
+                <input type="file" id="pfB3FileInput" accept=".xlsx,.xlsm,.csv" />
+                <p>Arraste ou selecione o arquivo <code>.xlsx</code> / <code>.csv</code> da B3</p>
+                <span id="pfSelectedFileName" class="muted-note">Nenhum arquivo selecionado</span>
+              </div>
+              <div class="pf-inline-actions" style="margin-top:10px;">
+                <button type="button" id="pfBtnPreviewB3" class="btn btn-secondary">Pré-visualizar Importação</button>
+                <button type="button" id="pfBtnConfirmB3" class="btn btn-primary" disabled>Confirmar Importação</button>
+              </div>
+              <div id="pfImportResult" class="pf-import-result hidden"></div>
+            </div>
+
+            <div class="pf-box">
+              <h4>Segurança &amp; Criptografia do Cofre Local</h4>
+              <div class="pf-sec-status" id="pfSecStatusBox">
+                Carregando status de segurança...
+              </div>
+              <hr class="modal-sep" />
+              <div class="form-group">
+                <label for="pfCurPw">Senha Mestra Atual <span class="muted-note">(deixe vazio se usar DPAPI)</span></label>
+                <input type="password" id="pfCurPw" class="inp-full" placeholder="Somente se já houver senha ativa" />
+              </div>
+              <div class="form-group" style="margin-top:8px;">
+                <label for="pfNewPw">Nova Senha Mestra <span class="muted-note">(vazio = voltar p/ Windows DPAPI automático)</span></label>
+                <input type="password" id="pfNewPw" class="inp-full" placeholder="Mínimo 6 caracteres" />
+              </div>
+              <div class="pf-inline-actions" style="margin-top:10px;">
+                <button type="button" id="pfBtnSavePassword" class="btn btn-primary btn-sm">Atualizar Proteção</button>
+                <button type="button" id="pfBtnLockVault" class="btn btn-secondary btn-sm hidden">Bloquear Cofre Agora</button>
+              </div>
+              <p class="muted-note" style="margin-top:10px;">
+                Seus lançamentos ficam salvos apenas em <code>data/portfolio_vault.enc</code> (criptografados com <strong>AES-128-CBC + HMAC-SHA256 / Fernet</strong>) e ignorados pelo Git.
+              </p>
+            </div>
+          </div>
+
+          <hr class="modal-sep" />
+
+          <div class="cfg-section-hdr">
+            <h4>Automação, APIs &amp; Inteligência Artificial</h4>
+          </div>
+
           <div class="form-group">
             <label>Provedor de IA (Gratuito ou Local)</label>
             <select id="cfgProvider" class="inp-full">
@@ -697,16 +753,17 @@
     <!-- VIEW 3: PORTFOLIO CONSOLIDATOR (Investidor10-style) -->
     <main id="portfolioView" class="view-container">
       <div class="pf-header">
-        <div>
-          <div class="pf-title-row">
-            <h1>Minha Carteira Consolidada</h1>
-          </div>
-        </div>
+        <nav class="pf-subtabs pf-header-nav" role="tablist" aria-label="Seções da carteira">
+          <button type="button" class="pf-subtab active" data-pf-tab="assets">Resumo &amp; Ativos</button>
+          <button type="button" class="pf-subtab" data-pf-tab="profitability">Rentabilidade</button>
+          <button type="button" class="pf-subtab" data-pf-tab="transactions">Lançamentos</button>
+          <button type="button" class="pf-subtab" data-pf-tab="dividends">Proventos</button>
+          <button type="button" class="pf-subtab" data-pf-tab="rebalance">Rebalanceamento &amp; Metas</button>
+          <button type="button" class="pf-subtab" data-pf-tab="analysis">Análise</button>
+        </nav>
         <div class="pf-header-actions">
           <button type="button" id="pfBtnAddTx" class="btn btn-pf-add">+ Novo Lançamento</button>
-          <button type="button" id="pfBtnGoImport" class="btn btn-secondary">Importar B3</button>
           <button type="button" id="pfBtnAnalyzeAi" class="btn btn-ai">Análise IA</button>
-          <button type="button" id="pfBtnPrivacy" class="btn btn-secondary" title="Ocultar ou mostrar valores monetários">👁 Ocultar</button>
         </div>
       </div>
 
@@ -725,8 +782,10 @@
       </section>
 
       <div id="portfolioContent">
-        <!-- 4 KPI Cards (Investidor10-style) -->
-        <section class="pf-kpi-grid" id="pfKpiGrid">
+        <!-- Tab: Resumo & Ativos -->
+        <div id="pfTabAssets" class="pf-tab-pane pf-tab-pane-bare">
+          <!-- 4 KPI Cards (Investidor10-style) -->
+          <section class="pf-kpi-grid" id="pfKpiGrid">
           <div class="card pf-kpi-card">
             <div class="pf-kpi-hdr">
               <div class="pf-kpi-title-wrap">
@@ -822,9 +881,6 @@
           </div>
         </section>
 
-        <!-- Insights Strip -->
-        <section id="pfInsightsStrip" class="pf-insights-strip"></section>
-
         <!-- Hero Charts Row: Evolução do Patrimônio + Distribuição por Tipo -->
         <section class="pf-charts-hero">
           <div class="card pf-chart-card">
@@ -879,34 +935,23 @@
           </div>
         </section>
 
+        <section class="card pf-pane-card">
+          <div class="pf-assets-top-row">
+            <h3 class="pf-assets-heading">Meus Ativos <span id="pfAssetsTotalCount" class="muted-note">(0)</span></h3>
+            <div class="pf-inline-actions">
+              <button type="button" id="pfBtnExpandAll" class="btn btn-secondary btn-sm">Expandir todos</button>
+              <button type="button" id="pfBtnCollapseAll" class="btn btn-secondary btn-sm">Recolher todos</button>
+              <a href="/api/portfolio/export.csv" class="btn btn-secondary btn-sm">Exportar CSV</a>
+            </div>
+          </div>
+          <div id="pfAssetGroups" class="pf-groups-stack"></div>
+        </section>
+        </div>
+
         <div id="pfChartTooltip" class="pf-chart-tooltip hidden"></div>
 
-        <!-- Sub-tabs Navigation -->
-        <section class="card pf-tabs-card">
-          <div class="pf-subtabs">
-            <button type="button" class="pf-subtab active" data-pf-tab="assets">Resumo &amp; Ativos</button>
-            <button type="button" class="pf-subtab" data-pf-tab="profitability">Rentabilidade</button>
-            <button type="button" class="pf-subtab" data-pf-tab="transactions">Lançamentos</button>
-            <button type="button" class="pf-subtab" data-pf-tab="dividends">Proventos</button>
-            <button type="button" class="pf-subtab" data-pf-tab="rebalance">Rebalanceamento &amp; Metas</button>
-            <button type="button" class="pf-subtab" data-pf-tab="import">Importar B3 &amp; Segurança</button>
-          </div>
-
-          <!-- Tab: Assets -->
-          <div id="pfTabAssets" class="pf-tab-pane">
-            <div class="pf-assets-top-row">
-              <h3 class="pf-assets-heading">Meus Ativos <span id="pfAssetsTotalCount" class="muted-note">(0)</span></h3>
-              <div class="pf-inline-actions">
-                <button type="button" id="pfBtnExpandAll" class="btn btn-secondary btn-sm">Expandir todos</button>
-                <button type="button" id="pfBtnCollapseAll" class="btn btn-secondary btn-sm">Recolher todos</button>
-                <a href="/api/portfolio/export.csv" class="btn btn-secondary btn-sm">Exportar CSV</a>
-              </div>
-            </div>
-            <div id="pfAssetGroups" class="pf-groups-stack"></div>
-          </div>
-
-          <!-- Tab: Profitability (Investidor10-style) -->
-          <div id="pfTabProfitability" class="pf-tab-pane hidden">
+        <!-- Tab: Profitability (Investidor10-style) -->
+        <section id="pfTabProfitability" class="card pf-pane-card pf-tab-pane hidden">
             <div class="pf-rent-top-grid">
               <div class="pf-rent-kpis">
                 <div class="pf-rent-kpi-card" data-rent-kpi="total">
@@ -1006,10 +1051,10 @@
                 </table>
               </div>
             </div>
-          </div>
+          </section>
 
           <!-- Tab: Transactions -->
-          <div id="pfTabTransactions" class="pf-tab-pane hidden">
+          <section id="pfTabTransactions" class="card pf-pane-card pf-tab-pane hidden">
             <div class="pf-pane-toolbar">
               <input type="text" id="pfTxSearch" class="inp-sm-wide" placeholder="Filtrar lançamentos por ticker, tipo ou operação..." />
               <button type="button" id="pfBtnAddTxInline" class="btn btn-pf-add btn-sm">+ Novo Lançamento</button>
@@ -1032,10 +1077,10 @@
                 <tbody id="pfTxTbody"></tbody>
               </table>
             </div>
-          </div>
+          </section>
 
           <!-- Tab: Dividends -->
-          <div id="pfTabDividends" class="pf-tab-pane hidden">
+          <section id="pfTabDividends" class="card pf-pane-card pf-tab-pane hidden">
             <div class="pf-div-chart-box">
               <div class="pf-chart-hdr">
                 <h3>Proventos Recebidos</h3>
@@ -1131,10 +1176,10 @@
                 <tbody id="pfDivTbody"></tbody>
               </table>
             </div>
-          </div>
+          </section>
 
           <!-- Tab: Rebalance -->
-          <div id="pfTabRebalance" class="pf-tab-pane hidden">
+          <section id="pfTabRebalance" class="card pf-pane-card pf-tab-pane hidden">
             <div class="pf-rebalance-grid">
               <div class="pf-rebalance-inputs">
                 <h4>Metas por Classe de Investimento (%)</h4>
@@ -1159,55 +1204,19 @@
                 </div>
               </div>
             </div>
-          </div>
+          </section>
 
-          <!-- Tab: Import B3 & Security -->
-          <div id="pfTabImport" class="pf-tab-pane hidden">
-            <div class="pf-import-sec-grid">
-              <div class="pf-box">
-                <h4>Importar Planilha Oficial da B3 (Área do Investidor)</h4>
-                <ol class="pf-steps-list">
-                  <li>Acesse <strong>investidor.b3.com.br</strong> → faça login com seu CPF.</li>
-                  <li>Em <strong>Extratos → Movimentação</strong>, selecione o período desejado e baixe o arquivo em <code>.xlsx</code>.</li>
-                  <li>Envie o arquivo abaixo — o extrato de <strong>Movimentação</strong> já inclui compras, vendas, Tesouro Direto, proventos e eventos corporativos, com deduplicação automática.</li>
-                </ol>
-                <div class="pf-dropzone" id="pfDropzone">
-                  <input type="file" id="pfB3FileInput" accept=".xlsx,.xlsm,.csv" />
-                  <p>Arraste ou selecione o arquivo <code>.xlsx</code> / <code>.csv</code> da B3</p>
-                  <span id="pfSelectedFileName" class="muted-note">Nenhum arquivo selecionado</span>
-                </div>
-                <div class="pf-inline-actions" style="margin-top:10px;">
-                  <button type="button" id="pfBtnPreviewB3" class="btn btn-secondary">Pré-visualizar Importação</button>
-                  <button type="button" id="pfBtnConfirmB3" class="btn btn-primary" disabled>Confirmar Importação</button>
-                </div>
-                <div id="pfImportResult" class="pf-import-result hidden"></div>
+          <!-- Tab: Análise (Insights da Carteira) -->
+          <section id="pfTabAnalysis" class="card pf-pane-card pf-tab-pane hidden">
+            <div class="pf-analysis-hdr">
+              <div>
+                <h3 class="pf-assets-heading">Análise &amp; Insights da Carteira</h3>
+                <span class="muted-note">Diagnóstico automático de diversificação, concentração, proventos e rentabilidade dos seus ativos.</span>
               </div>
-
-              <div class="pf-box">
-                <h4>Segurança &amp; Criptografia do Cofre Local</h4>
-                <div class="pf-sec-status" id="pfSecStatusBox">
-                  Carregando status de segurança...
-                </div>
-                <hr class="modal-sep" />
-                <div class="form-group">
-                  <label for="pfCurPw">Senha Mestra Atual <span class="muted-note">(deixe vazio se usar DPAPI)</span></label>
-                  <input type="password" id="pfCurPw" class="inp-full" placeholder="Somente se já houver senha ativa" />
-                </div>
-                <div class="form-group" style="margin-top:8px;">
-                  <label for="pfNewPw">Nova Senha Mestra <span class="muted-note">(vazio = voltar p/ Windows DPAPI automático)</span></label>
-                  <input type="password" id="pfNewPw" class="inp-full" placeholder="Mínimo 6 caracteres" />
-                </div>
-                <div class="pf-inline-actions" style="margin-top:10px;">
-                  <button type="button" id="pfBtnSavePassword" class="btn btn-primary btn-sm">Atualizar Proteção</button>
-                  <button type="button" id="pfBtnLockVault" class="btn btn-secondary btn-sm hidden">Bloquear Cofre Agora</button>
-                </div>
-                <p class="muted-note" style="margin-top:10px;">
-                  Seus lançamentos ficam salvos apenas em <code>data/portfolio_vault.enc</code> (criptografados com <strong>AES-128-CBC + HMAC-SHA256 / Fernet</strong>) e ignorados pelo Git.
-                </p>
-              </div>
+              <button type="button" id="pfBtnAnalyzeAiInline" class="btn btn-ai btn-sm">Gerar Análise IA Completa</button>
             </div>
-          </div>
-        </section>
+            <section id="pfInsightsStrip" class="pf-insights-strip pf-insights-grid"></section>
+          </section>
       </div>
     </main>
 

@@ -246,6 +246,12 @@ body {
   border-radius: 9px;
 }
 
+.btn-icon-only.active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #7dd3fc;
+}
+
 @keyframes pfSpin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
@@ -2006,7 +2012,21 @@ a.intel-item-title:hover {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 12px;
-  margin-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0;
+  margin-bottom: 16px;
+}
+
+.pf-subtabs.pf-header-nav {
+  background: transparent;
+  border-bottom: none;
+  padding: 0;
+  margin-bottom: -1px;
+}
+
+.pf-subtabs.pf-header-nav .pf-subtab {
+  padding: 11px 14px;
+  font-size: 13px;
 }
 
 .pf-title-row {
@@ -2036,7 +2056,9 @@ a.intel-item-title:hover {
 .pf-header-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
+  padding-bottom: 6px;
 }
 
 .pf-kpi-grid {
@@ -2218,6 +2240,49 @@ a.intel-item-title:hover {
 .pf-insight-chip.ok { border-left-color: #10b981; }
 .pf-insight-chip.warn { border-left-color: #f59e0b; }
 .pf-insight-chip strong { color: #f8fafc; }
+
+.pf-analysis-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-bottom: 14px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.pf-insights-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 12px;
+  margin-bottom: 0;
+}
+
+.pf-insights-grid .pf-insight-chip {
+  flex: none;
+  padding: 14px 16px;
+  font-size: 13px;
+  line-height: 1.55;
+  border-radius: 10px;
+}
+
+.pf-insights-grid .pf-insight-chip strong {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 13.5px;
+}
+
+.cfg-section-hdr {
+  margin-bottom: 2px;
+}
+
+.cfg-section-hdr h4 {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #7dd3fc;
+  letter-spacing: 0.01em;
+}
 
 .pf-charts-hero {
   display: grid;
@@ -2534,6 +2599,8 @@ a.intel-item-title:hover {
 .pf-subtab.active { color: #7dd3fc; border-bottom-color: #38bdf8; }
 
 .pf-tab-pane { padding: 14px 16px; }
+.pf-tab-pane-bare { padding: 0; }
+.pf-pane-card { padding: 16px 18px; }
 
 .pf-pane-toolbar {
   display: flex;
