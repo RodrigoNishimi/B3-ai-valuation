@@ -912,6 +912,7 @@
         <section class="card pf-tabs-card">
           <div class="pf-subtabs">
             <button type="button" class="pf-subtab active" data-pf-tab="assets">Resumo &amp; Ativos</button>
+            <button type="button" class="pf-subtab" data-pf-tab="profitability">Rentabilidade</button>
             <button type="button" class="pf-subtab" data-pf-tab="transactions">Lançamentos</button>
             <button type="button" class="pf-subtab" data-pf-tab="dividends">Proventos</button>
             <button type="button" class="pf-subtab" data-pf-tab="rebalance">Rebalanceamento &amp; Metas</button>
@@ -929,6 +930,109 @@
               </div>
             </div>
             <div id="pfAssetGroups" class="pf-groups-stack"></div>
+          </div>
+
+          <!-- Tab: Profitability (Investidor10-style) -->
+          <div id="pfTabProfitability" class="pf-tab-pane hidden">
+            <div class="pf-rent-top-grid">
+              <div class="pf-rent-kpis">
+                <div class="pf-rent-kpi-card" data-rent-kpi="total">
+                  <div class="pf-rent-kpi-hdr">
+                    <span class="pf-rent-kpi-title">Rentabilidade total</span>
+                  </div>
+                  <div class="pf-rent-kpi-sub">Rentabilidade</div>
+                  <div class="pf-rent-kpi-val" id="pfRentKpiTotal">0,00% →</div>
+                  <button type="button" class="pf-rent-cmp-toggle" data-rent-kpi-toggle="total" aria-expanded="false">
+                    <span id="pfRentKpiTotalCmp">—</span>
+                    <span class="pf-rent-cmp-chev" aria-hidden="true">⌄</span>
+                  </button>
+                  <div class="pf-rent-cmp-details hidden" id="pfRentKpiTotalDetails"></div>
+                </div>
+
+                <div class="pf-rent-kpi-card" data-rent-kpi="12m">
+                  <div class="pf-rent-kpi-hdr">
+                    <span class="pf-rent-kpi-title">Últimos 12 meses</span>
+                  </div>
+                  <div class="pf-rent-kpi-sub">Rentabilidade</div>
+                  <div class="pf-rent-kpi-val" id="pfRentKpi12m">0,00% →</div>
+                  <button type="button" class="pf-rent-cmp-toggle" data-rent-kpi-toggle="12m" aria-expanded="false">
+                    <span id="pfRentKpi12mCmp">—</span>
+                    <span class="pf-rent-cmp-chev" aria-hidden="true">⌄</span>
+                  </button>
+                  <div class="pf-rent-cmp-details hidden" id="pfRentKpi12mDetails"></div>
+                </div>
+
+                <div class="pf-rent-kpi-card" data-rent-kpi="month">
+                  <div class="pf-rent-kpi-hdr">
+                    <span class="pf-rent-kpi-title">Último mês</span>
+                    <span class="pf-kpi-info" title="Retorno ponderado pelo tempo (TWR) no mês mais recente disponível (parcial no mês corrente).">i</span>
+                  </div>
+                  <div class="pf-rent-kpi-sub" id="pfRentKpiMonthSub">Rentabilidade</div>
+                  <div class="pf-rent-kpi-val" id="pfRentKpiMonth">0,00% →</div>
+                  <button type="button" class="pf-rent-cmp-toggle" data-rent-kpi-toggle="month" aria-expanded="false">
+                    <span id="pfRentKpiMonthCmp">—</span>
+                    <span class="pf-rent-cmp-chev" aria-hidden="true">⌄</span>
+                  </button>
+                  <div class="pf-rent-cmp-details hidden" id="pfRentKpiMonthDetails"></div>
+                </div>
+              </div>
+
+              <div class="pf-rent-chart-card">
+                <div class="pf-chart-hdr">
+                  <h3>Rentabilidade comparada com índices</h3>
+                  <div class="pf-chart-controls">
+                    <select id="pfRentPeriod" class="pf-chart-select" title="Filtrar período">
+                      <option value="all" selected>Desde o início</option>
+                      <option value="ytd">Este ano (YTD)</option>
+                      <option value="6m">Últimos 6 meses</option>
+                      <option value="12m">Últimos 12 meses</option>
+                      <option value="24m">Últimos 2 anos</option>
+                      <option value="36m">Últimos 3 anos</option>
+                      <option value="60m">Últimos 5 anos</option>
+                    </select>
+                    <select id="pfRentType" class="pf-chart-select" title="Filtrar por tipo de ativo">
+                      <option value="all" selected>Todos os tipos</option>
+                    </select>
+                  </div>
+                </div>
+                <div id="pfRentLegend" class="pf-rent-legend"></div>
+                <div id="pfRentChart" class="pf-rent-svg-wrap"></div>
+              </div>
+            </div>
+
+            <div class="pf-rent-table-card">
+              <div class="pf-rent-table-hdr">
+                <div class="pf-rent-table-title-wrap">
+                  <h3>Rentabilidade</h3>
+                  <span id="pfRentTableScope" class="pf-rent-scope-pill">Todos os tipos</span>
+                </div>
+                <span class="muted-note">Retorno ponderado pelo tempo (TWR / Sistema de Cotas) • inclui proventos e exclui distorções de aportes</span>
+              </div>
+              <div class="table-scroll">
+                <table class="pf-rent-table">
+                  <thead>
+                    <tr>
+                      <th class="text-left">Ano</th>
+                      <th>Jan</th>
+                      <th>Fev</th>
+                      <th>Mar</th>
+                      <th>Abr</th>
+                      <th>Mai</th>
+                      <th>Jun</th>
+                      <th>Jul</th>
+                      <th>Ago</th>
+                      <th>Set</th>
+                      <th>Out</th>
+                      <th>Nov</th>
+                      <th>Dez</th>
+                      <th class="pf-rent-col-sep">Retorno anual</th>
+                      <th>Acumulado</th>
+                    </tr>
+                  </thead>
+                  <tbody id="pfRentTableTbody"></tbody>
+                </table>
+              </div>
+            </div>
           </div>
 
           <!-- Tab: Transactions -->

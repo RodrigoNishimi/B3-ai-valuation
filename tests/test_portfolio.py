@@ -263,6 +263,16 @@ def test_portfolio_fastapi_crud_import_lock_and_export(tmp_path: Path, monkeypat
         "get_portfolio_price_history",
         AsyncMock(return_value={"PETR4": {"2026-01-10": 35.0, "2026-05-10": 38.0}}),
     )
+    monkeypatch.setattr(
+        pe_mod,
+        "get_benchmarks_history",
+        AsyncMock(
+            return_value={
+                "cdi": {"key": "cdi", "label": "CDI", "color": "#fbbf24", "source": "mock", "monthlyReturns": {"2026-01": 1.0, "2026-05": 1.0}},
+                "ipca": {"key": "ipca", "label": "IPCA", "color": "#4ade80", "source": "mock", "monthlyReturns": {"2026-01": 0.4, "2026-05": 0.3}},
+            }
+        ),
+    )
 
     client = TestClient(app_mod.app)
 
@@ -329,6 +339,8 @@ def test_portfolio_fastapi_crud_import_lock_and_export(tmp_path: Path, monkeypat
     assert dj["kpis"]["dividendsTotal"] == 250.0
     assert len(dj["allocationByClass"]) == 2
     assert "groupTwr" in dj
+    assert "profitability" in dj
+    assert "benchmarks" in dj["profitability"] and "all" in dj["profitability"]["byGroup"]
     assert all("twrPct" in h for h in dj["holdings"])
 
     # Targets & rebalance
@@ -1196,6 +1208,168 @@ def test_tesouro_direto_real_history_impacts_twr_and_evolution() -> None:
     dec25_interp = next(r for r in evo_interp["tesouro_direto"] if r["month"] == "2025-12")
     assert dec25_real["equity"] == pytest.approx(21500.0, abs=0.05)
     assert dec25_interp["equity"] > dec25_real["equity"] + 2000.0
+
+
+def test_benchmarks_history_parsing_cache_and_ifix_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import backend.portfolio_engine as pe_mod
+    from backend.portfolio_engine import get_benchmarks_history
+
+    calls = {"count": 0, "ifix_fail": False}
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: object) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self):
+            return self._payload
+
+    class _FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url: str, timeout: float = 15.0):
+            calls["count"] += 1
+            if "bcdata.sgs.4391" in url:
+                return _FakeResp(200, [{"data": "01/08/2026", "valor": "1.05"}, {"data": "01/09/2026", "valor": "1.00"}])
+            if "bcdata.sgs.433" in url:
+                return _FakeResp(200, [{"data": "01/08/2026", "valor": "0.20"}, {"data": "01/09/2026", "valor": "0.50"}])
+            if "investidor10.com.br/api/indices/cotacoes/22" in url:
+                if calls["ifix_fail"]:
+                    return _FakeResp(500, {})
+                return _FakeResp(
+                    200,
+                    [
+                        {"points": "3000.00", "last_update": "31/07/2026"},
+                        {"points": "3060.00", "last_update": "31/08/2026"},
+                        {"points": "3090.60", "last_update": "30/09/2026"},
+                    ],
+                )
+            if "XFIX11.SA" in url:
+                return _FakeResp(
+                    200,
+                    {
+                        "chart": {
+                            "result": [
+                                {
+                                    "timestamp": [1785456000, 1788134400],  # 2026-07-31, 2026-08-31
+                                    "indicators": {"quote": [{"close": [10.0, 10.5]}]},
+                                }
+                            ]
+                        }
+                    },
+                )
+            if "%5EBVSP" in url or "^BVSP" in url:
+                return _FakeResp(
+                    200,
+                    {
+                        "chart": {
+                            "result": [
+                                {
+                                    "timestamp": [1785456000, 1788134400, 1790726400],
+                                    "indicators": {"quote": [{"close": [120000.0, 126000.0, 123480.0]}]},
+                                }
+                            ]
+                        }
+                    },
+                )
+            if "IVVB11.SA" in url:
+                return _FakeResp(
+                    200,
+                    {
+                        "chart": {
+                            "result": [
+                                {
+                                    "timestamp": [1785456000, 1788134400, 1790726400],
+                                    "indicators": {"quote": [{"close": [300.0, 315.0, 321.3]}]},
+                                }
+                            ]
+                        }
+                    },
+                )
+            return _FakeResp(404, {})
+
+    monkeypatch.setattr(pe_mod, "create_async_client", lambda timeout=15.0: _FakeClient())
+
+    # 1) Cold fetch uses Investidor10 IFIX & writes cache
+    b1 = asyncio.run(get_benchmarks_history(tmp_path, earliest_date=date(2025, 1, 1)))
+    assert (tmp_path / "data" / "benchmarks_cache.json").exists()
+    assert b1["cdi"]["monthlyReturns"]["2026-08"] == pytest.approx(1.05)
+    assert b1["ipca"]["monthlyReturns"]["2026-09"] == pytest.approx(0.50)
+    assert b1["ifix"]["source"] == "Investidor10 / B3"
+    assert b1["ifix"]["monthlyReturns"]["2026-08"] == pytest.approx(2.0, abs=0.01)
+    assert b1["ifix"]["monthlyReturns"]["2026-09"] == pytest.approx(1.0, abs=0.01)
+    assert b1["ibov"]["monthlyReturns"]["2026-08"] == pytest.approx(5.0, abs=0.01)
+    assert b1["ibov"]["monthlyReturns"]["2026-09"] == pytest.approx(-2.0, abs=0.01)
+    assert b1["ivvb11"]["monthlyReturns"]["2026-08"] == pytest.approx(5.0, abs=0.01)
+    assert b1["ivvb11"]["monthlyReturns"]["2026-09"] == pytest.approx(2.0, abs=0.01)
+    cold_calls = calls["count"]
+
+    # 2) Warm cache makes zero HTTP calls
+    b2 = asyncio.run(get_benchmarks_history(tmp_path, earliest_date=date(2025, 1, 1)))
+    assert calls["count"] == cold_calls
+    assert b2["cdi"]["monthlyReturns"] == b1["cdi"]["monthlyReturns"]
+
+    # 3) Force refresh with IFIX primary failure falls back to XFIX11.SA
+    calls["ifix_fail"] = True
+    b3 = asyncio.run(get_benchmarks_history(tmp_path, earliest_date=date(2025, 1, 1), force_refresh=True))
+    assert "XFIX11" in b3["ifix"]["source"]
+    assert b3["ifix"]["monthlyReturns"]["2026-08"] == pytest.approx(5.0, abs=0.01)
+
+
+def test_twr_monthly_breakdown_annual_and_accumulated_consistency() -> None:
+    from backend.portfolio_engine import compute_portfolio_twr_series, compute_twr_monthly_breakdown
+
+    as_of = date(2026, 6, 15)
+    txs = [
+        {"id": "1", "date": "2025-10-01", "operation": "compra", "assetClass": "acao", "ticker": "PETR4", "quantity": 100.0, "unitPrice": 30.0},
+        {"id": "2", "date": "2026-03-01", "operation": "compra", "assetClass": "acao", "ticker": "PETR4", "quantity": 50.0, "unitPrice": 33.0},
+    ]
+    divs = [{"id": "d1", "payDate": "2026-04-15", "ticker": "PETR4", "assetClass": "acao", "netValue": 150.0}]
+    hist = {
+        "PETR4": {
+            "2025-10-31": 31.5,
+            "2025-11-30": 32.0,
+            "2025-12-31": 33.0,
+            "2026-01-31": 34.0,
+            "2026-02-28": 33.0,
+            "2026-03-31": 35.0,
+            "2026-04-15": 35.0,
+            "2026-04-30": 36.0,
+            "2026-05-31": 37.0,
+            "2026-06-15": 38.0,
+        }
+    }
+    cur_p = {"PETR4": 38.0}
+    bd = compute_twr_monthly_breakdown(txs, divs, hist, cur_p, as_of=as_of)
+    twr = compute_portfolio_twr_series(txs, divs, hist, cur_p, as_of=as_of)
+
+    assert bd["baseMonth"] == "2025-09"
+    assert bd["baseLabel"] == "09/25"
+    assert len(bd["monthly"]) == 9  # 2025-10 .. 2026-06
+    assert [r["year"] for r in bd["annual"]] == [2026, 2025]
+    assert bd["annual"][1]["months"]["09"] is None
+    assert bd["annual"][1]["months"]["10"] == pytest.approx(5.0, abs=0.05)
+    assert bd["annual"][1]["annualPct"] == pytest.approx(10.0, abs=0.05)
+    assert bd["annual"][1]["accumulatedPct"] == pytest.approx(10.0, abs=0.05)
+    # Zero rounding drift: annual row accumulated == summary.totalPct == compute_portfolio_twr_series
+    assert bd["annual"][0]["accumulatedPct"] == pytest.approx(bd["summary"]["totalPct"], abs=0.01)
+    assert bd["summary"]["totalPct"] == pytest.approx(twr["twrTotalPct"], abs=0.01)
+    assert bd["summary"]["twr12mPct"] == pytest.approx(twr["twr12mPct"], abs=0.01)
+    assert bd["summary"]["lastMonthLabel"] == "06/26"
+    # Compounding 2025 annual * 2026 annual matches total accumulated
+    comp = ((1 + bd["annual"][1]["annualPct"] / 100) * (1 + bd["annual"][0]["annualPct"] / 100) - 1) * 100
+    assert comp == pytest.approx(bd["summary"]["totalPct"], abs=0.05)
 
 
 

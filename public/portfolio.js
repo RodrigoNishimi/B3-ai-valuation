@@ -20,7 +20,12 @@
     allocType: 'all',
     fiiChartMode: 'type',
     divPeriod: '12m',
-    upDivFilter: 'all'
+    upDivFilter: 'all',
+    rentPeriod: 'all',
+    rentType: 'all',
+    rentBenchmarks: new Set(['cdi', 'ipca']),
+    rentExpandedKpis: new Set(),
+    rentChartCtx: null
   };
 
   function fmtBrDate(iso) {
@@ -467,6 +472,314 @@
       if (id === 'pfEvoType') pfState.evoType = next;
       else pfState.allocType = next;
     });
+
+    const rentSel = el('pfRentType');
+    if (rentSel) {
+      const byGroup = ((dash.profitability || {}).byGroup) || {};
+      const rentKeys = GROUP_META.filter(m => byGroup[m.key]).map(m => ({ key: m.key, label: m.label }));
+      rentSel.innerHTML = `<option value="all">Todos os tipos</option>` + rentKeys.map(g =>
+        `<option value="${esc(g.key)}">${esc(g.label)}</option>`
+      ).join('');
+      const exists = pfState.rentType === 'all' || rentKeys.some(g => g.key === pfState.rentType);
+      pfState.rentType = exists ? pfState.rentType : 'all';
+      rentSel.value = pfState.rentType;
+    }
+  }
+
+  const RENT_PORTFOLIO_COLOR = '#7aa2f7';
+  const RENT_BENCH_ORDER = ['cdi', 'ipca', 'ifix', 'ibov', 'ivvb11'];
+
+  function compoundBenchmark(benchObj, monthKeys) {
+    const mMap = (benchObj && benchObj.monthlyReturns) || {};
+    let factor = 1.0;
+    for (const ym of monthKeys) {
+      const v = Number(mMap[ym]);
+      if (Number.isFinite(v)) {
+        factor *= (1 + v / 100);
+      }
+    }
+    return (factor - 1) * 100;
+  }
+
+  function formatBenchCmpSummary(retVal, cdiVal) {
+    const spread = retVal - cdiVal;
+    if (Math.abs(cdiVal) > 0.01 && cdiVal > 0) {
+      const rel = ((retVal / cdiVal) - 1) * 100;
+      if (Math.abs(rel) < 0.01) return 'Em linha com o CDI';
+      return `${fmtPct(Math.abs(rel))} ${rel >= 0 ? 'acima' : 'abaixo'} do CDI`;
+    }
+    const sign = spread >= 0 ? '+' : '';
+    return `${sign}${fmtNum(spread, 2)} p.p. vs CDI`;
+  }
+
+  function renderRentKpiCard(prefix, detailsId, retVal, benchValues, benchmarks) {
+    const valEl = el(prefix);
+    const cmpEl = el(`${prefix}Cmp`);
+    const detEl = el(detailsId);
+    if (valEl) {
+      const cls = retVal > 0.005 ? 'pos' : (retVal < -0.005 ? 'neg' : 'flat');
+      const arrow = retVal > 0.005 ? '↗' : (retVal < -0.005 ? '↘' : '→');
+      valEl.className = `pf-rent-kpi-val ${cls}`;
+      valEl.textContent = `${fmtPct(retVal)} ${arrow}`;
+    }
+    if (cmpEl) {
+      const cdiVal = benchValues.cdi ?? 0;
+      cmpEl.textContent = formatBenchCmpSummary(retVal, cdiVal);
+    }
+    if (detEl) {
+      detEl.innerHTML = RENT_BENCH_ORDER.filter(k => benchmarks[k]).map(k => {
+        const b = benchmarks[k];
+        const bv = Number(benchValues[k] ?? 0);
+        const spread = retVal - bv;
+        const sCls = spread >= 0 ? 'txt-green' : 'txt-red';
+        const sSign = spread >= 0 ? '+' : '';
+        return `<div class="pf-rent-cmp-row">
+          <span class="pf-rent-cmp-left"><span class="pf-dot" style="background:${esc(b.color)}"></span>${esc(b.label)} (${fmtPct(bv)})</span>
+          <span class="pf-rent-cmp-right ${sCls}">${sSign}${fmtNum(spread, 2)} p.p.</span>
+        </div>`;
+      }).join('');
+    }
+  }
+
+  function nicePercentStep(range) {
+    const raw = range / 5;
+    if (raw <= 1) return 1;
+    if (raw <= 2) return 2;
+    if (raw <= 5) return 5;
+    if (raw <= 10) return 10;
+    if (raw <= 15) return 15;
+    if (raw <= 20) return 20;
+    if (raw <= 25) return 25;
+    if (raw <= 50) return 50;
+    if (raw <= 100) return 100;
+    return Math.ceil(raw / 50) * 50;
+  }
+
+  function renderProfitabilityTab() {
+    const dash = pfState.dashboard;
+    if (!dash) return;
+    const prof = dash.profitability || {};
+    const benchmarks = prof.benchmarks || {};
+    const byGroup = prof.byGroup || {};
+    const groupKey = pfState.rentType || 'all';
+    const groupData = byGroup[groupKey] || byGroup.all || { monthly: [], annual: [], summary: {}, baseLabel: '' };
+    const scopeMeta = GROUP_META.find(m => m.key === groupKey);
+    const scopeLabel = groupKey === 'all' ? 'Todos os tipos' : (scopeMeta ? scopeMeta.label : groupKey);
+    const scopeEl = el('pfRentTableScope');
+    if (scopeEl) scopeEl.textContent = scopeLabel;
+
+    const monthly = groupData.monthly || [];
+    const summary = groupData.summary || {};
+
+    // 1) KPI cards (Total / 12M / Último mês)
+    const allMonthKeys = monthly.map(m => m.month);
+    const m12Keys = monthly.slice(-12).map(m => m.month);
+    const lastKey = monthly.length ? [monthly[monthly.length - 1].month] : [];
+
+    const totalBench = {};
+    const b12Bench = {};
+    const monthBench = {};
+    RENT_BENCH_ORDER.forEach(k => {
+      if (!benchmarks[k]) return;
+      totalBench[k] = compoundBenchmark(benchmarks[k], allMonthKeys);
+      b12Bench[k] = compoundBenchmark(benchmarks[k], m12Keys);
+      monthBench[k] = compoundBenchmark(benchmarks[k], lastKey);
+    });
+
+    renderRentKpiCard('pfRentKpiTotal', 'pfRentKpiTotalDetails', Number(summary.totalPct || 0), totalBench, benchmarks);
+    renderRentKpiCard('pfRentKpi12m', 'pfRentKpi12mDetails', Number(summary.twr12mPct || 0), b12Bench, benchmarks);
+    renderRentKpiCard('pfRentKpiMonth', 'pfRentKpiMonthDetails', Number(summary.lastMonthPct || 0), monthBench, benchmarks);
+    const mSub = el('pfRentKpiMonthSub');
+    if (mSub) mSub.textContent = summary.lastMonthLabel ? `Rentabilidade (${summary.lastMonthLabel})` : 'Rentabilidade';
+
+    // Sync expand states on KPI cards
+    ['total', '12m', 'month'].forEach(key => {
+      const open = pfState.rentExpandedKpis.has(key);
+      const detId = key === 'total' ? 'pfRentKpiTotalDetails' : (key === '12m' ? 'pfRentKpi12mDetails' : 'pfRentKpiMonthDetails');
+      const det = el(detId);
+      const btn = document.querySelector(`[data-rent-kpi-toggle="${key}"]`);
+      if (det) det.classList.toggle('hidden', !open);
+      if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+
+    // 2) Clickable Legend
+    const legWrap = el('pfRentLegend');
+    if (legWrap) {
+      const portBtn = `<button type="button" class="pf-rent-leg-btn active fixed" style="--leg-color:${RENT_PORTFOLIO_COLOR}" title="Rentabilidade ponderada pelo tempo (${esc(scopeLabel)})">
+        <span class="pf-rent-leg-marker"></span><span>Rentabilidade</span>
+      </button>`;
+      const bBtns = RENT_BENCH_ORDER.filter(k => benchmarks[k]).map(k => {
+        const b = benchmarks[k];
+        const active = pfState.rentBenchmarks.has(k);
+        return `<button type="button" class="pf-rent-leg-btn${active ? ' active' : ''}" data-bench-key="${esc(k)}" style="--leg-color:${esc(b.color)}" title="Fonte: ${esc(b.source || k)} — clique para ${active ? 'ocultar' : 'exibir'}">
+          <span class="pf-rent-leg-marker"></span><span>${esc(b.label)}</span>
+        </button>`;
+      }).join('');
+      legWrap.innerHTML = portBtn + bBtns;
+    }
+
+    // 3) Multi-line SVG Chart
+    const chartWrap = el('pfRentChart');
+    if (chartWrap) {
+      if (monthly.length === 0) {
+        pfState.rentChartCtx = null;
+        chartWrap.innerHTML = '<div class="muted-note" style="padding:36px;text-align:center;">Sem histórico de rentabilidade para o filtro selecionado.</div>';
+      } else {
+        const period = pfState.rentPeriod || 'all';
+        let slice = monthly;
+        let anchorLabel = groupData.baseLabel || '';
+        let anchorQuota = 1.0;
+
+        if (period === 'ytd') {
+          const curYear = String(monthly[monthly.length - 1].month || '').slice(0, 4);
+          const idxFirst = monthly.findIndex(m => String(m.month || '').startsWith(curYear));
+          if (idxFirst > 0) {
+            slice = monthly.slice(idxFirst);
+            anchorLabel = monthly[idxFirst - 1].label;
+            anchorQuota = Number(monthly[idxFirst - 1].quota) || 1.0;
+          } else {
+            slice = monthly.slice(Math.max(0, idxFirst));
+          }
+        } else {
+          const mapN = { '6m': 6, '12m': 12, '24m': 24, '36m': 36, '60m': 60 };
+          const nTake = mapN[period];
+          if (nTake && monthly.length > nTake) {
+            const startIdx = monthly.length - nTake;
+            slice = monthly.slice(startIdx);
+            anchorLabel = monthly[startIdx - 1].label;
+            anchorQuota = Number(monthly[startIdx - 1].quota) || 1.0;
+          }
+        }
+
+        const activeBenchKeys = RENT_BENCH_ORDER.filter(k => benchmarks[k] && pfState.rentBenchmarks.has(k));
+        const seriesDefs = [
+          { key: 'portfolio', label: `Rentabilidade (${scopeLabel})`, shortLabel: 'Rentabilidade', color: RENT_PORTFOLIO_COLOR, vals: [0] },
+          ...activeBenchKeys.map(k => ({ key: k, label: benchmarks[k].label, shortLabel: benchmarks[k].label, color: benchmarks[k].color, vals: [0] }))
+        ];
+        const xLabels = [anchorLabel || slice[0].label];
+        const benchFactors = {};
+        activeBenchKeys.forEach(k => { benchFactors[k] = 1.0; });
+
+        for (const m of slice) {
+          xLabels.push(m.label);
+          const q = Number(m.quota) || anchorQuota;
+          seriesDefs[0].vals.push(anchorQuota > 0 ? ((q / anchorQuota) - 1) * 100 : 0);
+          activeBenchKeys.forEach((k, idx) => {
+            const mv = Number(((benchmarks[k].monthlyReturns) || {})[m.month]);
+            if (Number.isFinite(mv)) benchFactors[k] *= (1 + mv / 100);
+            seriesDefs[idx + 1].vals.push((benchFactors[k] - 1) * 100);
+          });
+        }
+
+        const allVals = seriesDefs.flatMap(s => s.vals);
+        let rawMin = Math.min(0, ...allVals);
+        let rawMax = Math.max(0, ...allVals);
+        if (Math.abs(rawMax - rawMin) < 1) { rawMin -= 2; rawMax += 2; }
+        const stepY = nicePercentStep((rawMax - rawMin) * 1.15);
+        const yMin = Math.floor(rawMin / stepY) * stepY;
+        const yMax = Math.ceil(rawMax / stepY) * stepY;
+        const ySpan = (yMax - yMin) || 1;
+
+        const w = 780, h = 292, padL = 50, padR = 18, padT = 16, padB = 38;
+        const iw = w - padL - padR;
+        const ih = h - padT - padB;
+        const nPts = xLabels.length;
+        const xAt = (i) => nPts <= 1 ? padL + iw / 2 : padL + (i / (nPts - 1)) * iw;
+        const yAt = (v) => padT + (1 - (v - yMin) / ySpan) * ih;
+
+        const gridParts = [];
+        for (let gv = yMin; gv <= yMax + 1e-6; gv += stepY) {
+          const y = yAt(gv);
+          const isZero = Math.abs(gv) < 1e-6;
+          gridParts.push(
+            `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${w - padR}" y2="${y.toFixed(1)}" stroke="${isZero ? 'rgba(203,213,225,0.34)' : 'rgba(148,163,184,0.12)'}" stroke-width="${isZero ? '1.3' : '1'}"/>` +
+            `<text x="${padL - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="#8b9bb4" font-size="10.5">${Math.round(gv)}%</text>`
+          );
+        }
+
+        const labelEvery = nPts > 40 ? 3 : (nPts > 22 ? 2 : 1);
+        const xLblParts = [];
+        for (let i = 0; i < nPts; i++) {
+          if (i !== nPts - 1 && (i % labelEvery !== 0 || (nPts - 1 - i) < labelEvery)) continue;
+          const x = xAt(i);
+          xLblParts.push(`<text x="${x.toFixed(1)}" y="${(padT + ih + 20).toFixed(1)}" text-anchor="middle" fill="#8b9bb4" font-size="10">${esc(xLabels[i])}</text>`);
+        }
+
+        // Draw benchmark lines first, then portfolio line on top with subtle area gradient
+        const benchPaths = seriesDefs.slice(1).map(s => {
+          const d = s.vals.map((v, i) => `${i === 0 ? 'M' : 'L'}${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).join(' ');
+          return `<path d="${d}" fill="none" stroke="${esc(s.color)}" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round" opacity="0.92"/>`;
+        }).join('');
+
+        const portVals = seriesDefs[0].vals;
+        const portLine = portVals.map((v, i) => `${i === 0 ? 'M' : 'L'}${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).join(' ');
+        const zeroY = Math.min(padT + ih, Math.max(padT, yAt(0)));
+        const portArea = `${portLine} L${xAt(nPts - 1).toFixed(1)},${zeroY.toFixed(1)} L${xAt(0).toFixed(1)},${zeroY.toFixed(1)} Z`;
+
+        const colW = nPts <= 1 ? iw : iw / (nPts - 1);
+        const hits = xLabels.map((_, i) => {
+          const cx = xAt(i);
+          const rx = Math.max(padL, cx - colW / 2);
+          const rw = Math.min(w - padR - rx, colW);
+          return `<rect class="pf-rent-hit" x="${rx.toFixed(1)}" y="${padT}" width="${Math.max(4, rw).toFixed(1)}" height="${ih}" fill="transparent" data-tt-kind="rent" data-tt-payload="${i}"></rect>`;
+        }).join('');
+
+        pfState.rentChartCtx = { xLabels, seriesDefs, xAt, yAt, padT, padB, ih };
+
+        chartWrap.innerHTML = `<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}">
+          <defs>
+            <linearGradient id="pfRentPortGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="${RENT_PORTFOLIO_COLOR}" stop-opacity="0.22"/>
+              <stop offset="100%" stop-color="${RENT_PORTFOLIO_COLOR}" stop-opacity="0.01"/>
+            </linearGradient>
+          </defs>
+          ${gridParts.join('')}
+          <path d="${portArea}" fill="url(#pfRentPortGrad)"/>
+          ${benchPaths}
+          <path d="${portLine}" fill="none" stroke="${RENT_PORTFOLIO_COLOR}" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+          <line id="pfRentCrosshair" x1="0" y1="${padT}" x2="0" y2="${padT + ih}" stroke="rgba(226,232,240,0.35)" stroke-width="1" stroke-dasharray="3 3" visibility="hidden"/>
+          <g id="pfRentHoverDots"></g>
+          ${xLblParts.join('')}
+          ${hits}
+        </svg>`;
+      }
+    }
+
+    // 4) Monthly / Annual / Accumulated Table
+    const tbody = el('pfRentTableTbody');
+    if (tbody) {
+      const annual = groupData.annual || [];
+      if (annual.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="15" style="padding:24px;color:#8b9bb4;text-align:center;">Sem lançamentos para exibir rentabilidade mensal.</td></tr>';
+      } else {
+        const cdiMap = (benchmarks.cdi && benchmarks.cdi.monthlyReturns) || {};
+        const ipcaMap = (benchmarks.ipca && benchmarks.ipca.monthlyReturns) || {};
+        const monthKeys = ['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11', '12'];
+        tbody.innerHTML = annual.map(row => {
+          const cells = monthKeys.map(mm => {
+            const v = row.months ? row.months[mm] : null;
+            if (v === null || v === undefined || !Number.isFinite(Number(v))) {
+              return '<td class="pf-rent-empty">-</td>';
+            }
+            const nv = Number(v);
+            const cls = nv > 0.0001 ? 'txt-green' : (nv < -0.0001 ? 'txt-red' : '');
+            const ym = `${row.year}-${mm}`;
+            const tipParts = [`${mm}/${String(row.year).slice(2)}: ${fmtPct(nv)}`];
+            if (Number.isFinite(Number(cdiMap[ym]))) tipParts.push(`CDI: ${fmtPct(Number(cdiMap[ym]))}`);
+            if (Number.isFinite(Number(ipcaMap[ym]))) tipParts.push(`IPCA: ${fmtPct(Number(ipcaMap[ym]))}`);
+            return `<td class="${cls}" title="${esc(tipParts.join(' | '))}">${fmtPct(nv)}</td>`;
+          }).join('');
+          const ann = Number(row.annualPct || 0);
+          const acc = Number(row.accumulatedPct || 0);
+          return `<tr>
+            <td class="pf-rent-year">${row.year}</td>
+            ${cells}
+            <td class="pf-rent-col-sep pf-rent-summary">${fmtPct(ann)}</td>
+            <td class="pf-rent-summary">${fmtPct(acc)}</td>
+          </tr>`;
+        }).join('');
+      }
+    }
   }
 
   function renderAssetsTable() {
@@ -1000,6 +1313,7 @@
     renderStockSegmentChart();
     renderFiiChart();
     renderMonthlyDividendsChart();
+    renderProfitabilityTab();
     populateTargetsInputs(dash.targets);
     renderAssetsTable();
     renderTxTable();
@@ -1030,12 +1344,14 @@
     document.querySelectorAll('.pf-subtab').forEach(b => b.classList.toggle('active', b.dataset.pfTab === tabName));
     const map = {
       assets: 'pfTabAssets',
+      profitability: 'pfTabProfitability',
       transactions: 'pfTabTransactions',
       dividends: 'pfTabDividends',
       rebalance: 'pfTabRebalance',
       import: 'pfTabImport'
     };
     Object.entries(map).forEach(([k, id]) => el(id).classList.toggle('hidden', k !== tabName));
+    if (tabName === 'profitability') renderProfitabilityTab();
   }
 
   function openTxModal(tx = null) {
@@ -1140,6 +1456,44 @@
       });
     }
 
+    // Profitability Tab Filters & Legend Toggles
+    const rentPeriodEl = el('pfRentPeriod');
+    if (rentPeriodEl) {
+      rentPeriodEl.addEventListener('change', () => {
+        pfState.rentPeriod = rentPeriodEl.value;
+        renderProfitabilityTab();
+      });
+    }
+    const rentTypeEl = el('pfRentType');
+    if (rentTypeEl) {
+      rentTypeEl.addEventListener('change', () => {
+        pfState.rentType = rentTypeEl.value;
+        renderProfitabilityTab();
+      });
+    }
+    const rentLegendEl = el('pfRentLegend');
+    if (rentLegendEl) {
+      rentLegendEl.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-bench-key]');
+        if (!btn) return;
+        const k = btn.dataset.benchKey;
+        if (pfState.rentBenchmarks.has(k)) pfState.rentBenchmarks.delete(k);
+        else pfState.rentBenchmarks.add(k);
+        renderProfitabilityTab();
+      });
+    }
+    const rentKpisEl = document.querySelector('.pf-rent-kpis');
+    if (rentKpisEl) {
+      rentKpisEl.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-rent-kpi-toggle]');
+        if (!btn) return;
+        const key = btn.dataset.rentKpiToggle;
+        if (pfState.rentExpandedKpis.has(key)) pfState.rentExpandedKpis.delete(key);
+        else pfState.rentExpandedKpis.add(key);
+        renderProfitabilityTab();
+      });
+    }
+
     // Delegated interactive hover tooltip for all portfolio charts
     const pfContent = el('portfolioContent');
     const tt = el('pfChartTooltip');
@@ -1175,13 +1529,50 @@
             ${rows.map(r => `<div class="pf-tt-row"><span>${r[0]}:</span><span>${fmtMoney(r[1])}</span></div>`).join('')}
             <div class="pf-tt-row" style="border-top:1px solid rgba(148,163,184,0.2);margin-top:3px;padding-top:3px;"><span>Total:</span><strong class="txt-green">${fmtMoney(Number(totS) || 0)}</strong></div>`;
         }
+        if (kind === 'rent') {
+          const ctx = pfState.rentChartCtx;
+          const idx = Number(raw);
+          if (!ctx || !Number.isInteger(idx) || idx < 0 || idx >= ctx.xLabels.length) return '';
+          const rows = ctx.seriesDefs.map(s => {
+            const val = Number(s.vals[idx] || 0);
+            const vCls = val > 0.005 ? 'txt-green' : (val < -0.005 ? 'txt-red' : '');
+            const sign = val > 0.005 ? '+' : '';
+            return `<div class="pf-tt-row"><span style="display:inline-flex;align-items:center;gap:6px;"><span class="pf-dot" style="background:${esc(s.color)}"></span>${esc(s.shortLabel)}:</span><strong class="${vCls}">${sign}${fmtPct(val)}</strong></div>`;
+          }).join('');
+          return `<div style="margin-bottom:4px;"><strong>${esc(ctx.xLabels[idx])}</strong></div>${rows}`;
+        }
         return '';
+      };
+      const updateRentCrosshair = (idx) => {
+        const ctx = pfState.rentChartCtx;
+        const line = el('pfRentCrosshair');
+        const dots = el('pfRentHoverDots');
+        if (!ctx || !line || !dots) return;
+        if (!Number.isInteger(idx) || idx < 0 || idx >= ctx.xLabels.length) {
+          line.setAttribute('visibility', 'hidden');
+          dots.innerHTML = '';
+          return;
+        }
+        const x = ctx.xAt(idx);
+        line.setAttribute('x1', x.toFixed(1));
+        line.setAttribute('x2', x.toFixed(1));
+        line.setAttribute('visibility', 'visible');
+        dots.innerHTML = ctx.seriesDefs.map(s => {
+          const y = ctx.yAt(Number(s.vals[idx] || 0));
+          return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.8" fill="#0f1626" stroke="${esc(s.color)}" stroke-width="2"/>`;
+        }).join('');
       };
       pfContent.addEventListener('mousemove', (e) => {
         const hit = e.target.closest('[data-tt-kind]');
         if (!hit) {
           tt.classList.add('hidden');
+          updateRentCrosshair(-1);
           return;
+        }
+        if (hit.dataset.ttKind === 'rent') {
+          updateRentCrosshair(Number(hit.dataset.ttPayload));
+        } else {
+          updateRentCrosshair(-1);
         }
         const html = formatTooltip(hit.dataset.ttKind, hit.dataset.ttPayload);
         if (!html) { tt.classList.add('hidden'); return; }
@@ -1196,7 +1587,10 @@
         tt.style.left = `${left}px`;
         tt.style.top = `${top}px`;
       });
-      pfContent.addEventListener('mouseleave', () => tt.classList.add('hidden'));
+      pfContent.addEventListener('mouseleave', () => {
+        tt.classList.add('hidden');
+        updateRentCrosshair(-1);
+      });
     }
 
     // Expand / Collapse all accordion groups

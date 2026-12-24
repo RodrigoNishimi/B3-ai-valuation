@@ -1384,6 +1384,245 @@ async def get_portfolio_price_history(
     return out
 
 
+BENCHMARK_META = [
+    {"key": "cdi", "label": "CDI", "color": "#fbbf24", "source": "BCB SGS 4391"},
+    {"key": "ipca", "label": "IPCA", "color": "#4ade80", "source": "BCB SGS 433"},
+    {"key": "ifix", "label": "IFIX", "color": "#22d3ee", "source": "Investidor10 / B3"},
+    {"key": "ibov", "label": "IBOV", "color": "#fb923c", "source": "Yahoo ^BVSP"},
+    {"key": "ivvb11", "label": "IVVB11", "color": "#c084fc", "source": "Yahoo IVVB11.SA"},
+]
+
+
+def _prev_month_ym(ym: str) -> str:
+    y, m = int(ym[:4]), int(ym[5:7])
+    m -= 1
+    if m == 0:
+        m = 12
+        y -= 1
+    return f"{y:04d}-{m:02d}"
+
+
+def _calendar_months_between(start_ym: str, end_ym: str) -> list[str]:
+    sy, sm = int(start_ym[:4]), int(start_ym[5:7])
+    ey, em = int(end_ym[:4]), int(end_ym[5:7])
+    out: list[str] = []
+    y, m = sy, sm
+    while (y, m) <= (ey, em):
+        out.append(f"{y:04d}-{m:02d}")
+        m += 1
+        if m > 12:
+            m = 1
+            y += 1
+    return out
+
+
+def _daily_closes_to_monthly_returns(daily_map: dict[str, float]) -> dict[str, float]:
+    if not daily_map:
+        return {}
+    month_last: dict[str, tuple[str, float]] = {}
+    for dt_s, val in daily_map.items():
+        if len(dt_s) < 7:
+            continue
+        try:
+            fv = float(val)
+        except (TypeError, ValueError):
+            continue
+        if fv <= 0 or math.isnan(fv):
+            continue
+        ym = dt_s[:7]
+        prev = month_last.get(ym)
+        if prev is None or dt_s > prev[0]:
+            month_last[ym] = (dt_s, fv)
+    ordered = sorted(month_last.keys())
+    out: dict[str, float] = {}
+    for idx in range(1, len(ordered)):
+        prev_ym = ordered[idx - 1]
+        cur_ym = ordered[idx]
+        p_val = month_last[prev_ym][1]
+        c_val = month_last[cur_ym][1]
+        if p_val > 0:
+            out[cur_ym] = round(((c_val / p_val) - 1.0) * 100.0, 4)
+    return out
+
+
+async def get_benchmarks_history(
+    root_dir: str | Path,
+    earliest_date: date | None = None,
+    force_refresh: bool = False,
+) -> dict[str, dict[str, Any]]:
+    cache_path = Path(root_dir) / "data" / "benchmarks_cache.json"
+    raw_cache = read_json_file(cache_path)
+    cache: dict[str, Any] = raw_cache if isinstance(raw_cache, dict) else {}
+    cached_items: dict[str, dict[str, Any]] = cache.get("items") if isinstance(cache.get("items"), dict) else {}
+    now = time.time()
+    ttl_sec = 12.0 * 3600.0
+
+    ref_today = date.today()
+    min_allowed = ref_today - timedelta(days=3600)
+    raw_start = (earliest_date - timedelta(days=45)) if earliest_date else (ref_today - timedelta(days=365 * 5))
+    start_dt = max(min_allowed, min(raw_start, ref_today - timedelta(days=365 * 5)))
+    needed_start_ym = start_dt.strftime("%Y-%m")
+
+    has_all = all(
+        isinstance(cached_items.get(m["key"]), dict)
+        and isinstance(cached_items[m["key"]].get("monthlyReturns"), dict)
+        and bool(cached_items[m["key"]]["monthlyReturns"])
+        for m in BENCHMARK_META
+    )
+    if (
+        not force_refresh
+        and has_all
+        and (now - float(cache.get("fetchedAt") or 0.0)) < ttl_sec
+        and str(cache.get("startYm") or "9999-99") <= needed_start_ym
+    ):
+        return {
+            m["key"]: {
+                "key": m["key"],
+                "label": m["label"],
+                "color": m["color"],
+                "source": str(cached_items[m["key"]].get("source") or m["source"]),
+                "monthlyReturns": dict(cached_items[m["key"]]["monthlyReturns"]),
+            }
+            for m in BENCHMARK_META
+        }
+
+    start_br = start_dt.strftime("%d/%m/%Y")
+    end_br = ref_today.strftime("%d/%m/%Y")
+    y_rng = "10y"
+
+    async def _fetch_bcb_monthly(client: httpx.AsyncClient, series_id: int) -> dict[str, float]:
+        url = (
+            f"https://api.bcb.gov.br/dados/serie/bcdata.sgs.{series_id}/dados"
+            f"?formato=json&dataInicial={start_br}&dataFinal={end_br}"
+        )
+        resp = await client.get(url, timeout=15.0)
+        resp.raise_for_status()
+        arr = resp.json()
+        out: dict[str, float] = {}
+        if isinstance(arr, list):
+            for item in arr:
+                dt_s = str(item.get("data") or "").strip()
+                if len(dt_s) != 10 or dt_s[2] != "/" or dt_s[5] != "/":
+                    continue
+                ym = f"{dt_s[6:10]}-{dt_s[3:5]}"
+                v = parse_pt_number(item.get("valor"))
+                if v is not None:
+                    out[ym] = round(float(v), 4)
+        return out
+
+    async def _fetch_yahoo_daily(client: httpx.AsyncClient, symbol: str) -> dict[str, float]:
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range={y_rng}"
+        resp = await client.get(url, timeout=15.0)
+        resp.raise_for_status()
+        res = resp.json()["chart"]["result"][0]
+        ts = res.get("timestamp") or []
+        closes = ((res.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
+        daily: dict[str, float] = {}
+        for t_val, c_val in zip(ts, closes):
+            if c_val is None:
+                continue
+            try:
+                fv = float(c_val)
+            except (TypeError, ValueError):
+                continue
+            if fv > 0 and not math.isnan(fv):
+                dt_s = datetime.fromtimestamp(int(t_val), tz=timezone.utc).strftime("%Y-%m-%d")
+                daily[dt_s] = round(fv, 4)
+        return daily
+
+    async def _fetch_ifix(client: httpx.AsyncClient) -> tuple[dict[str, float], str]:
+        try:
+            resp = await client.get(
+                "https://investidor10.com.br/api/indices/cotacoes/22/3650",
+                timeout=15.0,
+            )
+            if resp.status_code == 200:
+                rows = resp.json()
+                if isinstance(rows, list) and rows:
+                    daily: dict[str, float] = {}
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            continue
+                        dt_s = str(row.get("last_update") or "").strip().replace("\\/", "/")
+                        if len(dt_s) != 10 or dt_s[2] != "/" or dt_s[5] != "/":
+                            continue
+                        iso = f"{dt_s[6:10]}-{dt_s[3:5]}-{dt_s[0:2]}"
+                        pv = parse_pt_number(row.get("points"))
+                        if pv is not None and pv > 0:
+                            daily[iso] = round(float(pv), 4)
+                    monthly = _daily_closes_to_monthly_returns(daily)
+                    if monthly:
+                        return monthly, "Investidor10 / B3"
+        except Exception:
+            pass
+        # Fallback: XFIX11 ETF on Yahoo Finance
+        try:
+            daily_fb = await _fetch_yahoo_daily(client, "XFIX11.SA")
+            monthly_fb = _daily_closes_to_monthly_returns(daily_fb)
+            if monthly_fb:
+                return monthly_fb, "Yahoo XFIX11.SA (proxy)"
+        except Exception:
+            pass
+        return {}, "Investidor10 / B3"
+
+    fetched_map: dict[str, tuple[dict[str, float], str]] = {}
+    async with create_async_client(timeout=15.0) as client:
+        r_cdi, r_ipca, r_ifix, r_ibov, r_ivvb = await asyncio.gather(
+            _fetch_bcb_monthly(client, 4391),
+            _fetch_bcb_monthly(client, 433),
+            _fetch_ifix(client),
+            _fetch_yahoo_daily(client, "^BVSP"),
+            _fetch_yahoo_daily(client, "IVVB11.SA"),
+            return_exceptions=True,
+        )
+
+    if isinstance(r_cdi, dict) and r_cdi:
+        fetched_map["cdi"] = (r_cdi, "BCB SGS 4391")
+    if isinstance(r_ipca, dict) and r_ipca:
+        fetched_map["ipca"] = (r_ipca, "BCB SGS 433")
+    if isinstance(r_ifix, tuple) and r_ifix[0]:
+        fetched_map["ifix"] = r_ifix
+    if isinstance(r_ibov, dict) and r_ibov:
+        m_ibov = _daily_closes_to_monthly_returns(r_ibov)
+        if m_ibov:
+            fetched_map["ibov"] = (m_ibov, "Yahoo ^BVSP")
+    if isinstance(r_ivvb, dict) and r_ivvb:
+        m_ivvb = _daily_closes_to_monthly_returns(r_ivvb)
+        if m_ivvb:
+            fetched_map["ivvb11"] = (m_ivvb, "Yahoo IVVB11.SA")
+
+    merged_items: dict[str, dict[str, Any]] = {}
+    for m in BENCHMARK_META:
+        k = m["key"]
+        if k in fetched_map:
+            monthly_rets, src = fetched_map[k]
+            merged_items[k] = {"source": src, "monthlyReturns": monthly_rets}
+        elif isinstance(cached_items.get(k), dict) and isinstance(cached_items[k].get("monthlyReturns"), dict):
+            merged_items[k] = {
+                "source": str(cached_items[k].get("source") or m["source"]),
+                "monthlyReturns": dict(cached_items[k]["monthlyReturns"]),
+            }
+        else:
+            merged_items[k] = {"source": m["source"], "monthlyReturns": {}}
+
+    if fetched_map:
+        write_json_file(
+            cache_path,
+            {"fetchedAt": now, "startYm": needed_start_ym, "items": merged_items},
+        )
+
+    return {
+        m["key"]: {
+            "key": m["key"],
+            "label": m["label"],
+            "color": m["color"],
+            "source": merged_items[m["key"]]["source"],
+            "monthlyReturns": merged_items[m["key"]]["monthlyReturns"],
+        }
+        for m in BENCHMARK_META
+    }
+
+
 def compute_asset_twr(
     asset_txs: list[dict[str, Any]],
     asset_divs: list[dict[str, Any]],
@@ -2722,6 +2961,243 @@ def compute_portfolio_twr_series(
     }
 
 
+def compute_twr_monthly_breakdown(
+    transactions: list[dict[str, Any]],
+    dividends: list[dict[str, Any]],
+    price_history: dict[str, dict[str, float]] | None,
+    current_prices: dict[str, float],
+    as_of: date | None = None,
+) -> dict[str, Any]:
+    empty = {
+        "baseMonth": "",
+        "baseLabel": "",
+        "monthly": [],
+        "annual": [],
+        "summary": {
+            "totalPct": 0.0,
+            "twr12mPct": 0.0,
+            "lastMonthPct": 0.0,
+            "lastMonthLabel": "",
+            "startMonth": "",
+            "endMonth": "",
+        },
+    }
+    if not transactions:
+        return empty
+
+    ref_date = as_of or date.today()
+    today_str = ref_date.strftime("%Y-%m-%d")
+    hist = price_history or {}
+
+    ordered_txs = sorted(transactions, key=lambda x: (str(x.get("date") or ""), str(x.get("id") or "")))
+    tx_by_tk: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    earliest_dt: date | None = None
+    for t in ordered_txs:
+        tk = str(t.get("ticker") or "").strip().upper()
+        if tk:
+            tx_by_tk[tk].append(t)
+        ds = str(t.get("date") or "")[:10]
+        if ds:
+            dt_o = _parse_iso_date(ds)
+            if earliest_dt is None or dt_o < earliest_dt:
+                earliest_dt = dt_o
+
+    if earliest_dt is None:
+        return empty
+
+    anchors: dict[str, tuple[date, float, date, float]] = {}
+    for tk, tlist in tx_by_tk.items():
+        first_buy = next(
+            (t for t in tlist if str(t.get("operation") or "").lower() in ("compra", "aplicacao") and float(parse_pt_number(t.get("unitPrice")) or 0.0) > 0),
+            None,
+        )
+        if not first_buy:
+            continue
+        f_dt = _parse_iso_date(first_buy.get("date"))
+        f_p = float(parse_pt_number(first_buy.get("unitPrice")) or 0.0)
+        if tk in current_prices and current_prices[tk] > 0:
+            anchors[tk] = (f_dt, f_p, ref_date, float(current_prices[tk]))
+        else:
+            last_sale = next(
+                (t for t in reversed(tlist) if float(parse_pt_number(t.get("unitPrice")) or 0.0) > 0),
+                None,
+            )
+            if last_sale:
+                anchors[tk] = (f_dt, f_p, _parse_iso_date(last_sale.get("date")), float(parse_pt_number(last_sale.get("unitPrice")) or 0.0))
+
+    events: dict[str, dict[str, Any]] = defaultdict(lambda: {"txs": [], "div": 0.0})
+    for t in ordered_txs:
+        dt_s = str(t.get("date") or "")[:10]
+        if dt_s:
+            events[dt_s]["txs"].append(t)
+    for d in dividends:
+        dt_s = str(d.get("payDate") or "")[:10]
+        val = float(parse_pt_number(d.get("netValue")) or 0.0)
+        if dt_s and val > 0:
+            events[dt_s]["div"] += val
+
+    months = _calendar_months_between(earliest_dt.strftime("%Y-%m"), ref_date.strftime("%Y-%m"))
+    for ym in months:
+        me = _month_end_date(ym)
+        if earliest_dt <= me <= ref_date:
+            events[me.strftime("%Y-%m-%d")]
+    events[today_str]
+
+    qtys: dict[str, float] = defaultdict(float)
+    last_p: dict[str, float] = {}
+    quota_price = 1.0
+    quotas = 0.0
+    month_end_quota: dict[str, float] = {}
+    curve: list[tuple[str, float]] = []
+
+    for dt_s in sorted(events.keys()):
+        if dt_s > today_str:
+            break
+        ev = events[dt_s]
+        dt_obj = _parse_iso_date(dt_s)
+
+        traded_p: dict[str, float] = {}
+        for t in ev["txs"]:
+            tk = str(t.get("ticker") or "").strip().upper()
+            op = str(t.get("operation") or "").lower()
+            up = float(parse_pt_number(t.get("unitPrice")) or 0.0)
+            if tk and op in ("compra", "venda", "aplicacao", "resgate") and up > 0:
+                traded_p[tk] = up
+                last_p[tk] = up
+
+        eq = 0.0
+        for tk, q in qtys.items():
+            if q <= 1e-12:
+                continue
+            if dt_s == today_str and tk in current_prices and current_prices[tk] > 0:
+                p = float(current_prices[tk])
+            elif tk in traded_p:
+                p = traded_p[tk]
+            elif hist.get(tk):
+                p = _lookup_price_on_date(hist[tk], dt_s, last_p.get(tk, 0.0))
+            elif tk in anchors:
+                f_dt, f_p, e_dt, e_p = anchors[tk]
+                p = _interpolate_log_price(f_dt, f_p, e_dt, e_p, dt_obj)
+            else:
+                p = last_p.get(tk, 0.0)
+            if p > 0:
+                last_p[tk] = p
+                eq += q * p
+
+        div_val = float(ev["div"])
+        if quotas > 1e-12 and eq > 0:
+            quota_price = (eq + div_val) / quotas
+            if div_val > 0 and quota_price > 0:
+                quotas = max(0.0, eq / quota_price)
+
+        for t in ev["txs"]:
+            tk = str(t.get("ticker") or "").strip().upper()
+            if not tk:
+                continue
+            op = str(t.get("operation") or "compra").lower()
+            q = float(parse_pt_number(t.get("quantity")) or 0.0)
+            up = float(parse_pt_number(t.get("unitPrice")) or 0.0)
+            fees = float(parse_pt_number(t.get("fees")) or 0.0)
+            if op in ("compra", "aplicacao"):
+                cf = q * (up if up > 0 else last_p.get(tk, 0.0)) + fees
+                if quota_price > 0 and cf > 0:
+                    quotas += cf / quota_price
+                qtys[tk] += q
+            elif op in ("venda", "resgate"):
+                sell_q = min(qtys[tk], q)
+                cf = sell_q * (up if up > 0 else last_p.get(tk, 0.0)) - fees
+                qtys[tk] -= sell_q
+                if sum(v for v in qtys.values() if v > 1e-12) <= 1e-12:
+                    quotas = 0.0
+                elif quota_price > 0 and cf > 0:
+                    quotas = max(0.0, quotas - cf / quota_price)
+            elif op == "bonificacao":
+                qtys[tk] += q
+                if up > 0 and quota_price > 0:
+                    quotas += (q * up) / quota_price
+            elif op == "fracao":
+                qtys[tk] = max(0.0, qtys[tk] - q)
+            elif op in ("desdobramento", "grupamento") and q > 0:
+                qtys[tk] *= q
+
+        if quotas > 1e-12 or curve:
+            curve.append((dt_s, quota_price))
+        month_end_quota[dt_s[:7]] = quota_price
+
+    if not months or math.isnan(quota_price) or math.isinf(quota_price):
+        return empty
+
+    monthly: list[dict[str, Any]] = []
+    prev_q = 1.0
+    for ym in months:
+        q = float(month_end_quota.get(ym, prev_q))
+        m_ret = round(((q / prev_q) - 1.0) * 100.0, 2) if prev_q > 0 else 0.0
+        cum_ret = round((q - 1.0) * 100.0, 2)
+        monthly.append(
+            {
+                "month": ym,
+                "label": f"{ym[5:7]}/{ym[2:4]}",
+                "returnPct": m_ret,
+                "cumPct": cum_ret,
+                "quota": round(q, 8),
+            }
+        )
+        prev_q = q
+
+    # Group annual rows using exact high-precision quota ratios (zero rounding drift)
+    years_order = sorted({int(m["month"][:4]) for m in monthly})
+    by_year_months: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for m in monthly:
+        by_year_months[int(m["month"][:4])].append(m)
+
+    annual_asc: list[dict[str, Any]] = []
+    year_start_q = 1.0
+    for yr in years_order:
+        ym_list = by_year_months[yr]
+        m_dict: dict[str, float | None] = {f"{mm:02d}": None for mm in range(1, 13)}
+        for item in ym_list:
+            m_dict[item["month"][5:7]] = item["returnPct"]
+        end_q = float(month_end_quota.get(ym_list[-1]["month"], year_start_q))
+        annual_pct = round(((end_q / year_start_q) - 1.0) * 100.0, 2) if year_start_q > 0 else 0.0
+        acc_pct = round((end_q - 1.0) * 100.0, 2)
+        annual_asc.append(
+            {
+                "year": yr,
+                "months": m_dict,
+                "annualPct": annual_pct,
+                "accumulatedPct": acc_pct,
+            }
+        )
+        year_start_q = end_q
+
+    last_q = curve[-1][1] if curve else prev_q
+    total_pct = round((last_q - 1.0) * 100.0, 2)
+    cut_12m_str = (ref_date - timedelta(days=365)).strftime("%Y-%m-%d")
+    base_12m_q = curve[0][1] if curve else 1.0
+    for dt_s, qp in curve:
+        if dt_s <= cut_12m_str:
+            base_12m_q = qp
+        else:
+            break
+    twr_12m = round(((last_q / base_12m_q) - 1.0) * 100.0, 2) if base_12m_q > 0 else total_pct
+
+    base_ym = _prev_month_ym(months[0])
+    return {
+        "baseMonth": base_ym,
+        "baseLabel": f"{base_ym[5:7]}/{base_ym[2:4]}",
+        "monthly": monthly,
+        "annual": list(reversed(annual_asc)),
+        "summary": {
+            "totalPct": total_pct,
+            "twr12mPct": twr_12m,
+            "lastMonthPct": monthly[-1]["returnPct"],
+            "lastMonthLabel": monthly[-1]["label"],
+            "startMonth": months[0],
+            "endMonth": months[-1],
+        },
+    }
+
+
 def _build_evolution_by_group(
     transactions: list[dict[str, Any]],
     holdings: list[dict[str, Any]],
@@ -3083,7 +3559,7 @@ async def compute_portfolio_dashboard(
         if str(tx.get("assetClass") or "").lower() in ("acao", "fii", "bdr", "etf") and tx.get("ticker")
     }
 
-    macro_rates, quotes_map, tesouro_catalog, tesouro_history, price_history, fii_meta, upcoming_cat = await asyncio.gather(
+    macro_rates, quotes_map, tesouro_catalog, tesouro_history, price_history, fii_meta, upcoming_cat, benchmarks_history = await asyncio.gather(
         get_bcb_macro_rates(),
         fetch_live_quotes_for_tickers(root_dir, var_tickers, force_refresh=refresh_quotes, crypto_tickers=crypto_tickers) if var_tickers else asyncio.sleep(0, result={}),
         get_tesouro_direto_catalog(root_dir, force_refresh=refresh_quotes) if has_tesouro else asyncio.sleep(0, result={}),
@@ -3091,6 +3567,7 @@ async def compute_portfolio_dashboard(
         get_portfolio_price_history(root_dir, var_tickers, earliest_date=earliest_dt, force_refresh=refresh_quotes, crypto_tickers=crypto_tickers) if var_tickers else asyncio.sleep(0, result={}),
         get_fii_classification_map(root_dir, fii_tickers, force_refresh=refresh_quotes) if fii_tickers else asyncio.sleep(0, result={}),
         get_upcoming_dividends_catalog(root_dir, div_tickers_by_class, force_refresh=refresh_quotes) if div_tickers_by_class else asyncio.sleep(0, result={}),
+        get_benchmarks_history(root_dir, earliest_date=earliest_dt, force_refresh=refresh_quotes),
     )
 
     if tesouro_history:
@@ -3296,12 +3773,23 @@ async def compute_portfolio_dashboard(
     evo_by_group = _build_evolution_by_group(txs, holdings, price_history)
     monthly_divs_all = _build_monthly_dividends_all(divs)
     upcoming_divs = compute_upcoming_dividends(holdings, txs, divs, upcoming_cat)
+    profitability_by_group: dict[str, dict[str, Any]] = {
+        "all": compute_twr_monthly_breakdown(txs, divs, price_history, cur_prices_map),
+    }
+    for gk, g_txs in tx_groups.items():
+        profitability_by_group[gk] = compute_twr_monthly_breakdown(
+            g_txs, div_groups.get(gk, []), price_history, cur_prices_map
+        )
 
     return {
         "kpis": kpis,
         "macro": macro_rates,
         "holdings": holdings,
         "groupTwr": group_twr,
+        "profitability": {
+            "benchmarks": benchmarks_history,
+            "byGroup": profitability_by_group,
+        },
         "allocationByClass": alloc_class,
         "allocationByGroup": alloc_group,
         "allocationAssetsByGroup": alloc_assets_by_group,
