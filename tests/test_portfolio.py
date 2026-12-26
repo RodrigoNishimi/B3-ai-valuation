@@ -1408,6 +1408,24 @@ def test_active_portfolio_tickers_endpoint_and_lock(tmp_path: Path, monkeypatch:
     assert r_locked.json() == {"locked": True, "tickers": [], "stockTickers": []}
 
 
+def test_stock_holding_logo_fallback() -> None:
+    txs = [
+        {"id": "1", "date": "2026-01-10", "operation": "compra", "assetClass": "acao", "ticker": "PETR4", "quantity": 10, "unitPrice": 35.0},
+        {"id": "2", "date": "2026-01-10", "operation": "compra", "assetClass": "acao", "ticker": "ITUB4", "quantity": 10, "unitPrice": 32.0},
+        {"id": "3", "date": "2026-01-10", "operation": "compra", "assetClass": "fii", "ticker": "MXRF11", "quantity": 10, "unitPrice": 10.0},
+    ]
+    quotes = {
+        "PETR4": {"price": 40.0, "logo": "https://example.com/petr4.svg", "sector": "Petróleo"},
+        "ITUB4": {"price": 35.0, "logo": "", "sector": "Bancos"},
+        "MXRF11": {"price": 10.2, "logo": "", "sector": "Papel"},
+    }
+    holdings = compute_holdings_from_ledger(txs, [], quotes, {"selic": 13.75}, as_of=date(2026, 12, 22))
+    by_tk = {h["ticker"]: h for h in holdings}
+    assert by_tk["PETR4"]["logo"] == "https://example.com/petr4.svg"
+    assert by_tk["ITUB4"]["logo"] == "https://icons.brapi.dev/icons/ITUB4.svg"
+    assert by_tk["MXRF11"]["logo"] == ""
+
+
 
 
 

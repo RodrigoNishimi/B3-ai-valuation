@@ -775,6 +775,7 @@ body {
   object-fit: cover;
   background: #1e293b;
   border: 1px solid #334155;
+  flex-shrink: 0;
 }
 
 .ticker-fallback {
@@ -788,6 +789,17 @@ body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
+}
+
+.pf-stock-logo {
+  width: 28px;
+  height: 28px;
+  font-size: 10.5px;
+}
+
+.pf-ticker-meta {
+  min-width: 0;
 }
 
 .ticker-sym { font-weight: 700; color: #f8fafc; }

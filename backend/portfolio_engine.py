@@ -4,6 +4,7 @@ import asyncio
 from collections import defaultdict
 import hashlib
 import math
+import re
 import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -2101,6 +2102,10 @@ def compute_holdings_from_ledger(
                 "consensusCount": qa["consensusCount"],
             }
 
+        logo_url = str(q_info.get("logo") or "").strip()
+        if not logo_url and ac == "acao" and re.match(r"^[A-Z]{4}\d{1,2}$", tk):
+            logo_url = f"https://icons.brapi.dev/icons/{tk}.svg"
+
         holdings.append(
             {
                 "ticker": tk,
@@ -2108,7 +2113,7 @@ def compute_holdings_from_ledger(
                 "assetClass": ac,
                 "assetClassLabel": ASSET_CLASS_LABELS.get(ac, ac),
                 "sector": sector,
-                "logo": q_info.get("logo") or "",
+                "logo": logo_url,
                 "quantity": round(qty, 10),
                 "avgPrice": _round_asset_price(avg_price),
                 "currentPrice": _round_asset_price(cur_price),

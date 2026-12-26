@@ -916,10 +916,23 @@
       const twrCls = twr > 0.005 ? 'pos' : (twr < -0.005 ? 'neg' : 'flat');
       const twrArrow = twr > 0.005 ? '↗' : (twr < -0.005 ? '↘' : '→');
 
-      const ativoCell = `<td class="td-ticker" title="${esc(h.name || h.ticker)}">
-          <span class="ticker-sym">${esc(h.ticker)}</span>${valBadge}
-          <div class="ticker-name-sub">${esc(subLine)}</div>
-        </td>`;
+      const initials = String(h.ticker || '').slice(0, 2).toUpperCase();
+      const logoUrl = String(h.logo || '').trim() || `https://icons.brapi.dev/icons/${encodeURIComponent(String(h.ticker || '').toUpperCase())}.svg`;
+      const ativoCell = isStock
+        ? `<td class="td-ticker" title="${esc(h.name || h.ticker)}">
+            <div class="ticker-cell">
+              <img class="ticker-logo pf-stock-logo" src="${esc(logoUrl)}" alt="${esc(h.ticker)}" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='inline-flex';" />
+              <span class="ticker-fallback pf-stock-logo" style="display:none;">${esc(initials)}</span>
+              <div class="pf-ticker-meta">
+                <span class="ticker-sym">${esc(h.ticker)}</span>${valBadge}
+                <div class="ticker-name-sub">${esc(subLine)}</div>
+              </div>
+            </div>
+          </td>`
+        : `<td class="td-ticker" title="${esc(h.name || h.ticker)}">
+            <span class="ticker-sym">${esc(h.ticker)}</span>${valBadge}
+            <div class="ticker-name-sub">${esc(subLine)}</div>
+          </td>`;
       const varCell = `<td class="${capCls} pf-var-cell">
           <div class="pf-money">${sign}${fmtMoney(h.capitalGain)}</div>
           <div class="pf-var-pct">${sign}${fmtPct(h.capitalGainPct)}</div>
