@@ -357,6 +357,12 @@ body {
   border-radius: 999px;
 }
 
+.active-filters-count.has-filters {
+  color: #bae6fd;
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+}
+
 .filters-header-actions {
   display: flex;
   align-items: center;
@@ -883,6 +889,17 @@ td.col-dcf { background: var(--dcf-bg); font-weight: 600; }
   padding: 12px 16px;
   border-top: 1px solid var(--border);
   background: rgba(17, 24, 39, 0.55);
+}
+
+.table-footer-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+.table-row-hint {
+  font-size: 12px;
 }
 
 .pg-size-wrap {

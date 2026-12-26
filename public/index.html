@@ -64,10 +64,10 @@
         <div class="filters-header" id="filtersToggle">
           <div class="filters-title-wrap">
             <h2>Filtros avançados</h2>
-            <span class="active-filters-count" id="activeFiltersBadge">Filtros ativos</span>
+            <span class="active-filters-count" id="activeFiltersBadge">Sem filtros</span>
           </div>
           <div class="filters-header-actions">
-            <button id="btnResetDefaults" class="btn-link" type="button">Padrão</button>
+            <button id="btnResetDefaults" class="btn-link" type="button" title="Aplicar preset de filtros fundamentalistas (DY ≥ 6%, P/L 3–15, DL/EBITDA ≤ 5, ROE ≥ 10%, Liquidez ≥ 1M, Margem ≥ 10%)">Melhores</button>
             <button id="btnClearFilters" class="btn-link" type="button">Limpar tudo</button>
             <span id="filtersChevron" class="chevron">^</span>
           </div>
@@ -80,7 +80,7 @@
               <div class="filter-row">
                 <span class="filter-label">Dividend Yield</span>
                 <div class="filter-inputs-pair">
-                  <label>Mínimo: <input type="text" id="fDyMin" class="inp-sm" value="6,00%" /></label>
+                  <label>Mínimo: <input type="text" id="fDyMin" class="inp-sm" placeholder="" /></label>
                   <label>Máximo: <input type="text" id="fDyMax" class="inp-sm" placeholder="" /></label>
                 </div>
               </div>
@@ -88,8 +88,8 @@
               <div class="filter-row">
                 <span class="filter-label">P/L</span>
                 <div class="filter-inputs-pair">
-                  <label>Mínimo: <input type="text" id="fPlMin" class="inp-sm" value="3,00" /></label>
-                  <label>Máximo: <input type="text" id="fPlMax" class="inp-sm" value="15,00" /></label>
+                  <label>Mínimo: <input type="text" id="fPlMin" class="inp-sm" placeholder="" /></label>
+                  <label>Máximo: <input type="text" id="fPlMax" class="inp-sm" placeholder="" /></label>
                 </div>
               </div>
 
@@ -97,21 +97,21 @@
                 <span class="filter-label">DL/EBITDA</span>
                 <div class="filter-inputs-pair">
                   <label>Mínimo: <input type="text" id="fDlMin" class="inp-sm" placeholder="" /></label>
-                  <label>Máximo: <input type="text" id="fDlMax" class="inp-sm" value="5,00" /></label>
+                  <label>Máximo: <input type="text" id="fDlMax" class="inp-sm" placeholder="" /></label>
                 </div>
               </div>
 
               <div class="filter-row">
                 <span class="filter-label">ROE</span>
                 <div class="filter-inputs-single">
-                  <label>Mínimo: <input type="text" id="fRoeMin" class="inp-lg" value="10,00" /></label>
+                  <label>Mínimo: <input type="text" id="fRoeMin" class="inp-lg" placeholder="" /></label>
                 </div>
               </div>
 
               <div class="filter-row">
                 <span class="filter-label">Liquidez</span>
                 <div class="filter-inputs-single">
-                  <label>Mínimo: <input type="text" id="fLiqMin" class="inp-lg" value="1.000.000,00" /></label>
+                  <label>Mínimo: <input type="text" id="fLiqMin" class="inp-lg" placeholder="" /></label>
                 </div>
               </div>
             </div>
@@ -127,7 +127,7 @@
                   </label>
                 </div>
                 <div class="filter-inputs-single">
-                  <label>Mínimo: <input type="text" id="fMarginMin" class="inp-lg" value="10,00" /></label>
+                  <label>Mínimo: <input type="text" id="fMarginMin" class="inp-lg" placeholder="" /></label>
                 </div>
               </div>
 
@@ -198,10 +198,7 @@
                 <button type="button" id="tableTickerSearchClear" class="search-clear hidden" title="Limpar pesquisa">✕</button>
               </div>
             </div>
-            <div class="table-info">
-              Exibindo <strong id="shownCount">0</strong> de <strong id="filteredCount">0</strong> ações
-              <span class="muted-note">• Clique na linha para mais detalhes</span>
-            </div>
+            <span class="muted-note table-row-hint">Clique na linha para mais detalhes</span>
           </div>
           <div class="sort-controls">
             <label>Ordenar por:
@@ -258,15 +255,20 @@
         </div>
 
         <div class="table-footer" id="rankingPagination">
-          <label class="pg-size-wrap">
-            <span>Por página:</span>
-            <select id="pageSizeSelect" class="select-sm">
-              <option value="15">15</option>
-              <option value="20" selected>20</option>
-              <option value="50">50</option>
-              <option value="100">100</option>
-            </select>
-          </label>
+          <div class="table-footer-left">
+            <div class="table-info">
+              Exibindo <strong id="shownCount">0</strong> de <strong id="filteredCount">0</strong> ações
+            </div>
+            <label class="pg-size-wrap">
+              <span>Por página:</span>
+              <select id="pageSizeSelect" class="select-sm">
+                <option value="15">15</option>
+                <option value="20" selected>20</option>
+                <option value="50">50</option>
+                <option value="100">100</option>
+              </select>
+            </label>
+          </div>
           <div id="paginationControls" class="pagination-controls"></div>
         </div>
       </section>

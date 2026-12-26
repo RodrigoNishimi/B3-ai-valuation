@@ -365,6 +365,14 @@ def test_fastapi_endpoints() -> None:
     assert 'id="pfTabImport"' not in home.text
     assert 'id="pfBtnGoImport"' not in home.text
     assert "Minha Carteira Consolidada" not in home.text
+    assert ">Melhores</button>" in home.text
+    assert ">Padrão</button>" not in home.text
+    for fid in ("fDyMin", "fDyMax", "fPlMin", "fPlMax", "fDlMin", "fDlMax", "fRoeMin", "fLiqMin", "fMarginMin"):
+        assert f'id="{fid}"' in home.text
+        marker = f'id="{fid}"'
+        tag = home.text[home.text.index(marker) : home.text.index("/>", home.text.index(marker))]
+        assert 'value="' not in tag, f"Filter input {fid} should default to empty"
+    assert home.text.index('id="shownCount"') > home.text.index('id="rankingPagination"')
 
     core = client.get("/valuation_core.js")
     assert core.status_code == 200 and "buildWebAiRankingPrompt" in core.text

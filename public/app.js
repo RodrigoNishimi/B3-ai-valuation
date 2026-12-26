@@ -147,9 +147,25 @@ function syncSearchInputs(val) {
   if (clearBtn) clearBtn.classList.toggle('hidden', !hasTxt);
 }
 
+function updateActiveFiltersBadge(f) {
+  const badge = document.getElementById('activeFiltersBadge');
+  if (!badge) return;
+  let count = 0;
+  ['dyMin', 'dyMax', 'plMin', 'plMax', 'dlMin', 'dlMax', 'roeMin', 'liqMin', 'marginMin'].forEach(k => {
+    if (f[k] !== null && f[k] !== undefined) count += 1;
+  });
+  if (state.selectedSegments.size > 0) count += 1;
+  Object.values(state.quickFilters).forEach(active => {
+    if (active) count += 1;
+  });
+  badge.textContent = count === 0 ? 'Sem filtros' : (count === 1 ? '1 filtro ativo' : `${count} filtros ativos`);
+  badge.classList.toggle('has-filters', count > 0);
+}
+
 function applyFiltersAndRender() {
   const params = getValuationParams();
   const f = getFilterValues();
+  updateActiveFiltersBadge(f);
   const favSet = new Set(state.userState.favorites || []);
   const portSet = state.realPortfolioTickers;
 
@@ -1407,6 +1423,7 @@ function bindEvents() {
     document.getElementById('pDcfGrowth').value = '6,00';
     document.getElementById('pDcfDiscount').value = '14,50';
     state.selectedSegments.clear();
+    state.page = 1;
     populateSegmentsDropdown();
     applyFiltersAndRender();
   });
