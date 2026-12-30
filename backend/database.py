@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, create_engine, event
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy.pool import NullPool
@@ -30,6 +30,9 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    google_sub: Mapped[str | None] = mapped_column(String(128), unique=True, index=True, nullable=True)
+    avatar_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    auth_provider: Mapped[str] = mapped_column(String(20), nullable=False, default="local")
     token_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
 
@@ -100,6 +103,28 @@ def get_storage_backend_label(root_dir: str | Path) -> str:
     return "PostgreSQL (Nuvem)" if is_postgres_url(url) else "SQLite Local"
 
 
+def _ensure_user_oauth_columns(engine: Engine) -> None:
+    """Idempotently add Google OAuth columns to existing users tables (SQLite and Postgres)."""
+    insp = inspect(engine)
+    if "users" not in insp.get_table_names():
+        return
+    existing = {c["name"] for c in insp.get_columns("users")}
+    stmts: list[str] = []
+    if "google_sub" not in existing:
+        stmts.append("ALTER TABLE users ADD COLUMN google_sub VARCHAR(128)")
+    if "avatar_url" not in existing:
+        stmts.append("ALTER TABLE users ADD COLUMN avatar_url VARCHAR(512)")
+    if "auth_provider" not in existing:
+        stmts.append("ALTER TABLE users ADD COLUMN auth_provider VARCHAR(20) NOT NULL DEFAULT 'local'")
+    if not stmts:
+        return
+    with engine.begin() as conn:
+        for sql in stmts:
+            conn.execute(text(sql))
+        if "google_sub" not in existing:
+            conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_google_sub ON users (google_sub)"))
+
+
 def get_engine(root_dir: str | Path) -> Engine:
     db_url = get_database_url(root_dir)
     with _ENGINES_LOCK:
@@ -128,6 +153,7 @@ def get_engine(root_dir: str | Path) -> Engine:
             engine = create_engine(db_url, **kwargs)
 
         Base.metadata.create_all(engine)
+        _ensure_user_oauth_columns(engine)
         _ENGINES[db_url] = engine
         _SESSIONMAKERS[db_url] = sessionmaker(bind=engine, expire_on_commit=False, future=True)
         return engine

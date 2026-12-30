@@ -374,6 +374,7 @@ def test_fastapi_endpoints() -> None:
         assert 'value="' not in tag, f"Filter input {fid} should default to empty"
     assert home.text.index('id="shownCount"') > home.text.index('id="rankingPagination"')
     assert 'id="authGateCard"' in home.text
+    assert 'id="btnAuthGoogle"' in home.text
     assert 'src="/auth.js"' in home.text
     auth_js = client.get("/auth.js")
     assert auth_js.status_code == 200 and "ValuationAuth" in auth_js.text

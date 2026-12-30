@@ -6,12 +6,15 @@ import hmac
 import json
 import os
 import re
+import secrets
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
+import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Request, Response
 from sqlalchemy import func, select
@@ -37,7 +40,13 @@ from backend.vault import (
 )
 
 SESSION_COOKIE_NAME = "b3_session"
+OAUTH_STATE_COOKIE_NAME = "b3_oauth_state"
+OAUTH_ONLY_PW_MARKER = "!oauth_only"
 SESSION_TTL_SECONDS = 14 * 86400
+OAUTH_STATE_TTL_SECONDS = 600
+GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
 PASSWORD_HASH_ITERATIONS = 600_000
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _USER_UNLOCKED_KEYS: dict[tuple[str, str], bytes] = {}
@@ -68,10 +77,15 @@ def _derive_server_user_key(root_dir: str | Path, user_id: str, salt: bytes, pur
 
 def _serialize_user(user: User) -> dict[str, Any]:
     created_iso = user.created_at.isoformat() if user.created_at else None
+    has_pw = bool(user.password_hash and user.password_hash != OAUTH_ONLY_PW_MARKER)
     return {
         "id": user.id,
         "email": user.email,
         "name": user.name,
+        "avatarUrl": user.avatar_url or "",
+        "hasGoogle": bool(user.google_sub),
+        "hasPassword": has_pw,
+        "authProvider": user.auth_provider or "local",
         "tokenVersion": int(user.token_version or 1),
         "createdAt": created_iso,
     }
@@ -89,6 +103,8 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
+    if not password or not stored_hash or stored_hash == OAUTH_ONLY_PW_MARKER:
+        return False
     try:
         algo, iters_s, salt_s, hash_s = str(stored_hash or "").split("$", 3)
         if algo != "pbkdf2_sha256":
@@ -168,6 +184,129 @@ def set_session_cookie(response: Response, request: Request, root_dir: str | Pat
 
 def clear_session_cookie(response: Response) -> None:
     response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+
+
+# ===== Google OAuth 2.0 Helpers =====
+def get_google_oauth_config() -> dict[str, Any]:
+    cid = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    csec = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+    return {
+        "enabled": bool(cid and csec),
+        "clientId": cid,
+        "clientSecret": csec,
+    }
+
+
+def build_public_base_url(request: Request) -> str:
+    env_base = os.getenv("APP_BASE_URL", "").strip().rstrip("/")
+    if env_base:
+        return env_base
+    xf_proto = str(request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    scheme = xf_proto or str(request.url.scheme or "http").lower()
+    xf_host = str(request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+    host = xf_host or str(request.headers.get("host") or request.url.netloc).strip()
+    return f"{scheme}://{host}"
+
+
+def create_oauth_state(root_dir: str | Path, import_local: bool = False) -> str:
+    payload = {
+        "nonce": secrets.token_urlsafe(16),
+        "imp": 1 if import_local else 0,
+        "exp": int(time.time()) + OAUTH_STATE_TTL_SECONDS,
+    }
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    body = _b64url_encode(raw)
+    sig = hmac.new(get_app_secret(root_dir), b"oauth:" + body.encode("ascii"), hashlib.sha256).digest()
+    return f"{body}.{_b64url_encode(sig)}"
+
+
+def verify_oauth_state(root_dir: str | Path, state_token: str) -> dict[str, Any] | None:
+    if not state_token or "." not in state_token:
+        return None
+    try:
+        body, sig_b64 = state_token.split(".", 1)
+        expected = hmac.new(get_app_secret(root_dir), b"oauth:" + body.encode("ascii"), hashlib.sha256).digest()
+        provided = _b64url_decode(sig_b64)
+        if not hmac.compare_digest(expected, provided):
+            return None
+        payload = json.loads(_b64url_decode(body).decode("utf-8"))
+        if not isinstance(payload, dict):
+            return None
+        if int(payload.get("exp") or 0) <= int(time.time()):
+            return None
+        if not payload.get("nonce"):
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+def set_oauth_state_cookie(response: Response, request: Request, state_token: str) -> None:
+    response.set_cookie(
+        key=OAUTH_STATE_COOKIE_NAME,
+        value=state_token,
+        max_age=OAUTH_STATE_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        path="/",
+        secure=_is_https_request(request),
+    )
+
+
+def clear_oauth_state_cookie(response: Response) -> None:
+    response.delete_cookie(key=OAUTH_STATE_COOKIE_NAME, path="/")
+
+
+def build_google_authorize_url(client_id: str, redirect_uri: str, state: str) -> str:
+    params = {
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": "openid email profile",
+        "state": state,
+        "prompt": "select_account",
+    }
+    return f"{GOOGLE_AUTHORIZE_URL}?{urlencode(params)}"
+
+
+async def exchange_google_code_for_userinfo(code: str, redirect_uri: str) -> dict[str, Any]:
+    cfg = get_google_oauth_config()
+    if not cfg["enabled"]:
+        raise ValueError("Google OAuth não configurado.")
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        tok_resp = await client.post(
+            GOOGLE_TOKEN_URL,
+            data={
+                "code": code,
+                "client_id": cfg["clientId"],
+                "client_secret": cfg["clientSecret"],
+                "redirect_uri": redirect_uri,
+                "grant_type": "authorization_code",
+            },
+        )
+        if tok_resp.status_code != 200:
+            raise ValueError(f"Falha ao obter token do Google (HTTP {tok_resp.status_code}).")
+        tok_data = tok_resp.json()
+        access_token = str(tok_data.get("access_token") or "").strip()
+        if not access_token:
+            raise ValueError("Token de acesso do Google ausente.")
+
+        ui_resp = await client.get(
+            GOOGLE_USERINFO_URL,
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        if ui_resp.status_code != 200:
+            raise ValueError(f"Falha ao obter perfil do Google (HTTP {ui_resp.status_code}).")
+        info = ui_resp.json()
+
+    sub = str(info.get("sub") or "").strip()
+    email = str(info.get("email") or "").strip().lower()
+    email_verified = info.get("email_verified")
+    if not sub or not email or email_verified is not True:
+        raise ValueError("Conta Google sem e-mail verificado.")
+    name = str(info.get("name") or email.split("@")[0]).strip()[:120]
+    picture = str(info.get("picture") or "").strip()[:512]
+    return {"sub": sub, "email": email, "name": name, "picture": picture}
 
 
 # ===== Legacy Local Vault Detection & User Count =====
@@ -350,12 +489,140 @@ def change_user_password(root_dir: str | Path, user_id: str, current_password: s
         user = session.get(User, user_id)
         if user is None:
             raise ValueError("Usuário não encontrado.")
-        if not verify_password(str(current_password or ""), user.password_hash):
+        has_local_pw = bool(user.password_hash and user.password_hash != OAUTH_ONLY_PW_MARKER)
+        if has_local_pw and not verify_password(str(current_password or ""), user.password_hash):
             raise ValueError("Senha atual incorreta.")
         user.password_hash = hash_password(new_pw)
+        if user.google_sub:
+            user.auth_provider = "both"
         user.token_version = int(user.token_version or 1) + 1
         session.commit()
         return _serialize_user(user)
+
+
+def login_or_register_google_user(
+    root_dir: str | Path,
+    sub: str,
+    email: str,
+    name: str,
+    picture: str = "",
+    import_local_data: bool = False,
+    legacy_root_dir: str | Path | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    clean_sub = str(sub or "").strip()
+    clean_email = str(email or "").strip().lower()
+    clean_name = str(name or "").strip()[:120] or clean_email.split("@")[0]
+    clean_pic = str(picture or "").strip()[:512]
+    if not clean_sub or not _EMAIL_RE.match(clean_email):
+        raise ValueError("Dados da conta Google inválidos.")
+
+    # Check if user already exists (by google_sub first, then verified email)
+    with get_session(root_dir) as session:
+        by_sub = session.scalar(select(User).where(User.google_sub == clean_sub))
+        if by_sub is not None:
+            if clean_pic and by_sub.avatar_url != clean_pic:
+                by_sub.avatar_url = clean_pic
+            if not by_sub.name and clean_name:
+                by_sub.name = clean_name
+            session.commit()
+            return _serialize_user(by_sub), {"created": False, "linked": False, "legacyImported": False, "legacyNote": ""}
+
+        by_email = session.scalar(select(User).where(User.email == clean_email))
+        if by_email is not None:
+            by_email.google_sub = clean_sub
+            if clean_pic:
+                by_email.avatar_url = clean_pic
+            has_pw = bool(by_email.password_hash and by_email.password_hash != OAUTH_ONLY_PW_MARKER)
+            by_email.auth_provider = "both" if has_pw else "google"
+            session.commit()
+            return _serialize_user(by_email), {"created": False, "linked": True, "legacyImported": False, "legacyNote": ""}
+
+    # New Google user: optionally import legacy local vault if first account
+    user_id = str(uuid.uuid4())
+    legacy_imported = False
+    legacy_note = ""
+    initial_portfolio = default_vault_data()
+    initial_state = _empty_user_state()
+    initial_config = get_default_config()
+
+    check_legacy = has_legacy_local_vault(root_dir, legacy_root_dir=legacy_root_dir)
+    if import_local_data and check_legacy:
+        src_root = Path(legacy_root_dir) if legacy_root_dir is not None else Path(root_dir)
+        try:
+            initial_portfolio = _normalize_vault_data(read_vault(src_root))
+            legacy_imported = True
+        except VaultLockedError:
+            legacy_note = "Cofre local legado estava bloqueado por senha e não foi importado automaticamente."
+        except Exception:
+            legacy_note = "Não foi possível ler o cofre local legado; conta criada com carteira vazia."
+
+        legacy_state_path = src_root / "data" / "user_state.json"
+        if legacy_state_path.exists():
+            ls = read_json_file(legacy_state_path)
+            if isinstance(ls, dict):
+                initial_state = {
+                    "favorites": ls.get("favorites") if isinstance(ls.get("favorites"), list) else [],
+                    "portfolio": ls.get("portfolio") if isinstance(ls.get("portfolio"), list) else [],
+                    "projections": ls.get("projections") if isinstance(ls.get("projections"), dict) else {},
+                    "presets": ls.get("presets") if isinstance(ls.get("presets"), dict) else {},
+                }
+
+        legacy_cfg_path = src_root / "data" / "config.json"
+        if legacy_cfg_path.exists():
+            lc = read_json_file(legacy_cfg_path)
+            if isinstance(lc, dict):
+                merged = get_default_config()
+                for k, v in lc.items():
+                    if v is not None:
+                        merged[k] = v
+                initial_config = merged
+
+    with get_session(root_dir) as session:
+        user = User(
+            id=user_id,
+            email=clean_email,
+            name=clean_name,
+            password_hash=OAUTH_ONLY_PW_MARKER,
+            google_sub=clean_sub,
+            avatar_url=clean_pic or None,
+            auth_provider="google",
+            token_version=1,
+            created_at=_utcnow(),
+        )
+        session.add(user)
+        session.flush()
+
+        p_salt = os.urandom(16)
+        p_key = _derive_server_user_key(root_dir, user_id, p_salt, purpose="vault")
+        p_token = Fernet(p_key).encrypt(
+            json.dumps(_normalize_vault_data(initial_portfolio), ensure_ascii=False).encode("utf-8")
+        ).decode("utf-8")
+        session.add(
+            UserPortfolio(
+                user_id=user_id,
+                vault_mode="server",
+                vault_salt=base64.b64encode(p_salt).decode("ascii"),
+                encrypted_payload=p_token,
+                updated_at=_utcnow(),
+            )
+        )
+        session.add(
+            UserState(
+                user_id=user_id,
+                state_json=json.dumps(initial_state, ensure_ascii=False),
+                updated_at=_utcnow(),
+            )
+        )
+        cfg_to_store = _prepare_config_for_storage(root_dir, user_id, initial_config)
+        session.add(
+            UserConfig(
+                user_id=user_id,
+                config_json=json.dumps(cfg_to_store, ensure_ascii=False),
+                updated_at=_utcnow(),
+            )
+        )
+        session.commit()
+        return _serialize_user(user), {"created": True, "linked": False, "legacyImported": legacy_imported, "legacyNote": legacy_note}
 
 
 # ===== Per-User Encrypted Portfolio Vault =====

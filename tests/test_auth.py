@@ -277,3 +277,164 @@ def test_vercel_api_index_rewrite_middleware(tmp_path: Path, monkeypatch: pytest
     assert h_hdr.json()["ok"] is True
 
     dispose_all_engines()
+
+
+def test_legacy_sqlite_migration_adds_oauth_columns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+    from sqlalchemy import inspect
+    from backend.database import get_engine
+
+    dispose_all_engines()
+    db_dir = tmp_path / "data"
+    db_dir.mkdir(parents=True, exist_ok=True)
+    db_path = db_dir / "b3_valuation.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE users (
+            id VARCHAR(36) PRIMARY KEY,
+            email VARCHAR(255) NOT NULL UNIQUE,
+            name VARCHAR(120) NOT NULL,
+            password_hash VARCHAR(255) NOT NULL,
+            token_version INTEGER NOT NULL DEFAULT 1,
+            created_at DATETIME NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO users (id, email, name, password_hash, token_version, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ("u1", "old@exemplo.com", "Old User", "pbkdf2_sha256$1$aa$bb", 1, "2026-12-01T00:00:00+00:00"),
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setenv("B3_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    eng = get_engine(tmp_path)
+    cols = {c["name"] for c in inspect(eng).get_columns("users")}
+    assert {"google_sub", "avatar_url", "auth_provider"}.issubset(cols)
+    # Re-running migration must be idempotent
+    from backend.database import _ensure_user_oauth_columns
+    _ensure_user_oauth_columns(eng)
+    dispose_all_engines()
+
+
+def test_google_oauth_flow_account_linking_and_vercel_rewrite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+    from urllib.parse import parse_qs, urlparse
+    from backend.auth import OAUTH_STATE_COOKIE_NAME
+
+    dispose_all_engines()
+    monkeypatch.setenv("B3_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("APP_SECRET_KEY", "test-google-oauth-secret-12345")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("VERCEL", raising=False)
+    monkeypatch.delenv("GOOGLE_CLIENT_ID", raising=False)
+    monkeypatch.delenv("GOOGLE_CLIENT_SECRET", raising=False)
+
+    client = TestClient(app_mod.app)
+    assert client.get("/api/auth/me").json()["googleAuthEnabled"] is False
+    r_disabled = client.get("/api/auth/google/start", follow_redirects=False)
+    assert r_disabled.status_code == 302
+    assert r_disabled.headers["location"] == "/?auth_error=google_not_configured"
+
+    # Enable Google OAuth
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "test-client-id.apps.googleusercontent.com")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "test-client-secret")
+    assert client.get("/api/auth/me").json()["googleAuthEnabled"] is True
+
+    # 1) Start flow and extract state token
+    r_start = client.get("/api/auth/google/start", follow_redirects=False)
+    assert r_start.status_code == 302
+    auth_loc = r_start.headers["location"]
+    assert auth_loc.startswith("https://accounts.google.com/o/oauth2/v2/auth?")
+    parsed = parse_qs(urlparse(auth_loc).query)
+    state_tok = parsed["state"][0]
+    assert client.cookies.get(OAUTH_STATE_COOKIE_NAME) == state_tok
+
+    # 2) CSRF mismatch rejected
+    r_csrf = client.get("/api/auth/google/callback?code=abc&state=tampered", follow_redirects=False)
+    assert r_csrf.status_code == 302
+    assert r_csrf.headers["location"] == "/?auth_error=google_state"
+
+    # 3) Cancelled by user
+    r_cancel = client.get("/api/auth/google/callback?error=access_denied", follow_redirects=False)
+    assert r_cancel.status_code == 302
+    assert r_cancel.headers["location"] == "/?auth_error=google_cancelled"
+
+    # 4) Successful Google signup via Vercel rewrite
+    mock_google = AsyncMock(
+        return_value={
+            "sub": "google-sub-111",
+            "email": "maria@gmail.com",
+            "name": "Maria Google",
+            "picture": "https://lh3.googleusercontent.com/avatar.png",
+        }
+    )
+    monkeypatch.setattr(app_mod, "exchange_google_code_for_userinfo", mock_google)
+
+    r_start2 = client.get("/api/index.py?__vpath=auth/google/start", follow_redirects=False)
+    assert r_start2.status_code == 302
+    state_tok2 = parse_qs(urlparse(r_start2.headers["location"]).query)["state"][0]
+
+    r_cb = client.get(
+        f"/api/index.py?__vpath=auth/google/callback&code=goodcode&state={state_tok2}",
+        follow_redirects=False,
+    )
+    assert r_cb.status_code == 302
+    assert r_cb.headers["location"] == "/?auth=google_ok"
+
+    me = client.get("/api/auth/me").json()
+    assert me["authenticated"] is True
+    assert me["user"]["email"] == "maria@gmail.com"
+    assert me["user"]["hasGoogle"] is True
+    assert me["user"]["hasPassword"] is False
+    assert me["user"]["avatarUrl"] == "https://lh3.googleusercontent.com/avatar.png"
+
+    # Passwordless Google user cannot log in with empty password
+    assert client.post("/api/auth/login", json={"email": "maria@gmail.com", "password": ""}).status_code == 401
+    assert client.post("/api/auth/login", json={"email": "maria@gmail.com", "password": "!oauth_only"}).status_code == 401
+
+    # Passwordless Google user can set a local password without currentPassword
+    r_setpw = client.post("/api/auth/password", json={"currentPassword": "", "newPassword": "NovaSenhaLocal1"})
+    assert r_setpw.status_code == 200
+    assert r_setpw.json()["user"]["hasPassword"] is True
+    assert r_setpw.json()["user"]["authProvider"] == "both"
+
+    # 5) Linking existing email+password account when logging in with Google
+    client_local = TestClient(app_mod.app)
+    r_loc = client_local.post(
+        "/api/auth/register",
+        json={"name": "Carlos Local", "email": "carlos@gmail.com", "password": "CarlosPassword1"},
+    )
+    assert r_loc.status_code == 200
+    assert client_local.post(
+        "/api/portfolio/transactions",
+        json={"assetClass": "acao", "operation": "compra", "ticker": "VALE3", "date": "2026-03-01", "quantity": 7, "unitPrice": 60.0},
+    ).status_code == 200
+    client_local.post("/api/auth/logout")
+
+    monkeypatch.setattr(
+        app_mod,
+        "exchange_google_code_for_userinfo",
+        AsyncMock(
+            return_value={
+                "sub": "google-sub-222",
+                "email": "carlos@gmail.com",
+                "name": "Carlos Google",
+                "picture": "https://lh3.googleusercontent.com/carlos.png",
+            }
+        ),
+    )
+    r_s3 = client_local.get("/api/auth/google/start", follow_redirects=False)
+    st3 = parse_qs(urlparse(r_s3.headers["location"]).query)["state"][0]
+    r_cb3 = client_local.get(f"/api/auth/google/callback?code=c3&state={st3}", follow_redirects=False)
+    assert r_cb3.status_code == 302 and r_cb3.headers["location"] == "/?auth=google_ok"
+
+    me_c = client_local.get("/api/auth/me").json()
+    assert me_c["user"]["hasGoogle"] is True
+    assert me_c["user"]["hasPassword"] is True
+    assert me_c["user"]["authProvider"] == "both"
+    assert client_local.get("/api/portfolio/tickers").json()["stockTickers"] == ["VALE3"]
+
+    dispose_all_engines()

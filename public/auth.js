@@ -8,6 +8,7 @@
     hasLegacyLocalVault: false,
     userCount: 0,
     storageBackend: 'SQLite Local',
+    googleAuthEnabled: false,
     loaded: false
   };
 
@@ -73,13 +74,32 @@
     });
 
     if (authed && u) {
-      if (el('userAvatar')) el('userAvatar').textContent = initials(u.name);
+      const avEl = el('userAvatar');
+      if (avEl) {
+        if (u.avatarUrl) {
+          const safeSrc = String(u.avatarUrl).replace(/"/g, '&quot;');
+          avEl.innerHTML = `<img class="user-avatar-img" src="${safeSrc}" alt="" referrerpolicy="no-referrer" />`;
+          const img = avEl.querySelector('img');
+          if (img) {
+            img.addEventListener('error', () => { avEl.textContent = initials(u.name); }, { once: true });
+          }
+        } else {
+          avEl.textContent = initials(u.name);
+        }
+      }
       if (el('userShortName')) el('userShortName').textContent = shortName(u.name);
       if (el('userMenuFullName')) el('userMenuFullName').textContent = u.name;
       if (el('userMenuEmail')) el('userMenuEmail').textContent = u.email;
       if (el('cfgAccName')) el('cfgAccName').value = u.name;
       if (el('cfgAccEmail')) el('cfgAccEmail').textContent = u.email;
       if (el('cfgAccStorage')) el('cfgAccStorage').textContent = authState.storageBackend || 'SQLite Local';
+      const gBadge = el('cfgAccGoogleBadge');
+      if (gBadge) gBadge.classList.toggle('hidden', !u.hasGoogle);
+      const curPwInp = el('cfgAccCurPw');
+      const savePwBtn = el('btnSaveAccPassword');
+      const hasPw = u.hasPassword !== false;
+      if (curPwInp) curPwInp.classList.toggle('hidden', !hasPw);
+      if (savePwBtn) savePwBtn.textContent = hasPw ? 'Alterar Senha da Conta' : 'Definir Senha Local';
     }
 
     const gate = el('authGateCard');
@@ -122,6 +142,7 @@
         authState.hasLegacyLocalVault = Boolean(data.hasLegacyLocalVault);
         authState.userCount = Number(data.userCount || 0);
         authState.storageBackend = data.storageBackend || 'SQLite Local';
+        authState.googleAuthEnabled = Boolean(data.googleAuthEnabled);
       }
     } catch {
       authState.authenticated = false;
@@ -149,6 +170,20 @@
     document.querySelectorAll('.auth-tab').forEach(btn => {
       btn.addEventListener('click', () => switchAuthTab(btn.dataset.authTab));
     });
+
+    const googleBtn = el('btnAuthGoogle');
+    if (googleBtn) {
+      googleBtn.addEventListener('click', () => {
+        if (!authState.googleAuthEnabled) {
+          setStatus('Login com Google ainda não configurado neste ambiente. Configure GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET nas variáveis de ambiente.');
+          return;
+        }
+        const impBox = el('authImportLegacy');
+        const impWrap = el('authLegacyImportWrap');
+        const imp = Boolean(impWrap && !impWrap.classList.contains('hidden') && impBox && impBox.checked);
+        window.location.href = `/api/auth/google/start${imp ? '?import_local=1' : ''}`;
+      });
+    }
 
     const openAuthBtn = el('btnOpenAuth');
     if (openAuthBtn) openAuthBtn.addEventListener('click', () => goToAuth('login'));
@@ -366,8 +401,36 @@
     }
   }
 
+  function handleOAuthReturnParams() {
+    try {
+      const qs = new URLSearchParams(window.location.search);
+      const ok = qs.get('auth');
+      const err = qs.get('auth_error');
+      const leg = qs.get('legacy_imported');
+      if (!ok && !err) return;
+      if (ok === 'google_ok') {
+        const msg = leg === '1'
+          ? 'Login com Google concluído! Sua carteira local foi importada.'
+          : 'Login com Google concluído com sucesso!';
+        setTimeout(() => toast(msg), 250);
+      } else if (err) {
+        const map = {
+          google_not_configured: 'Login com Google ainda não configurado neste ambiente. Configure GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET.',
+          google_cancelled: 'Login com Google cancelado.',
+          google_state: 'Sessão de autenticação Google expirada ou inválida. Tente novamente.',
+          google_failed: 'Não foi possível concluir o login com Google. Tente novamente em instantes.'
+        };
+        setStatus(map[err] || 'Falha ao autenticar com Google.');
+      }
+      window.history.replaceState({}, '', window.location.pathname);
+    } catch {}
+  }
+
   bindAuthEvents();
-  const readyPromise = refreshSession();
+  const readyPromise = refreshSession().then((snap) => {
+    handleOAuthReturnParams();
+    return snap;
+  });
 
   window.ValuationAuth = {
     ready: readyPromise,

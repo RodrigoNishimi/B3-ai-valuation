@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import math
 import mimetypes
 import os
@@ -14,7 +15,7 @@ from urllib.parse import parse_qsl, unquote, urlencode
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 
 from backend.ai_engine import (
     get_ai_quota_status,
@@ -27,23 +28,33 @@ from backend.ai_engine import (
     test_ai_quota_allowance,
 )
 from backend.auth import (
+    OAUTH_STATE_COOKIE_NAME,
     authenticate_user,
+    build_google_authorize_url,
+    build_public_base_url,
     change_user_password,
+    clear_oauth_state_cookie,
     clear_session_cookie,
+    create_oauth_state,
+    exchange_google_code_for_userinfo,
     get_current_user_from_request,
+    get_google_oauth_config,
     get_user_count,
     get_user_vault_status,
     has_legacy_local_vault,
     lock_user_vault,
+    login_or_register_google_user,
     read_user_config,
     read_user_portfolio,
     read_user_state,
     register_user,
+    set_oauth_state_cookie,
     set_session_cookie,
     set_user_vault_password,
     unlock_user_vault,
     update_user_profile,
     user_quota_root,
+    verify_oauth_state,
     write_user_config,
     write_user_portfolio,
     write_user_state,
@@ -351,7 +362,72 @@ async def api_auth_me(request: Request) -> dict[str, Any]:
         "hasLegacyLocalVault": has_legacy_local_vault(rt, legacy_root_dir=rt),
         "userCount": get_user_count(rt),
         "storageBackend": get_storage_backend_label(rt),
+        "googleAuthEnabled": get_google_oauth_config()["enabled"],
     }
+
+
+@app.get("/api/auth/google/start")
+async def api_auth_google_start(request: Request, import_local: str = "0") -> RedirectResponse:
+    gcfg = get_google_oauth_config()
+    if not gcfg["enabled"]:
+        return RedirectResponse(url="/?auth_error=google_not_configured", status_code=302)
+    rt = _runtime_root()
+    state = create_oauth_state(rt, import_local=(import_local == "1"))
+    redirect_uri = f"{build_public_base_url(request)}/api/auth/google/callback"
+    auth_url = build_google_authorize_url(gcfg["clientId"], redirect_uri, state)
+    resp = RedirectResponse(url=auth_url, status_code=302)
+    set_oauth_state_cookie(resp, request, state)
+    return resp
+
+
+@app.get("/api/auth/google/callback")
+async def api_auth_google_callback(
+    request: Request,
+    code: str = "",
+    state: str = "",
+    error: str = "",
+) -> RedirectResponse:
+    rt = _runtime_root()
+    if error:
+        resp = RedirectResponse(url="/?auth_error=google_cancelled", status_code=302)
+        clear_oauth_state_cookie(resp)
+        return resp
+
+    cookie_state = request.cookies.get(OAUTH_STATE_COOKIE_NAME) or ""
+    if not state or not cookie_state or not hmac.compare_digest(cookie_state, state):
+        resp = RedirectResponse(url="/?auth_error=google_state", status_code=302)
+        clear_oauth_state_cookie(resp)
+        return resp
+
+    state_payload = verify_oauth_state(rt, state)
+    if state_payload is None or not code:
+        resp = RedirectResponse(url="/?auth_error=google_state", status_code=302)
+        clear_oauth_state_cookie(resp)
+        return resp
+
+    try:
+        redirect_uri = f"{build_public_base_url(request)}/api/auth/google/callback"
+        info = await exchange_google_code_for_userinfo(code, redirect_uri)
+        user, meta = login_or_register_google_user(
+            rt,
+            sub=info["sub"],
+            email=info["email"],
+            name=info["name"],
+            picture=info["picture"],
+            import_local_data=bool(state_payload.get("imp")),
+            legacy_root_dir=rt,
+        )
+    except Exception as exc:
+        write_server_log(rt, f"Google OAuth callback error: {exc}")
+        resp = RedirectResponse(url="/?auth_error=google_failed", status_code=302)
+        clear_oauth_state_cookie(resp)
+        return resp
+
+    target = "/?auth=google_ok&legacy_imported=1" if meta.get("legacyImported") else "/?auth=google_ok"
+    resp = RedirectResponse(url=target, status_code=302)
+    set_session_cookie(resp, request, rt, user)
+    clear_oauth_state_cookie(resp)
+    return resp
 
 
 @app.post("/api/auth/register")
