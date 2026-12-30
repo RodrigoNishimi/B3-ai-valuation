@@ -10,6 +10,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from urllib.parse import parse_qsl, unquote, urlencode
+
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -92,6 +94,58 @@ CACHE_PATH = DATA_DIR / "stocks_cache.json"
 USER_STATE_PATH = DATA_DIR / "user_state.json"
 
 app = FastAPI(title="B3 AI Valuation API", version="3.0.0")
+
+_VERCEL_ENTRY_PATHS = {"/api/index.py", "/api/index", "/index.py", "/index", "/"}
+
+
+class VercelPathMiddleware:
+    """Restore original /api/* path when Vercel rewrites requests to /api/index.py?__vpath=..."""
+
+    def __init__(self, asgi_app):
+        self.asgi_app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            raw_qs = scope.get("query_string") or b""
+            qs_pairs = parse_qsl(raw_qs.decode("latin-1"), keep_blank_values=True)
+            vpath = None
+            filtered_pairs = []
+            for k, v in qs_pairs:
+                if k == "__vpath":
+                    vpath = v
+                else:
+                    filtered_pairs.append((k, v))
+
+            cur_path = scope.get("path") or ""
+            new_path = None
+            if cur_path in _VERCEL_ENTRY_PATHS:
+                if vpath is not None:
+                    cleaned = unquote(vpath).lstrip("/")
+                    new_path = f"/api/{cleaned}" if cleaned else "/api"
+                else:
+                    headers = {
+                        (hk.decode("latin-1").lower() if isinstance(hk, (bytes, bytearray)) else str(hk).lower()): (
+                            hv.decode("latin-1") if isinstance(hv, (bytes, bytearray)) else str(hv)
+                        )
+                        for hk, hv in (scope.get("headers") or [])
+                    }
+                    for hdr_name in ("x-vercel-original-path", "x-invoke-path"):
+                        cand = headers.get(hdr_name, "").strip()
+                        if cand.startswith("/api/") and not cand.startswith("/api/index"):
+                            new_path = cand.split("?", 1)[0]
+                            break
+
+            if new_path is not None or vpath is not None:
+                scope = dict(scope)
+                if new_path is not None:
+                    scope["path"] = new_path
+                    scope["raw_path"] = new_path.encode("utf-8")
+                scope["query_string"] = urlencode(filtered_pairs, doseq=True).encode("latin-1")
+
+        await self.asgi_app(scope, receive, send)
+
+
+app.add_middleware(VercelPathMiddleware)
 
 _allowed_origins_env = os.getenv("ALLOWED_ORIGINS", "").strip()
 if _allowed_origins_env:

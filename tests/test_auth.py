@@ -209,3 +209,71 @@ def test_auth_lifecycle_and_strict_multi_user_isolation(tmp_path: Path, monkeypa
     assert login_ok.status_code == 200
     assert login_ok.json()["user"]["email"] == "ana@exemplo.com"
     dispose_all_engines()
+
+
+def test_vercel_api_index_rewrite_middleware(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dispose_all_engines()
+    monkeypatch.setenv("B3_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("APP_SECRET_KEY", "test-vercel-rewrite-secret-12345")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("VERCEL", "1")
+
+    import api.index as vercel_entry
+
+    client = TestClient(vercel_entry.app)
+
+    h = client.get("/api/index.py?__vpath=health")
+    assert h.status_code == 200
+    assert h.json()["ok"] is True
+
+    me = client.get("/api/index.py?__vpath=auth/me")
+    assert me.status_code == 200
+    assert me.json()["authenticated"] is False
+
+    reg = client.post(
+        "/api/index.py?__vpath=auth/register",
+        json={"name": "Vercel User", "email": "vercel@exemplo.com", "password": "Password123"},
+    )
+    assert reg.status_code == 200
+    assert reg.cookies.get(SESSION_COOKIE_NAME) or client.cookies.get(SESSION_COOKIE_NAME)
+
+    login = client.post(
+        "/api/index.py?__vpath=auth/login",
+        json={"email": "vercel@exemplo.com", "password": "Password123"},
+    )
+    assert login.status_code == 200
+
+    add = client.post(
+        "/api/index.py?__vpath=portfolio/transactions",
+        json={
+            "assetClass": "acao",
+            "operation": "compra",
+            "ticker": "PETR4",
+            "date": "2026-03-01",
+            "quantity": 10,
+            "unitPrice": 40.0,
+        },
+    )
+    assert add.status_code == 200
+    tx_id = add.json()["transaction"]["id"]
+
+    upd = client.put(
+        f"/api/index.py?__vpath=portfolio/transactions/{tx_id}",
+        json={"quantity": 12, "unitPrice": 41.0},
+    )
+    assert upd.status_code == 200
+    assert upd.json()["transaction"]["quantity"] == 12
+
+    tks = client.get("/api/index.py?__vpath=portfolio/tickers&extra=1")
+    assert tks.status_code == 200
+    assert tks.json()["stockTickers"] == ["PETR4"]
+
+    rem = client.delete(f"/api/index.py?__vpath=portfolio/transactions/{tx_id}")
+    assert rem.status_code == 200
+
+    # Also test fallback header restoration when __vpath is absent
+    h_hdr = client.get("/api/index.py", headers={"x-vercel-original-path": "/api/health"})
+    assert h_hdr.status_code == 200
+    assert h_hdr.json()["ok"] is True
+
+    dispose_all_engines()

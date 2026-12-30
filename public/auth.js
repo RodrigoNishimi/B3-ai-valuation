@@ -215,7 +215,11 @@
           });
           const res = await resp.json().catch(() => ({}));
           if (!resp.ok || !res.ok) {
-            setStatus(res.error || 'E-mail ou senha incorretos.');
+            if (resp.status === 404 || resp.status === 405 || resp.status >= 500) {
+              setStatus(`Erro no servidor (HTTP ${resp.status}). Tente novamente em instantes.`);
+            } else {
+              setStatus(res.error || res.detail || 'E-mail ou senha incorretos.');
+            }
             return;
           }
           el('authLoginPassword').value = '';
@@ -264,7 +268,11 @@
           });
           const res = await resp.json().catch(() => ({}));
           if (!resp.ok || !res.ok) {
-            setStatus(res.error || 'Não foi possível criar a conta.');
+            if (resp.status === 404 || resp.status === 405 || resp.status >= 500) {
+              setStatus(`Erro no servidor (HTTP ${resp.status}). Tente novamente em instantes.`);
+            } else {
+              setStatus(res.error || res.detail || 'Não foi possível criar a conta.');
+            }
             return;
           }
           el('authRegPassword').value = '';
