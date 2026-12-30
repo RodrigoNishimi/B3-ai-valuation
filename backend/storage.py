@@ -1,19 +1,45 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
 import sys
 import tempfile
-from datetime import datetime
+import threading
 from pathlib import Path
 from typing import Any
+
+from backend.time_utils import now_brt
+
+_logger = logging.getLogger("b3.server")
 
 
 def ensure_directory(path: str | Path) -> Path:
     p = Path(path)
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def _atomic_write_text(path: Path, text: str) -> Path:
+    ensure_directory(path.parent)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    tmp_path.write_text(text, encoding="utf-8")
+    os.replace(tmp_path, path)
+    return path
+
+
+def _atomic_write_bytes(path: Path, data: bytes, chmod_posix: int | None = None) -> Path:
+    ensure_directory(path.parent)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    tmp_path.write_bytes(data)
+    if chmod_posix is not None and sys.platform != "win32":
+        try:
+            os.chmod(tmp_path, chmod_posix)
+        except OSError:
+            pass
+    os.replace(tmp_path, path)
+    return path
 
 
 def read_json_file(path: str | Path, default: Any = None) -> Any:
@@ -31,19 +57,8 @@ def read_json_file(path: str | Path, default: Any = None) -> Any:
 
 def write_json_file(path: str | Path, data: Any) -> Path:
     p = Path(path)
-    ensure_directory(p.parent)
     text = json.dumps(data, ensure_ascii=False, indent=2)
-    p.write_text(text, encoding="utf-8")
-    return p
-
-
-def get_default_user_state() -> dict[str, Any]:
-    return {
-        "favorites": ["BBSE3", "PETR4", "ITSA4"],
-        "portfolio": ["BBSE3", "ITSA4", "TAEE11"],
-        "projections": {},
-        "presets": {},
-    }
+    return _atomic_write_text(p, text)
 
 
 def get_default_config() -> dict[str, Any]:
@@ -75,11 +90,6 @@ def load_config(root_dir: str | Path) -> dict[str, Any]:
         if val is not None:
             merged[key] = val
     return merged
-
-
-def save_config(root_dir: str | Path, config: dict[str, Any]) -> Path:
-    cfg_path = Path(root_dir) / "data" / "config.json"
-    return write_json_file(cfg_path, config)
 
 
 def mask_api_key(api_key: str) -> str:
@@ -118,14 +128,20 @@ def _unprotect_secret_bytes(protected: bytes) -> bytes:
         from backend.vault import _dpapi_unprotect
 
         return _dpapi_unprotect(protected)
-    except Exception:
-        return protected
+    except Exception as exc:
+        raise RuntimeError(f"Falha ao descriptografar app_secret.key via DPAPI: {exc}") from exc
 
 
 def get_app_secret(root_dir: str | Path) -> bytes:
     env_secret = os.getenv("APP_SECRET_KEY", "").strip()
     if env_secret:
         return env_secret.encode("utf-8")
+
+    db_url = os.getenv("DATABASE_URL", "").strip().lower()
+    if os.getenv("VERCEL") == "1" or db_url.startswith(("postgres://", "postgresql://")):
+        raise RuntimeError(
+            "APP_SECRET_KEY é obrigatório em ambiente de nuvem (Vercel/PostgreSQL)."
+        )
 
     rt_root = resolve_runtime_root(root_dir)
     secret_path = ensure_directory(rt_root / "data") / "app_secret.key"
@@ -135,15 +151,25 @@ def get_app_secret(root_dir: str | Path) -> bytes:
         if unprot:
             return unprot
     new_secret = secrets.token_urlsafe(32).encode("ascii")
-    secret_path.write_bytes(_protect_secret_bytes(new_secret))
+    _atomic_write_bytes(secret_path, _protect_secret_bytes(new_secret), chmod_posix=0o600)
     return new_secret
 
 
 def write_server_log(root_dir: str | Path, message: str) -> None:
+    stamp = now_brt().strftime("%Y-%m-%d %H:%M:%S")
+    if os.getenv("VERCEL") == "1":
+        _logger.info("[%s] %s", stamp, message)
+        return
     try:
         data_dir = ensure_directory(Path(root_dir) / "data")
         log_path = data_dir / "server.log"
-        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if log_path.exists() and log_path.stat().st_size > 2 * 1024 * 1024:
+            # Keep the trailing ~512 KB to avoid unbounded log growth
+            raw = log_path.read_bytes()[-512 * 1024 :]
+            nl = raw.find(b"\n")
+            if nl != -1:
+                raw = raw[nl + 1 :]
+            _atomic_write_bytes(log_path, raw)
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write(f"[{stamp}] {message}\n")
     except Exception:

@@ -251,7 +251,7 @@
                 <th class="val-hdr val-bazin sortable" data-sort="bazinPrice">
                   <div class="val-hdr-inner">
                     <span>Valuation<br/>Bazin</span>
-                    <span class="bazin-mode-pill" id="bazinPeriodPill" title="Dividendos dos últimos 12 meses (clique na ação para alternar para média 5A via Yahoo Finance)">12M</span>
+                    <span class="bazin-mode-pill" title="Dividendos dos últimos 12 meses">12M</span>
                   </div>
                 </th>
                 <th class="val-hdr val-graham sortable" data-sort="grahamPrice">
@@ -295,7 +295,7 @@
       <div class="detail-topbar">
         <button id="btnBackRanking" class="btn btn-secondary">← Voltar ao Ranking</button>
         <div class="detail-identity">
-          <img id="dLogo" class="ticker-logo-lg" src="" alt="" />
+          <img id="dLogo" class="ticker-logo-lg" alt="" style="display:none;" />
           <div>
             <div class="detail-title-row">
               <h1 id="dTicker">--</h1>
@@ -544,11 +544,11 @@
     </main>
 
     <!-- MODAL: SETTINGS (Minha Conta, Importar B3 & IA) -->
-    <div id="settingsModal" class="modal-backdrop hidden">
+    <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Configurações">
       <div class="modal-card modal-lg">
         <div class="modal-hdr">
           <h3>Configurações</h3>
-          <button type="button" id="closeSettings" class="icon-btn">✕</button>
+          <button type="button" id="closeSettings" class="icon-btn" aria-label="Fechar">✕</button>
         </div>
         <div class="modal-body">
           <div id="cfgGuestNotice" class="cfg-guest-notice hidden">
@@ -689,11 +689,11 @@
     </div>
 
     <!-- MODAL: UNIFIED AI HUB (API Analysis + Web Prompt Generator) -->
-    <div id="aiHubModal" class="modal-backdrop hidden">
+    <div id="aiHubModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Análise IA">
       <div class="modal-card modal-xl">
         <div class="modal-hdr">
           <h3 id="aiHubTitle">Análise IA</h3>
-          <button type="button" id="closeAiHub" class="icon-btn">✕</button>
+          <button type="button" id="closeAiHub" class="icon-btn" aria-label="Fechar">✕</button>
         </div>
         <div class="modal-body">
           <div id="aiHubModeTabs" class="ai-hub-tabs" role="tablist" aria-label="Modo de análise IA">
@@ -1281,11 +1281,11 @@
     </main>
 
     <!-- MODAL: ADD/EDIT TRANSACTION -->
-    <div id="txModal" class="modal-backdrop hidden">
+    <div id="txModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Lançamento">
       <div class="modal-card modal-lg">
         <div class="modal-hdr">
           <h3 id="txModalTitle">Novo Lançamento</h3>
-          <button type="button" id="closeTxModal" class="icon-btn">✕</button>
+          <button type="button" id="closeTxModal" class="icon-btn" aria-label="Fechar">✕</button>
         </div>
         <div class="modal-body">
           <input type="hidden" id="txEditId" />
@@ -1386,11 +1386,11 @@
     </div>
 
     <!-- MODAL: ADD DIVIDEND -->
-    <div id="divModal" class="modal-backdrop hidden">
+    <div id="divModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Registrar Provento">
       <div class="modal-card">
         <div class="modal-hdr">
           <h3>Registrar Provento Recebido</h3>
-          <button type="button" id="closeDivModal" class="icon-btn">✕</button>
+          <button type="button" id="closeDivModal" class="icon-btn" aria-label="Fechar">✕</button>
         </div>
         <div class="modal-body">
           <div class="form-row-2">
@@ -1434,11 +1434,11 @@
     </div>
 
     <!-- MODAL: PORTFOLIO AI ANALYSIS -->
-    <div id="pfAiModal" class="modal-backdrop hidden">
+    <div id="pfAiModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Diagnóstico IA da Carteira">
       <div class="modal-card modal-lg">
         <div class="modal-hdr">
           <h3>Diagnóstico IA da Carteira Consolidada</h3>
-          <button type="button" id="closePfAi" class="icon-btn">✕</button>
+          <button type="button" id="closePfAi" class="icon-btn" aria-label="Fechar">✕</button>
         </div>
         <div id="pfAiBody" class="modal-body ai-content">Analisando sua carteira...</div>
         <div class="modal-ftr modal-ftr-between">
@@ -1448,7 +1448,7 @@
       </div>
     </div>
 
-    <div id="toast" class="toast hidden"></div>
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </div>
 
   <script src="/valuation_core.js"></script>

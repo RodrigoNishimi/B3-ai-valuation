@@ -176,7 +176,7 @@ def compute_default_stock_valuations(
     g = dcf_growth / 100.0
     r = dcf_discount / 100.0
     gp = dcf_perp / 100.0
-    if fcl > 0 and r > gp:
+    if fcl > 0 and r > 0 and r > gp:
         pv = 0.0
         cf = fcl
         for yr in range(1, 6):
@@ -309,7 +309,7 @@ def get_quant_ai_assessment(
 
     consensus_count = 0
     price = float(parse_pt_number(stock.get("price")) or 0.0)
-    if valuations:
+    if valuations and price > 0:
         bp = parse_pt_number(valuations.get("bazinPrice"))
         gp = parse_pt_number(valuations.get("grahamPrice"))
         dp = parse_pt_number(valuations.get("dcfPrice"))
@@ -344,14 +344,17 @@ def get_quant_ai_assessment(
     }
 
 
-def export_ranking_csv(
-    output_path: str | Path,
+def _csv_safe_text(val: Any) -> str:
+    txt = str(val or "").replace("\r", " ").replace("\n", " ").replace(";", ",").strip()
+    if txt and txt[0] in ("=", "+", "-", "@"):
+        txt = "'" + txt
+    return txt
+
+
+def build_ranking_csv_bytes(
     stocks: list[dict[str, Any]],
     selic: float = 13.75,
-) -> Path:
-    out = Path(output_path)
-    ensure_directory(out.parent)
-
+) -> bytes:
     def _fmt(v: Any) -> str:
         if v is None:
             return ""
@@ -361,9 +364,14 @@ def export_ranking_csv(
     for s in stocks:
         val = compute_default_stock_valuations(s)
         q = get_quant_ai_assessment(s, selic=selic, valuations=val)
-        rows.append({"stock": s, "val": val, "score": q["score"]})
+        upsides = [u for u in (val.get("bazinMargin"), val.get("grahamMargin"), val.get("dcfUpside")) if u is not None]
+        avg_upside = (sum(upsides) / len(upsides)) if upsides else -25.0
+        lynch_r = val.get("lynchRatio")
+        lynch_bonus = min(30.0, float(lynch_r) * 10.0) if (lynch_r is not None and lynch_r > 0) else 0.0
+        composite = q["score"] * 0.65 + avg_upside * 0.45 + lynch_bonus + q["consensusCount"] * 6
+        rows.append({"stock": s, "val": val, "score": q["score"], "composite": composite})
 
-    rows.sort(key=lambda r: r["score"], reverse=True)
+    rows.sort(key=lambda r: (r["composite"], r["score"]), reverse=True)
 
     lines = [
         "Rank;Ticker;Empresa;Cotacao;Segmento;DY_Pct;PL;Margem_Liquida_Pct;ROE_Pct;DL_EBITDA;Valuation_Bazin;Valuation_Graham;Valuation_Peter_Lynch;Valuation_DCF;Score_IA"
@@ -371,12 +379,12 @@ def export_ranking_csv(
     for rank, item in enumerate(rows, start=1):
         s = item["stock"]
         v = item["val"]
-        emp = str(s.get("companyName") or "").replace(";", ",")
-        seg = str(s.get("segmentoLabel") or "").replace(";", ",")
+        emp = _csv_safe_text(s.get("companyName"))
+        seg = _csv_safe_text(s.get("segmentoLabel"))
         line = ";".join(
             [
                 str(rank),
-                str(s.get("ticker") or ""),
+                _csv_safe_text(s.get("ticker")),
                 emp,
                 _fmt(s.get("price")),
                 seg,
@@ -394,5 +402,21 @@ def export_ranking_csv(
         )
         lines.append(line)
 
-    out.write_bytes("\r\n".join(lines).encode("utf-8-sig"))
+    return "\r\n".join(lines).encode("utf-8-sig")
+
+
+def export_ranking_csv(
+    output_path: str | Path,
+    stocks: list[dict[str, Any]],
+    selic: float = 13.75,
+) -> Path:
+    import os
+    import threading
+
+    out = Path(output_path)
+    ensure_directory(out.parent)
+    data = build_ranking_csv_bytes(stocks, selic=selic)
+    tmp = out.with_name(f".{out.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    tmp.write_bytes(data)
+    os.replace(tmp, out)
     return out

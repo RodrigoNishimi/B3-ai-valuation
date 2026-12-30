@@ -30,7 +30,7 @@ FIXED_INCOME_RE = re.compile(
     re.IGNORECASE,
 )
 
-CRYPTO_RE = re.compile(r"\b(BTC|BITCOIN|ETH|ETHEREUM|SOL|SOLANA|USDT|USDC|XRP|ADA|DOT)\b", re.IGNORECASE)
+CRYPTO_RE = re.compile(r"\b(BTC|BITCOIN|ETH|ETHEREUM|SOL|SOLANA|BNB|DOGE|USDT|USDC|XRP|ADA|DOT)\b", re.IGNORECASE)
 
 FORMAT_LABELS = {
     "b3_negociacao": "Extrato de Negociação B3 (Compras e Vendas)",
@@ -60,15 +60,22 @@ def _parse_date_iso(val: Any) -> str | None:
     s = str(val).strip()
     if not s:
         return None
-    m = re.match(r"^(\d{2})/(\d{2})/(\d{4})", s)
-    if m:
-        return f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
-    m2 = re.match(r"^(\d{4})-(\d{2})-(\d{2})", s)
-    if m2:
-        return f"{m2.group(1)}-{m2.group(2)}-{m2.group(3)}"
-    m3 = re.match(r"^(\d{2})-(\d{2})-(\d{4})", s)
-    if m3:
-        return f"{m3.group(3)}-{m3.group(2)}-{m3.group(1)}"
+    for pat, order in (
+        (r"^(\d{1,2})/(\d{1,2})/(\d{4})", "dmy"),
+        (r"^(\d{4})-(\d{1,2})-(\d{1,2})", "ymd"),
+        (r"^(\d{1,2})-(\d{1,2})-(\d{4})", "dmy"),
+    ):
+        m = re.match(pat, s)
+        if not m:
+            continue
+        if order == "dmy":
+            d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        else:
+            y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        try:
+            return date(y, mo, d).strftime("%Y-%m-%d")
+        except ValueError:
+            return None
     return None
 
 
@@ -129,10 +136,9 @@ def classify_asset_class(
     br_name = (brapi_names or {}).get(tk, "")
     combined_raw = f"{tk} {raw_name or ''} {br_name}"
     combined_norm = _norm_header(combined_raw)
+    is_b3_ticker = bool(re.match(r"^[A-Z]{4}\d{1,2}$", tk))
 
-    if FIXED_INCOME_RE.search(combined_raw):
-        return "renda_fixa"
-    if CRYPTO_RE.search(tk) and not re.match(r"^[A-Z]{4}\d{1,2}$", tk):
+    if CRYPTO_RE.search(tk) and not is_b3_ticker:
         return "cripto"
     if (
         tk in KNOWN_ETFS
@@ -150,6 +156,8 @@ def classify_asset_class(
         return "fii"
     if stock_tickers and tk in stock_tickers:
         return "acao"
+    if FIXED_INCOME_RE.search(tk) or (not is_b3_ticker and FIXED_INCOME_RE.search(combined_raw)):
+        return "renda_fixa"
     if re.match(r"^[A-Z]{4}(32|33|34|35|39)$", tk):
         return "bdr"
     if tk.endswith("11"):
@@ -183,12 +191,17 @@ def _detect_format_and_header(rows: list[list[Any]]) -> tuple[str, int, list[str
 
 def _load_best_sheet_rows(file_bytes: bytes, filename: str) -> tuple[list[list[Any]], str, int, list[str]]:
     ext = (filename or "").lower().rsplit(".", 1)[-1] if "." in (filename or "") else ""
+    if ext == "xls":
+        raise ValueError("Formato .xls antigo não suportado. Exporte a planilha como .xlsx ou .csv.")
     if ext in ("xlsx", "xlsm"):
         # IMPORTANT: B3 official exports often omit/corrupt the <dimension> tag (e.g. A1:A1).
         # Using read_only=False forces openpyxl to parse all actual worksheet cells.
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", category=UserWarning, module="openpyxl")
-            wb = load_workbook(io.BytesIO(file_bytes), read_only=False, data_only=True)
+        try:
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=UserWarning, module="openpyxl")
+                wb = load_workbook(io.BytesIO(file_bytes), read_only=False, data_only=True)
+        except Exception as exc:
+            raise ValueError("Arquivo Excel (.xlsx) inválido, corrompido ou protegido por senha.") from exc
         try:
             active_rows: list[list[Any]] = []
             generic_candidate: tuple[list[list[Any]], str, int, list[str]] | None = None
@@ -234,11 +247,6 @@ def _load_best_sheet_rows(file_bytes: bytes, filename: str) -> tuple[list[list[A
         return [], "empty", 0, []
     fmt, hdr_idx, headers = _detect_format_and_header(rows)
     return rows, fmt, hdr_idx, headers
-
-
-def _load_rows_from_bytes(file_bytes: bytes, filename: str) -> list[list[Any]]:
-    rows, _, _, _ = _load_best_sheet_rows(file_bytes, filename)
-    return rows
 
 
 def _find_col(headers: list[str], candidates: list[str]) -> int | None:
@@ -398,6 +406,8 @@ def parse_b3_file(
 
             # Proventos (Dividendo / JCP / Rendimento / Restituição de Capital)
             if any(k in mov_norm for k in ("dividendo", "juros sobre capital", "jcp", "rendimento", "restituicao de capital")):
+                if "debito" in io_dir:
+                    continue
                 net_val = val if (val is not None and val > 0) else ((qty * price) if (qty and price) else None)
                 if not net_val or net_val <= 0:
                     continue
@@ -443,9 +453,16 @@ def parse_b3_file(
             elif "fracao em ativos" in mov_norm and "debito" in io_dir:
                 op = "fracao"
             elif "desdobro" in mov_norm or "desdobramento" in mov_norm:
-                op = "desdobramento"
+                # B3 Movimentação reports credited delta share count (not multiplier factor).
+                # Recording as zero-cost bonificacao preserves exact quantity and adjusts avg price.
+                if "debito" in io_dir:
+                    continue
+                op = "bonificacao"
             elif "grupamento" in mov_norm:
-                op = "grupamento"
+                warnings_list.append(
+                    f"Grupamento detectado em {tk} ({iso_dt}): ajuste manualmente o fator de grupamento para evitar distorção de quantidade."
+                )
+                continue
             elif "liquidacao" in mov_norm:
                 is_liquidacao = True
                 if "credito" in io_dir:
@@ -464,7 +481,10 @@ def parse_b3_file(
                 liquidacao_skipped += 1
                 continue
 
-            unit_p = price if (price is not None and price >= 0) else ((val / qty) if (val and qty > 0) else 0.0)
+            if "desdobro" in mov_norm or "desdobramento" in mov_norm:
+                unit_p = 0.0
+            else:
+                unit_p = price if (price is not None and price > 0) else ((val / qty) if (val and qty > 0) else 0.0)
             if op in ("compra", "venda") and unit_p <= 0:
                 continue
 
@@ -588,7 +608,8 @@ def parse_b3_file(
             if asset_class == "renda_fixa":
                 inferred = _infer_fixed_income_fields(tk_raw or tk)
                 tx["indexer"] = str(_cell(row, i_idx) or inferred["indexer"]).strip().upper()
-                tx["rate"] = parse_pt_number(_cell(row, i_rate)) or inferred["rate"]
+                parsed_rate = parse_pt_number(_cell(row, i_rate))
+                tx["rate"] = parsed_rate if parsed_rate is not None else inferred["rate"]
                 tx["maturityDate"] = _parse_date_iso(_cell(row, i_mat)) or inferred["maturityDate"]
                 tx["isTaxExempt"] = inferred["isTaxExempt"]
             transactions.append(tx)

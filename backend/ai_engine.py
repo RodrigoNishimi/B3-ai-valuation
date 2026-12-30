@@ -3,9 +3,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import math
+import os
 import re
 import time
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,10 @@ from backend.public_intel import (
     get_stock_public_intel,
 )
 from backend.storage import ensure_directory, read_json_file, write_json_file
-from backend.valuation import format_pt_num, get_quant_ai_assessment
+from backend.time_utils import fmt_brt_datetime, today_brt_iso
+from backend.valuation import format_pt_num, get_quant_ai_assessment, parse_pt_number
+
+_SAFE_MODEL_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 
 
 def get_gemini_request_settings(
@@ -143,6 +146,8 @@ async def invoke_gemini_generate(
     attempt_503: int = 0,
 ) -> dict[str, Any]:
     settings = get_gemini_request_settings(model, base_max_tokens=max_output_tokens, thinking_level=thinking_level)
+    if not _SAFE_MODEL_RE.fullmatch(settings["model"]):
+        raise RuntimeError(f"Nome de modelo Gemini inválido: {settings['model']}")
     gen_cfg: dict[str, Any] = {
         "temperature": temperature,
         "maxOutputTokens": settings["maxOutputTokens"],
@@ -233,13 +238,12 @@ async def invoke_gemini_generate(
             "usage": usage,
         }
     except httpx.TimeoutException:
-        if retry_on_503 > 0:
-            backoffs = (3, 6, 10)
-            delay = backoffs[attempt_503] if attempt_503 < len(backoffs) else 10
-            await asyncio.sleep(delay)
+        # Cap timeout retries to at most 1 so we stay inside serverless duration limits
+        if retry_on_503 > 0 and attempt_503 < 1:
+            await asyncio.sleep(3)
             return await invoke_gemini_generate(
                 api_key, settings["model"], prompt, max_output_tokens, temperature,
-                thinking_level, use_thinking_config, retry_on_503 - 1, retry_on_empty, attempt_503 + 1,
+                thinking_level, use_thinking_config, 0, retry_on_empty, attempt_503 + 1,
             )
         raise RuntimeError(
             format_http_error_pt(exc_msg="timeout", timeout_sec=timeout_sec, model_name=settings["model"])
@@ -250,6 +254,51 @@ async def invoke_gemini_generate(
         raise RuntimeError(
             format_http_error_pt(exc_msg=str(exc), timeout_sec=timeout_sec, model_name=settings["model"])
         )
+
+
+async def _invoke_openai_compatible_llm(
+    provider_label: str,
+    endpoint: str,
+    headers: dict[str, str],
+    model: str,
+    prompt: str,
+    system_prompt: str,
+    max_output_tokens: int = 700,
+) -> dict[str, Any]:
+    body = {
+        "model": model,
+        "temperature": 0.35,
+        "max_tokens": max_output_tokens,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt},
+        ],
+    }
+    t0 = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(endpoint, headers=headers, json=body)
+        if resp.status_code >= 400:
+            raise RuntimeError(
+                format_http_error_pt(status_code=resp.status_code, api_msg=resp.text[:250], timeout_sec=30, model_name=model)
+            )
+        data = resp.json()
+        choices = data.get("choices") or []
+        content = (((choices[0] or {}).get("message") or {}).get("content")) if choices else None
+        if not content or not str(content).strip():
+            raise RuntimeError(f"Resposta vazia do provedor {provider_label} ({model}).")
+        return {
+            "text": str(content).strip(),
+            "modelUsed": model,
+            "thinkingLevel": None,
+            "latencyMs": int((time.perf_counter() - t0) * 1000),
+            "usage": None,
+            "fallbackUsed": False,
+        }
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(format_http_error_pt(exc_msg=str(exc), timeout_sec=30, model_name=model))
 
 
 async def invoke_external_llm(
@@ -285,76 +334,40 @@ async def invoke_external_llm(
 
     if provider == "groq" and api_key:
         model = str(config.get("model") or "llama-3.3-70b-versatile")
-        body = {
-            "model": model,
-            "temperature": 0.35,
-            "max_tokens": max_output_tokens,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "Você é um analista CNPI sênior especializado em ações brasileiras da B3, "
-                        "valuation fundamentalista (Bazin, Graham, Peter Lynch, Barsi e Fluxo de Caixa Descontado). "
-                        "Responda sempre em português claro e objetivo."
-                    ),
-                },
-                {"role": "user", "content": prompt},
-            ],
-        }
-        t0 = time.perf_counter()
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json=body,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-        return {
-            "text": str(data["choices"][0]["message"]["content"]),
-            "modelUsed": model,
-            "thinkingLevel": None,
-            "latencyMs": int((time.perf_counter() - t0) * 1000),
-            "usage": None,
-            "fallbackUsed": False,
-        }
+        return await _invoke_openai_compatible_llm(
+            provider_label="Groq",
+            endpoint="https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            model=model,
+            prompt=prompt,
+            system_prompt=(
+                "Você é um analista CNPI sênior especializado em ações brasileiras da B3, "
+                "valuation fundamentalista (Bazin, Graham, Peter Lynch, Barsi e Fluxo de Caixa Descontado). "
+                "Responda sempre em português claro e objetivo."
+            ),
+            max_output_tokens=max_output_tokens,
+        )
 
     if provider == "openrouter" and api_key:
         model = str(config.get("model") or "meta-llama/llama-3.3-70b-instruct:free")
-        body = {
-            "model": model,
-            "temperature": 0.35,
-            "max_tokens": max_output_tokens,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "Você é um analista CNPI sênior especializado em ações brasileiras da B3 e valuation fundamentalista. Responda em português.",
-                },
-                {"role": "user", "content": prompt},
-            ],
-        }
-        t0 = time.perf_counter()
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "HTTP-Referer": "http://localhost:8787",
-                },
-                json=body,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-        return {
-            "text": str(data["choices"][0]["message"]["content"]),
-            "modelUsed": model,
-            "thinkingLevel": None,
-            "latencyMs": int((time.perf_counter() - t0) * 1000),
-            "usage": None,
-            "fallbackUsed": False,
-        }
+        referer = os.getenv("APP_BASE_URL", "").strip() or "https://b3-ai-valuation.vercel.app"
+        return await _invoke_openai_compatible_llm(
+            provider_label="OpenRouter",
+            endpoint="https://openrouter.ai/api/v1/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}", "HTTP-Referer": referer},
+            model=model,
+            prompt=prompt,
+            system_prompt=(
+                "Você é um analista CNPI sênior especializado em ações brasileiras da B3 e valuation fundamentalista. "
+                "Responda em português."
+            ),
+            max_output_tokens=max_output_tokens,
+        )
 
     if provider == "ollama":
+        db_url = os.getenv("DATABASE_URL", "").strip().lower()
+        if os.getenv("VERCEL") == "1" or db_url.startswith(("postgres://", "postgresql://")):
+            raise RuntimeError("Provedor Ollama local não está disponível no ambiente em nuvem.")
         base = str(config.get("ollamaUrl") or "http://localhost:11434").rstrip("/")
         model = str(config.get("model") or "llama3.1")
         body = {"model": model, "stream": False, "messages": [{"role": "user", "content": prompt}]}
@@ -373,6 +386,35 @@ async def invoke_external_llm(
         }
 
     return None
+
+
+async def run_llm_with_quota(
+    config: dict[str, Any],
+    prompt: str,
+    root_dir: str | Path = "",
+    max_output_tokens: int = 900,
+    fallback_output_tokens: int = 250,
+) -> tuple[dict[str, Any] | None, str | None]:
+    provider_name = str(config.get("aiProvider") or "local").strip().lower()
+    if provider_name in ("", "local"):
+        return None, None
+    if provider_name == "gemini" and root_dir:
+        est_in = int(math.ceil(len(prompt) / 3.5))
+        q_check = test_ai_quota_allowance(root_dir, config, estimated_input_tokens=est_in)
+        if not q_check["allowed"]:
+            return None, q_check["reason"]
+    try:
+        llm_res = await invoke_external_llm(config, prompt, max_output_tokens=max_output_tokens)
+        if llm_res and str(llm_res.get("text") or "").strip():
+            if provider_name == "gemini" and root_dir:
+                usage = llm_res.get("usage") or {}
+                in_tok = int(usage.get("promptTokens") or math.ceil(len(prompt) / 3.5))
+                tot_tok = int(usage.get("totalTokens") or (in_tok + fallback_output_tokens))
+                record_ai_quota_usage(root_dir, llm_res["modelUsed"], in_tok, tot_tok)
+            return llm_res, None
+        return None, None
+    except Exception as exc:
+        return None, str(exc)
 
 
 def _ai_db_scope(root_dir: str | Path) -> str:
@@ -419,7 +461,7 @@ def read_ai_cache(root_dir: str | Path, cache_key: str, ttl_minutes: int = 360) 
     return None
 
 
-def write_ai_cache(root_dir: str | Path, cache_key: str, data: dict[str, Any]) -> None:
+def write_ai_cache(root_dir: str | Path, cache_key: str, data: dict[str, Any], ttl_minutes: int = 360) -> None:
     if not root_dir:
         return
     try:
@@ -430,7 +472,7 @@ def write_ai_cache(root_dir: str | Path, cache_key: str, data: dict[str, Any]) -
     if is_db_cache_enabled():
         db_key = f"ai_cache:{_ai_db_scope(root_dir)}:{cache_key}"
         write_db_market_cache(root_dir, db_key, data)
-        delete_expired_db_caches(root_dir, "ai_cache:", max_age_hours=24.0)
+        delete_expired_db_caches(root_dir, "ai_cache:", max_age_hours=max(24.0, float(ttl_minutes) / 60.0))
 
 
 def get_ai_quota_limits(config: dict[str, Any] | None) -> dict[str, int]:
@@ -442,7 +484,7 @@ def get_ai_quota_limits(config: dict[str, Any] | None) -> dict[str, int]:
 
 
 def _read_ai_quota_raw(root_dir: str | Path) -> dict[str, Any]:
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = today_brt_iso()
     default_obj: dict[str, Any] = {"date": today, "dailyCount": 0, "recentCalls": []}
     if not root_dir:
         return default_obj
@@ -551,7 +593,7 @@ def record_ai_quota_usage(
 
 
 def reset_ai_quota(root_dir: str | Path) -> dict[str, Any]:
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = today_brt_iso()
     empty: dict[str, Any] = {"date": today, "dailyCount": 0, "recentCalls": []}
     if root_dir:
         write_json_file(Path(root_dir) / "data" / "ai_quota.json", empty)
@@ -640,7 +682,7 @@ async def invoke_ai_analysis(
 ) -> dict[str, Any]:
     shared_intel_root = intel_root_dir if intel_root_dir is not None else root_dir
     mode = str(payload.get("mode") or "stock")
-    selic = float(payload.get("selic") or 13.75)
+    selic = float(parse_pt_number(payload.get("selic")) or 13.75)
     force_refresh = payload.get("forceRefresh") is True
     provider_name = str(config.get("aiProvider") or "local").strip().lower()
     cfg_model = str(config.get("model") or "")
@@ -672,6 +714,24 @@ async def invoke_ai_analysis(
 
     if mode == "ranking":
         items = list((payload.get("stocks") or [])[:15])
+        if not items:
+            return {
+                "mode": "ranking",
+                "llmUsed": False,
+                "provider": "Motor Quantitativo Local",
+                "modelUsed": "Quantitativo Local",
+                "thinkingLevel": None,
+                "latencyMs": 0,
+                "usage": None,
+                "fromCache": False,
+                "fallbackUsed": False,
+                "webIntelUsed": False,
+                "webIntelStats": None,
+                "quota": get_ai_quota_status(root_dir=root_dir, config=effective_cfg),
+                "llmError": None,
+                "markdown": "### Nenhuma ação selecionada\n\nSelecione ao menos uma ação na tabela para gerar a análise.",
+                "analyzedAt": fmt_brt_datetime(),
+            }
         source_label = str(payload.get("sourceLabel") or "").strip()
         report_title = (
             f"### Síntese Quantitativa — {source_label} ({len(items)} ações)"
@@ -805,25 +865,10 @@ async def invoke_ai_analysis(
                     "3. O que acompanhar nos próximos resultados trimestrais."
                 )
 
-            quota_ok = True
-            if provider_name == "gemini" and root_dir:
-                est_in = int(math.ceil(len(prompt) / 3.5))
-                q_check = test_ai_quota_allowance(root_dir, effective_cfg, estimated_input_tokens=est_in)
-                if not q_check["allowed"]:
-                    quota_ok = False
-                    llm_error = q_check["reason"]
-            if quota_ok:
-                try:
-                    llm_res = await invoke_external_llm(effective_cfg, prompt, max_output_tokens=950)
-                    if llm_res and str(llm_res.get("text") or "").strip():
-                        llm_used = True
-                        if provider_name == "gemini" and root_dir:
-                            usage = llm_res.get("usage") or {}
-                            in_tok = int(usage.get("promptTokens") or math.ceil(len(prompt) / 3.5))
-                            tot_tok = int(usage.get("totalTokens") or (in_tok + 300))
-                            record_ai_quota_usage(root_dir, llm_res["modelUsed"], in_tok, tot_tok)
-                except Exception as exc:
-                    llm_error = str(exc)
+            llm_res, llm_error = await run_llm_with_quota(
+                effective_cfg, prompt, root_dir=root_dir, max_output_tokens=950, fallback_output_tokens=300
+            )
+            llm_used = llm_res is not None
 
         out_obj = {
             "mode": "ranking",
@@ -840,10 +885,10 @@ async def invoke_ai_analysis(
             "quota": get_ai_quota_status(root_dir=root_dir, config=effective_cfg),
             "llmError": llm_error,
             "markdown": str(llm_res["text"]) if llm_used else local_report,
-            "analyzedAt": datetime.now().strftime("%d/%m/%Y %H:%M"),
+            "analyzedAt": fmt_brt_datetime(),
         }
         if llm_used and root_dir:
-            write_ai_cache(root_dir, cache_key, out_obj)
+            write_ai_cache(root_dir, cache_key, out_obj, ttl_minutes=cache_ttl)
         return out_obj
 
     # Modo single stock
@@ -906,26 +951,31 @@ async def invoke_ai_analysis(
     web_intel_used = False
     web_intel_stats = None
     intel_block = ""
-    if provider_name != "local" and use_web_intel and shared_intel_root:
-        st_intel = await get_stock_public_intel(
-            root_dir=shared_intel_root,
-            ticker=str(stock.get("ticker") or ""),
-            company_name=str(stock.get("companyName") or ""),
-            include_proventos=True,
-            news_limit=6,
-            cvm_limit=6,
-        )
-        intel_block = format_public_intel_for_prompt(st_intel, compact=False)
-        if intel_block.strip():
-            web_intel_used = True
-        fin = st_intel.get("financials") or {}
-        web_intel_stats = {
-            "newsCount": len(st_intel.get("news") or []),
-            "cvmCount": len(st_intel.get("cvmFilings") or []),
-            "proventosCount": len(st_intel.get("proventos") or []),
-            "ultimoBalanco": str(fin.get("ultimoBalanco") or ""),
-            "sourcesUsed": list(st_intel.get("sourcesUsed") or []),
-        }
+    if provider_name != "local" and use_web_intel and shared_intel_root and str(stock.get("ticker") or "").strip():
+        st_intel = None
+        try:
+            st_intel = await get_stock_public_intel(
+                root_dir=shared_intel_root,
+                ticker=str(stock.get("ticker") or ""),
+                company_name=str(stock.get("companyName") or ""),
+                include_proventos=True,
+                news_limit=6,
+                cvm_limit=6,
+            )
+        except ValueError:
+            st_intel = None
+        if st_intel:
+            intel_block = format_public_intel_for_prompt(st_intel, compact=False)
+            if intel_block.strip():
+                web_intel_used = True
+            fin = st_intel.get("financials") or {}
+            web_intel_stats = {
+                "newsCount": len(st_intel.get("news") or []),
+                "cvmCount": len(st_intel.get("cvmFilings") or []),
+                "proventosCount": len(st_intel.get("proventos") or []),
+                "ultimoBalanco": str(fin.get("ultimoBalanco") or ""),
+                "sourcesUsed": list(st_intel.get("sourcesUsed") or []),
+            }
 
     llm_res = None
     llm_used = False
@@ -969,25 +1019,10 @@ async def invoke_ai_analysis(
                 f"(cresc. {format_pt_num(quant['suggestedGrowth'])}%, desc. {format_pt_num(quant['suggestedDiscount'])}%)."
             )
 
-        quota_ok = True
-        if provider_name == "gemini" and root_dir:
-            est_in = int(math.ceil(len(prompt) / 3.5))
-            q_check = test_ai_quota_allowance(root_dir, effective_cfg, estimated_input_tokens=est_in)
-            if not q_check["allowed"]:
-                quota_ok = False
-                llm_error = q_check["reason"]
-        if quota_ok:
-            try:
-                llm_res = await invoke_external_llm(effective_cfg, prompt, max_output_tokens=900)
-                if llm_res and str(llm_res.get("text") or "").strip():
-                    llm_used = True
-                    if provider_name == "gemini" and root_dir:
-                        usage = llm_res.get("usage") or {}
-                        in_tok = int(usage.get("promptTokens") or math.ceil(len(prompt) / 3.5))
-                        tot_tok = int(usage.get("totalTokens") or (in_tok + 250))
-                        record_ai_quota_usage(root_dir, llm_res["modelUsed"], in_tok, tot_tok)
-            except Exception as exc:
-                llm_error = str(exc)
+        llm_res, llm_error = await run_llm_with_quota(
+            effective_cfg, prompt, root_dir=root_dir, max_output_tokens=900, fallback_output_tokens=250
+        )
+        llm_used = llm_res is not None
 
     out_obj = {
         "mode": "stock",
@@ -1006,10 +1041,10 @@ async def invoke_ai_analysis(
         "quota": get_ai_quota_status(root_dir=root_dir, config=effective_cfg),
         "llmError": llm_error,
         "markdown": str(llm_res["text"]) if llm_used else "\n".join(local_lines),
-        "analyzedAt": datetime.now().strftime("%d/%m/%Y %H:%M"),
+        "analyzedAt": fmt_brt_datetime(),
     }
     if llm_used and root_dir:
-        write_ai_cache(root_dir, cache_key, out_obj)
+        write_ai_cache(root_dir, cache_key, out_obj, ttl_minutes=cache_ttl)
     return out_obj
 
 

@@ -9,7 +9,9 @@ from typing import Any
 import httpx
 from bs4 import BeautifulSoup
 
+from backend.database import read_tiered_cache
 from backend.storage import ensure_directory, read_json_file, write_json_file
+from backend.time_utils import BRT, now_brt, sanitize_http_url, sanitize_ticker
 from backend.valuation import get_segment_info, parse_pt_number
 
 DEFAULT_HEADERS = {
@@ -21,8 +23,6 @@ DEFAULT_HEADERS = {
     "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8",
 }
 
-BRT = timezone(timedelta(hours=-3))
-
 
 def create_async_client(timeout: float = 15.0) -> httpx.AsyncClient:
     return httpx.AsyncClient(
@@ -33,7 +33,7 @@ def create_async_client(timeout: float = 15.0) -> httpx.AsyncClient:
 
 
 def _now_iso_local() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
+    return now_brt().isoformat(timespec="seconds")
 
 
 async def get_bcb_selic(client: httpx.AsyncClient | None = None) -> dict[str, Any]:
@@ -60,7 +60,7 @@ async def get_bcb_selic(client: httpx.AsyncClient | None = None) -> dict[str, An
             await client.aclose()
     return {
         "rate": 13.75,
-        "date": datetime.now().strftime("%d/%m/%Y"),
+        "date": now_brt().strftime("%d/%m/%Y"),
         "source": "Fallback",
     }
 
@@ -158,10 +158,27 @@ async def sync_all_market_data(root_dir: str | Path) -> dict[str, Any]:
             get_brapi_logos_and_quotes(client),
         )
 
+    prior_by_tk: dict[str, dict[str, Any]] = {}
+    if not brapi_map:
+        prior_cache = read_tiered_cache(
+            root_dir,
+            data_dir / "stocks_cache.json",
+            "stocks_cache",
+            max_age_hours=168.0,
+            expected_type=dict,
+        )
+        if isinstance(prior_cache, dict):
+            prior_by_tk = {
+                str(s.get("ticker")): s
+                for s in (prior_cache.get("stocks") or [])
+                if isinstance(s, dict) and s.get("ticker")
+            }
+
     merged: list[dict[str, Any]] = []
     for row in fund_rows:
         tk = row["ticker"]
         brapi = brapi_map.get(tk)
+        prev = prior_by_tk.get(tk)
 
         brapi_close = brapi.get("close") if brapi else None
         price = brapi_close if (brapi_close is not None and brapi_close > 0) else row["price"]
@@ -189,9 +206,9 @@ async def sync_all_market_data(root_dir: str | Path) -> dict[str, Any]:
 
         dl_ebitda: float | None = None
         dl_ebit: float | None = None
-        if ev_ebit is not None and p_ebit is not None and p_ebit > 0 and ev_ebit != 0:
+        if ev_ebit is not None and p_ebit is not None and p_ebit > 0 and ev_ebit > 0:
             dl_ebit = round(ev_ebit - p_ebit, 2)
-            if ev_ebitda is not None and ev_ebitda != 0:
+            if ev_ebitda is not None and ev_ebitda > 0:
                 ratio = ev_ebitda / ev_ebit
                 if 0.05 < ratio < 3.0:
                     dl_ebitda = round((ev_ebit - p_ebit) * ratio, 2)
@@ -200,14 +217,33 @@ async def sync_all_market_data(root_dir: str | Path) -> dict[str, Any]:
         if margem_liq is not None and margem_liq == 0:
             margem_liq = None
 
-        sector = (brapi.get("sector") or "") if brapi else ""
-        subsector = (brapi.get("subsector") or "") if brapi else ""
-        company_name = (brapi.get("name") or tk) if brapi else tk
-        seg_info = get_segment_info(sector=sector, subsector=subsector, segment=company_name)
-
-        brapi_logo = (brapi.get("logo") or "").strip() if brapi else ""
-        logo = brapi_logo if brapi_logo else f"https://icons.brapi.dev/icons/{tk}.svg"
-        change = round(brapi["change"], 2) if (brapi and brapi.get("change") is not None) else 0.0
+        if brapi:
+            sector = brapi.get("sector") or ""
+            subsector = brapi.get("subsector") or ""
+            company_name = brapi.get("name") or tk
+            seg_info = get_segment_info(sector=sector, subsector=subsector, segment=company_name)
+            brapi_logo = sanitize_http_url(brapi.get("logo") or "")
+            logo = brapi_logo if brapi_logo else f"https://icons.brapi.dev/icons/{tk}.svg"
+            change = round(brapi["change"], 2) if brapi.get("change") is not None else 0.0
+        elif prev:
+            sector = str(prev.get("sector") or "")
+            subsector = str(prev.get("subsector") or "")
+            company_name = str(prev.get("companyName") or tk)
+            seg_info = {
+                "label": str(prev.get("segmentoLabel") or "Outros"),
+                "color": str(prev.get("segmentoColor") or "#94a3b8"),
+                "isBesst": bool(prev.get("isBesst")),
+            }
+            prev_logo = sanitize_http_url(prev.get("logo") or "")
+            logo = prev_logo if prev_logo else f"https://icons.brapi.dev/icons/{tk}.svg"
+            change = round(float(prev.get("change") or 0.0), 2)
+        else:
+            sector = ""
+            subsector = ""
+            company_name = tk
+            seg_info = get_segment_info(sector="", subsector="", segment=tk)
+            logo = f"https://icons.brapi.dev/icons/{tk}.svg"
+            change = 0.0
 
         valor_mercado = 0.0
         if brapi and brapi.get("marketCap") and brapi["marketCap"] > 0:
@@ -324,7 +360,7 @@ async def _fetch_yahoo_deep_dive(client: httpx.AsyncClient, tk: str) -> dict[str
             for ev in divs.values():
                 amt = float(ev["amount"])
                 ts = int(ev["date"])
-                yr = datetime.fromtimestamp(ts, tz=timezone.utc).year
+                yr = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(BRT).year
                 by_year[yr] = by_year.get(yr, 0.0) + amt
                 if ts >= cut_12m:
                     sum_12m += amt
@@ -336,7 +372,7 @@ async def _fetch_yahoo_deep_dive(client: httpx.AsyncClient, tk: str) -> dict[str
             if sum_60m > 0:
                 out["dpa5yAvg"] = round(sum_60m / 5.0, 4)
 
-            cur_year = datetime.now().year
+            cur_year = now_brt().year
             full_years = [y for y in sorted_years if y < cur_year][-5:] or sorted_years[-5:]
             if full_years:
                 out["dpa5yClosedAvg"] = round(sum(by_year[y] for y in full_years) / len(full_years), 4)
@@ -450,9 +486,11 @@ async def _fetch_fundamentus_details(client: httpx.AsyncClient, tk: str) -> dict
 
 
 async def get_stock_deep_dive(root_dir: str | Path, ticker: str) -> dict[str, Any]:
-    tk = ticker.strip().upper()
+    tk = sanitize_ticker(ticker)
     details_dir = ensure_directory(Path(root_dir) / "data" / "details")
-    cache_path = details_dir / f"{tk}.json"
+    cache_path = (details_dir / f"{tk}.json").resolve()
+    if not cache_path.is_relative_to(details_dir.resolve()):
+        raise ValueError("Ticker inválido.")
 
     if cache_path.exists():
         age_hours = (datetime.now().timestamp() - cache_path.stat().st_mtime) / 3600.0
@@ -511,9 +549,9 @@ async def _yahoo_price_check(client: httpx.AsyncClient, stock: dict[str, Any]) -
 
 async def test_market_data_quality(root_dir: str | Path, include_live: bool = False) -> dict[str, Any]:
     cache_path = Path(root_dir) / "data" / "stocks_cache.json"
-    cache = read_json_file(cache_path)
+    cache = read_tiered_cache(root_dir, cache_path, "stocks_cache", max_age_hours=168.0, expected_type=dict)
     if not cache or not cache.get("stocks"):
-        return {"ok": False, "error": f"Cache de ações não encontrado em {cache_path}"}
+        return {"ok": False, "error": "Cache de ações não encontrado."}
 
     stocks: list[dict[str, Any]] = list(cache["stocks"])
     cache_age_hours: float | None = None

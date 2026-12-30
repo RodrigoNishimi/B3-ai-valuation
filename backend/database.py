@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -10,14 +11,15 @@ from typing import Any
 
 from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, create_engine, delete, event, inspect, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy.pool import NullPool
 
 from backend.storage import ensure_directory, read_json_file, resolve_runtime_root, write_json_file
+from backend.time_utils import now_utc
 
-
-def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+logger = logging.getLogger("b3.database")
+_utcnow = now_utc
 
 
 class Base(DeclarativeBase):
@@ -110,13 +112,15 @@ def _ensure_user_oauth_columns(engine: Engine) -> None:
     if "users" not in insp.get_table_names():
         return
     existing = {c["name"] for c in insp.get_columns("users")}
+    is_pg = engine.dialect.name == "postgresql"
+    add_prefix = "ALTER TABLE users ADD COLUMN IF NOT EXISTS" if is_pg else "ALTER TABLE users ADD COLUMN"
     stmts: list[str] = []
     if "google_sub" not in existing:
-        stmts.append("ALTER TABLE users ADD COLUMN google_sub VARCHAR(128)")
+        stmts.append(f"{add_prefix} google_sub VARCHAR(128)")
     if "avatar_url" not in existing:
-        stmts.append("ALTER TABLE users ADD COLUMN avatar_url VARCHAR(512)")
+        stmts.append(f"{add_prefix} avatar_url VARCHAR(512)")
     if "auth_provider" not in existing:
-        stmts.append("ALTER TABLE users ADD COLUMN auth_provider VARCHAR(20) NOT NULL DEFAULT 'local'")
+        stmts.append(f"{add_prefix} auth_provider VARCHAR(20) NOT NULL DEFAULT 'local'")
     if not stmts:
         return
     with engine.begin() as conn:
@@ -144,6 +148,8 @@ def get_engine(root_dir: str | Path) -> Engine:
             def _set_sqlite_pragma(dbapi_connection, _connection_record):
                 cursor = dbapi_connection.cursor()
                 cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.execute("PRAGMA busy_timeout=5000")
                 cursor.close()
         else:
             kwargs: dict[str, Any] = {"future": True}
@@ -162,9 +168,13 @@ def get_engine(root_dir: str | Path) -> Engine:
 
 def get_session(root_dir: str | Path) -> Session:
     db_url = get_database_url(root_dir)
-    if db_url not in _SESSIONMAKERS:
+    with _ENGINES_LOCK:
+        maker = _SESSIONMAKERS.get(db_url)
+    if maker is None:
         get_engine(root_dir)
-    return _SESSIONMAKERS[db_url]()
+        with _ENGINES_LOCK:
+            maker = _SESSIONMAKERS[db_url]
+    return maker()
 
 
 def dispose_all_engines() -> None:
@@ -182,12 +192,12 @@ def is_db_cache_enabled() -> bool:
     return bool(os.getenv("DATABASE_URL", "").strip())
 
 
-def read_db_market_cache(
+def _read_db_market_cache_entry(
     root_dir: str | Path,
     cache_key: str,
     max_age_hours: float = 24.0,
     expected_type: type | tuple[type, ...] = (dict, list),
-) -> Any | None:
+) -> tuple[Any, float] | None:
     try:
         with get_session(root_dir) as session:
             row = session.get(MarketCache, cache_key)
@@ -199,25 +209,44 @@ def read_db_market_cache(
             if (_utcnow() - updated) > timedelta(hours=max_age_hours):
                 return None
             data = json.loads(row.payload_json)
-            return data if isinstance(data, expected_type) else None
-    except Exception:
+            if not isinstance(data, expected_type):
+                return None
+            return data, updated.timestamp()
+    except Exception as exc:
+        logger.warning("read_db_market_cache(%s) failed: %s", cache_key, exc)
         return None
+
+
+def read_db_market_cache(
+    root_dir: str | Path,
+    cache_key: str,
+    max_age_hours: float = 24.0,
+    expected_type: type | tuple[type, ...] = (dict, list),
+) -> Any | None:
+    entry = _read_db_market_cache_entry(
+        root_dir,
+        cache_key,
+        max_age_hours=max_age_hours,
+        expected_type=expected_type,
+    )
+    return entry[0] if entry is not None else None
 
 
 def write_db_market_cache(root_dir: str | Path, cache_key: str, payload: dict[str, Any] | list[Any]) -> None:
     try:
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        with get_session(root_dir) as session:
-            row = session.get(MarketCache, cache_key)
-            if row is None:
-                row = MarketCache(cache_key=cache_key, payload_json=raw, updated_at=_utcnow())
-                session.add(row)
-            else:
-                row.payload_json = raw
-                row.updated_at = _utcnow()
-            session.commit()
-    except Exception:
-        pass
+        now = _utcnow()
+        for attempt in range(2):
+            try:
+                with get_session(root_dir) as session:
+                    session.merge(MarketCache(cache_key=cache_key, payload_json=raw, updated_at=now))
+                    session.commit()
+                return
+            except IntegrityError:
+                if attempt == 1:
+                    raise
+    except Exception as exc:
+        logger.warning("write_db_market_cache(%s) failed: %s", cache_key, exc)
 
 
 def delete_expired_db_caches(root_dir: str | Path, key_prefix: str, max_age_hours: float = 24.0) -> int:
@@ -232,8 +261,18 @@ def delete_expired_db_caches(root_dir: str | Path, key_prefix: str, max_age_hour
             )
             session.commit()
             return int(res.rowcount or 0)
-    except Exception:
+    except Exception as exc:
+        logger.warning("delete_expired_db_caches(%s) failed: %s", key_prefix, exc)
         return 0
+
+
+def _hydrate_local_cache(cache_path: Path, data: Any, updated_ts: float | None = None) -> None:
+    try:
+        write_json_file(cache_path, data)
+        if updated_ts is not None and updated_ts > 0:
+            os.utime(cache_path, (updated_ts, updated_ts))
+    except Exception as exc:
+        logger.warning("hydrate_local_cache(%s) failed: %s", cache_path.name, exc)
 
 
 def read_tiered_cache(
@@ -253,19 +292,18 @@ def read_tiered_cache(
         except Exception:
             pass
     if is_db_cache_enabled():
-        db_cached = read_db_market_cache(
+        db_entry = _read_db_market_cache_entry(
             root_dir,
             cache_key,
             max_age_hours=max_age_hours,
             expected_type=expected_type,
         )
-        if isinstance(db_cached, expected_type) and bool(db_cached):
-            if cache_path is not None:
-                try:
-                    write_json_file(cache_path, db_cached)
-                except Exception:
-                    pass
-            return db_cached
+        if db_entry is not None:
+            db_cached, db_ts = db_entry
+            if bool(db_cached):
+                if cache_path is not None:
+                    _hydrate_local_cache(cache_path, db_cached, updated_ts=db_ts)
+                return db_cached
     return None
 
 
@@ -277,24 +315,25 @@ def load_tiered_dict_cache(
 ) -> dict[str, Any]:
     if cache_path.exists():
         try:
-            cached = read_json_file(cache_path)
-            if isinstance(cached, dict) and bool(cached):
-                return cached
+            age_hours = (time.time() - cache_path.stat().st_mtime) / 3600.0
+            if age_hours < max_age_hours:
+                cached = read_json_file(cache_path)
+                if isinstance(cached, dict) and bool(cached):
+                    return cached
         except Exception:
             pass
     if is_db_cache_enabled():
-        db_cached = read_db_market_cache(
+        db_entry = _read_db_market_cache_entry(
             root_dir,
             cache_key,
             max_age_hours=max_age_hours,
             expected_type=dict,
         )
-        if isinstance(db_cached, dict) and bool(db_cached):
-            try:
-                write_json_file(cache_path, db_cached)
-            except Exception:
-                pass
-            return db_cached
+        if db_entry is not None:
+            db_cached, db_ts = db_entry
+            if isinstance(db_cached, dict) and bool(db_cached):
+                _hydrate_local_cache(cache_path, db_cached, updated_ts=db_ts)
+                return db_cached
     return {}
 
 

@@ -318,6 +318,28 @@
         assert(prompt.includes('2024: R$ 7,93') && prompt.includes('R$ 6,45'), 'Deve incluir histórico Yahoo 5A');
       });
 
+      test('Segurança', 'escapeHtml, sanitizeHttpUrl e sanitizeCssColor', () => {
+        assert(VC.escapeHtml('<script>"x"</script>').includes('&lt;script&gt;&quot;x&quot;&lt;/script&gt;'), 'escapeHtml deve escapar HTML');
+        assertEq(VC.sanitizeHttpUrl('javascript:alert(1)'), '', 'sanitizeHttpUrl deve bloquear javascript:');
+        assertEq(VC.sanitizeHttpUrl('data:text/html,<b>x</b>'), '', 'sanitizeHttpUrl deve bloquear data:');
+        assert(VC.sanitizeHttpUrl('https://www.rad.cvm.gov.br/doc?a=1').startsWith('https://'), 'sanitizeHttpUrl deve permitir https');
+        assertEq(VC.sanitizeCssColor('#ff00aa'), '#ff00aa', 'sanitizeCssColor deve aceitar hex');
+        assertEq(VC.sanitizeCssColor('red;background:url(x)', '#123456'), '#123456', 'sanitizeCssColor deve bloquear CSS injection');
+      });
+
+      test('Segurança', 'mdToHtml protege código inline, renderiza tabela e bloqueia HTML', () => {
+        const html = VC.mdToHtml('### Título\n| A | B |\n|---|---|\n| `x*y*z` | <img src=x onerror=alert(1)> |');
+        assert(html.includes('<table class="md-table">'), 'Deve renderizar tabela Markdown');
+        assert(html.includes('<code>x*y*z</code>'), 'Não deve corromper * dentro de code');
+        assert(!html.includes('<img src='), 'Não deve permitir HTML bruto');
+      });
+
+      test('Valuation', 'Fallback de FCL por ação usa 0.85 (paridade backend)', () => {
+        const enriched = VC.enrichStock({ ticker: 'TEST3', price: 20, dy: 8, pl: 5, pvp: 1, lpa: 4, vpa: 20, fclPerShare: 0, roe: 20 }, { bazinRate: 6, grahamCoef: 22.5, lynchGrowth: 3, dcfGrowth: 6, dcfDiscount: 14.5, dcfPerp: 2.5 }, 13.75);
+        const expected = VC.calcDcfPrice(4 * 0.85, 6, 14.5, 2.5);
+        assertApprox(enriched.valuations.dcfPrice, expected, 0.01, 'FCL fallback deve usar 0.85 * LPA');
+      });
+
       // Render Summary & Expose Result
       const passed = results.filter(r => r.passed).length;
       const failed = results.length - passed;
@@ -332,9 +354,9 @@
       document.getElementById('resultsBody').innerHTML = results.map(r => `
         <tr>
           <td class="${r.passed ? 'status-pass' : 'status-fail'}">${r.passed ? 'PASS' : 'FAIL'}</td>
-          <td>${r.suite}</td>
-          <td>${r.name}</td>
-          <td class="${r.passed ? '' : 'err-detail'}">${r.detail}</td>
+          <td>${VC.escapeHtml(r.suite)}</td>
+          <td>${VC.escapeHtml(r.name)}</td>
+          <td class="${r.passed ? '' : 'err-detail'}">${VC.escapeHtml(r.detail)}</td>
         </tr>
       `).join('');
     })();

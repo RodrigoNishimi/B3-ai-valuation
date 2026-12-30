@@ -866,7 +866,7 @@ def test_dashboard_twr_sparklines_evolution_and_allocations() -> None:
     ]
     divs = [{"id": "d1", "payDate": "2026-06-10", "ticker": "PETR4", "assetClass": "acao", "netValue": 30.0}]
     hist = {
-        "PETR4": {"2025-12-31": 33.0, "2026-06-10": 36.0, "2026-12-22": 40.0},
+        "PETR4": {"2025-11-30": 32.0, "2025-12-31": 33.0, "2026-06-10": 36.0, "2026-12-22": 40.0},
         "XPLG11": {"2026-06-10": 102.0, "2026-12-22": 105.0},
     }
     res_twr = compute_portfolio_twr_series(txs, divs, hist, {"PETR4": 40.0, "XPLG11": 105.0}, as_of=date(2026, 12, 22))

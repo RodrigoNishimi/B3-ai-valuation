@@ -18,6 +18,7 @@ import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Request, Response
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
 from backend.database import (
     User,
@@ -30,8 +31,9 @@ from backend.database import (
     is_postgres_url,
 )
 from backend.storage import get_app_secret, get_default_config, read_json_file
+from backend.time_utils import now_utc, sanitize_http_url
 from backend.vault import (
-    PBKDF2_ITERATIONS,
+    VaultDecryptionError,
     VaultLockedError,
     _derive_fernet_key,
     _normalize_vault_data,
@@ -48,12 +50,12 @@ GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
 PASSWORD_HASH_ITERATIONS = 600_000
+MAX_PASSWORD_LENGTH = 128
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_SAFE_HOST_RE = re.compile(r"^[a-zA-Z0-9._:-]+$")
 _USER_UNLOCKED_KEYS: dict[tuple[str, str], bytes] = {}
-
-
-def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+_DUMMY_PW_SALT = b"b3-dummy-salt-00"
+_utcnow = now_utc
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -182,8 +184,14 @@ def set_session_cookie(response: Response, request: Request, root_dir: str | Pat
     )
 
 
-def clear_session_cookie(response: Response) -> None:
-    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+def clear_session_cookie(response: Response, request: Request | None = None) -> None:
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request) if request is not None else False,
+    )
 
 
 # ===== Google OAuth 2.0 Helpers =====
@@ -202,9 +210,11 @@ def build_public_base_url(request: Request) -> str:
     if env_base:
         return env_base
     xf_proto = str(request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-    scheme = xf_proto or str(request.url.scheme or "http").lower()
+    raw_scheme = xf_proto or str(request.url.scheme or "http").lower()
+    scheme = raw_scheme if raw_scheme in ("http", "https") else "https"
     xf_host = str(request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
-    host = xf_host or str(request.headers.get("host") or request.url.netloc).strip()
+    raw_host = xf_host or str(request.headers.get("host") or request.url.netloc).strip()
+    host = raw_host if _SAFE_HOST_RE.fullmatch(raw_host) else str(request.url.netloc).strip()
     return f"{scheme}://{host}"
 
 
@@ -253,8 +263,14 @@ def set_oauth_state_cookie(response: Response, request: Request, state_token: st
     )
 
 
-def clear_oauth_state_cookie(response: Response) -> None:
-    response.delete_cookie(key=OAUTH_STATE_COOKIE_NAME, path="/")
+def clear_oauth_state_cookie(response: Response, request: Request | None = None) -> None:
+    response.delete_cookie(
+        key=OAUTH_STATE_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request) if request is not None else False,
+    )
 
 
 def build_google_authorize_url(client_id: str, redirect_uri: str, state: str) -> str:
@@ -305,7 +321,7 @@ async def exchange_google_code_for_userinfo(code: str, redirect_uri: str) -> dic
     if not sub or not email or email_verified is not True:
         raise ValueError("Conta Google sem e-mail verificado.")
     name = str(info.get("name") or email.split("@")[0]).strip()[:120]
-    picture = str(info.get("picture") or "").strip()[:512]
+    picture = sanitize_http_url(str(info.get("picture") or ""))[:512]
     return {"sub": sub, "email": email, "name": name, "picture": picture}
 
 
@@ -326,36 +342,18 @@ def has_legacy_local_vault(root_dir: str | Path, legacy_root_dir: str | Path | N
     return (check_root / "data" / "portfolio_vault.enc").exists()
 
 
-# ===== User Account CRUD =====
-def register_user(
+def _load_legacy_import_bundle(
     root_dir: str | Path,
-    name: str,
-    email: str,
-    password: str,
-    import_local_data: bool = False,
-    legacy_root_dir: str | Path | None = None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    clean_name = str(name or "").strip()
-    clean_email = str(email or "").strip().lower()
-    raw_pw = str(password or "")
-
-    if len(clean_name) < 2:
-        raise ValueError("Informe seu nome (mínimo 2 caracteres).")
-    if not _EMAIL_RE.match(clean_email):
-        raise ValueError("Informe um e-mail válido.")
-    if len(raw_pw) < 6:
-        raise ValueError("A senha deve ter pelo menos 6 caracteres.")
-
-    user_id = str(uuid.uuid4())
-    legacy_imported = False
-    legacy_note = ""
-
+    legacy_root_dir: str | Path | None,
+    import_local_data: bool,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], bool, str]:
     initial_portfolio = default_vault_data()
     initial_state = _empty_user_state()
     initial_config = get_default_config()
+    legacy_imported = False
+    legacy_note = ""
 
-    check_legacy = has_legacy_local_vault(root_dir, legacy_root_dir=legacy_root_dir)
-    if import_local_data and check_legacy:
+    if import_local_data and has_legacy_local_vault(root_dir, legacy_root_dir=legacy_root_dir):
         src_root = Path(legacy_root_dir) if legacy_root_dir is not None else Path(root_dir)
         try:
             initial_portfolio = _normalize_vault_data(read_vault(src_root))
@@ -386,56 +384,96 @@ def register_user(
                         merged[k] = v
                 initial_config = merged
 
-    with get_session(root_dir) as session:
-        existing = session.scalar(select(User).where(User.email == clean_email))
-        if existing is not None:
-            raise FileExistsError("Este e-mail já está cadastrado.")
+    return initial_portfolio, initial_state, initial_config, legacy_imported, legacy_note
 
-        user = User(
-            id=user_id,
-            email=clean_email,
-            name=clean_name[:120],
-            password_hash=hash_password(raw_pw),
-            token_version=1,
-            created_at=_utcnow(),
+
+def _create_initial_user_records(
+    session: Any,
+    root_dir: str | Path,
+    user_id: str,
+    initial_portfolio: dict[str, Any],
+    initial_state: dict[str, Any],
+    initial_config: dict[str, Any],
+) -> None:
+    p_salt = os.urandom(16)
+    p_key = _derive_server_user_key(root_dir, user_id, p_salt, purpose="vault")
+    p_token = Fernet(p_key).encrypt(
+        json.dumps(_normalize_vault_data(initial_portfolio), ensure_ascii=False).encode("utf-8")
+    ).decode("utf-8")
+    session.add(
+        UserPortfolio(
+            user_id=user_id,
+            vault_mode="server",
+            vault_salt=base64.b64encode(p_salt).decode("ascii"),
+            encrypted_payload=p_token,
+            updated_at=_utcnow(),
         )
-        session.add(user)
-        session.flush()
+    )
+    session.add(
+        UserState(
+            user_id=user_id,
+            state_json=json.dumps(initial_state, ensure_ascii=False),
+            updated_at=_utcnow(),
+        )
+    )
+    cfg_to_store = _prepare_config_for_storage(root_dir, user_id, initial_config)
+    session.add(
+        UserConfig(
+            user_id=user_id,
+            config_json=json.dumps(cfg_to_store, ensure_ascii=False),
+            updated_at=_utcnow(),
+        )
+    )
 
-        # Encrypted portfolio row
-        p_salt = os.urandom(16)
-        p_key = _derive_server_user_key(root_dir, user_id, p_salt, purpose="vault")
-        p_token = Fernet(p_key).encrypt(json.dumps(_normalize_vault_data(initial_portfolio), ensure_ascii=False).encode("utf-8")).decode("utf-8")
-        session.add(
-            UserPortfolio(
-                user_id=user_id,
-                vault_mode="server",
-                vault_salt=base64.b64encode(p_salt).decode("ascii"),
-                encrypted_payload=p_token,
-                updated_at=_utcnow(),
+
+# ===== User Account CRUD =====
+def register_user(
+    root_dir: str | Path,
+    name: str,
+    email: str,
+    password: str,
+    import_local_data: bool = False,
+    legacy_root_dir: str | Path | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    clean_name = str(name or "").strip()
+    clean_email = str(email or "").strip().lower()
+    raw_pw = str(password or "")
+
+    if len(clean_name) < 2:
+        raise ValueError("Informe seu nome (mínimo 2 caracteres).")
+    if not _EMAIL_RE.match(clean_email):
+        raise ValueError("Informe um e-mail válido.")
+    if len(raw_pw) < 6:
+        raise ValueError("A senha deve ter pelo menos 6 caracteres.")
+    if len(raw_pw) > MAX_PASSWORD_LENGTH:
+        raise ValueError(f"A senha deve ter no máximo {MAX_PASSWORD_LENGTH} caracteres.")
+
+    user_id = str(uuid.uuid4())
+    initial_portfolio, initial_state, initial_config, legacy_imported, legacy_note = _load_legacy_import_bundle(
+        root_dir, legacy_root_dir, import_local_data
+    )
+
+    try:
+        with get_session(root_dir) as session:
+            existing = session.scalar(select(User).where(User.email == clean_email))
+            if existing is not None:
+                raise FileExistsError("Este e-mail já está cadastrado.")
+
+            user = User(
+                id=user_id,
+                email=clean_email,
+                name=clean_name[:120],
+                password_hash=hash_password(raw_pw),
+                token_version=1,
+                created_at=_utcnow(),
             )
-        )
-
-        # User state row
-        session.add(
-            UserState(
-                user_id=user_id,
-                state_json=json.dumps(initial_state, ensure_ascii=False),
-                updated_at=_utcnow(),
-            )
-        )
-
-        # User config row (apiKey encrypted per user)
-        cfg_to_store = _prepare_config_for_storage(root_dir, user_id, initial_config)
-        session.add(
-            UserConfig(
-                user_id=user_id,
-                config_json=json.dumps(cfg_to_store, ensure_ascii=False),
-                updated_at=_utcnow(),
-            )
-        )
-        session.commit()
-        serialized = _serialize_user(user)
+            session.add(user)
+            session.flush()
+            _create_initial_user_records(session, root_dir, user_id, initial_portfolio, initial_state, initial_config)
+            session.commit()
+            serialized = _serialize_user(user)
+    except IntegrityError as exc:
+        raise FileExistsError("Este e-mail já está cadastrado.") from exc
 
     return serialized, {"legacyImported": legacy_imported, "legacyNote": legacy_note}
 
@@ -443,11 +481,13 @@ def register_user(
 def authenticate_user(root_dir: str | Path, email: str, password: str) -> dict[str, Any] | None:
     clean_email = str(email or "").strip().lower()
     raw_pw = str(password or "")
-    if not clean_email or not raw_pw:
+    if not clean_email or not raw_pw or len(raw_pw) > MAX_PASSWORD_LENGTH:
         return None
     with get_session(root_dir) as session:
         user = session.scalar(select(User).where(User.email == clean_email))
-        if user is None:
+        if user is None or not user.password_hash or user.password_hash == OAUTH_ONLY_PW_MARKER:
+            # Equalize response timing to reduce email/provider enumeration
+            hashlib.pbkdf2_hmac("sha256", raw_pw.encode("utf-8"), _DUMMY_PW_SALT, PASSWORD_HASH_ITERATIONS)
             return None
         if not verify_password(raw_pw, user.password_hash):
             return None
@@ -485,6 +525,8 @@ def change_user_password(root_dir: str | Path, user_id: str, current_password: s
     new_pw = str(new_password or "")
     if len(new_pw) < 6:
         raise ValueError("A nova senha deve ter pelo menos 6 caracteres.")
+    if len(new_pw) > MAX_PASSWORD_LENGTH:
+        raise ValueError(f"A nova senha deve ter no máximo {MAX_PASSWORD_LENGTH} caracteres.")
     with get_session(root_dir) as session:
         user = session.get(User, user_id)
         if user is None:
@@ -512,7 +554,7 @@ def login_or_register_google_user(
     clean_sub = str(sub or "").strip()
     clean_email = str(email or "").strip().lower()
     clean_name = str(name or "").strip()[:120] or clean_email.split("@")[0]
-    clean_pic = str(picture or "").strip()[:512]
+    clean_pic = sanitize_http_url(str(picture or ""))[:512]
     if not clean_sub or not _EMAIL_RE.match(clean_email):
         raise ValueError("Dados da conta Google inválidos.")
 
@@ -534,95 +576,41 @@ def login_or_register_google_user(
                 by_email.avatar_url = clean_pic
             has_pw = bool(by_email.password_hash and by_email.password_hash != OAUTH_ONLY_PW_MARKER)
             by_email.auth_provider = "both" if has_pw else "google"
+            # Revoke pre-link sessions on account linking
+            by_email.token_version = int(by_email.token_version or 1) + 1
             session.commit()
             return _serialize_user(by_email), {"created": False, "linked": True, "legacyImported": False, "legacyNote": ""}
 
     # New Google user: optionally import legacy local vault if first account
     user_id = str(uuid.uuid4())
-    legacy_imported = False
-    legacy_note = ""
-    initial_portfolio = default_vault_data()
-    initial_state = _empty_user_state()
-    initial_config = get_default_config()
+    initial_portfolio, initial_state, initial_config, legacy_imported, legacy_note = _load_legacy_import_bundle(
+        root_dir, legacy_root_dir, import_local_data
+    )
 
-    check_legacy = has_legacy_local_vault(root_dir, legacy_root_dir=legacy_root_dir)
-    if import_local_data and check_legacy:
-        src_root = Path(legacy_root_dir) if legacy_root_dir is not None else Path(root_dir)
-        try:
-            initial_portfolio = _normalize_vault_data(read_vault(src_root))
-            legacy_imported = True
-        except VaultLockedError:
-            legacy_note = "Cofre local legado estava bloqueado por senha e não foi importado automaticamente."
-        except Exception:
-            legacy_note = "Não foi possível ler o cofre local legado; conta criada com carteira vazia."
-
-        legacy_state_path = src_root / "data" / "user_state.json"
-        if legacy_state_path.exists():
-            ls = read_json_file(legacy_state_path)
-            if isinstance(ls, dict):
-                initial_state = {
-                    "favorites": ls.get("favorites") if isinstance(ls.get("favorites"), list) else [],
-                    "portfolio": ls.get("portfolio") if isinstance(ls.get("portfolio"), list) else [],
-                    "projections": ls.get("projections") if isinstance(ls.get("projections"), dict) else {},
-                    "presets": ls.get("presets") if isinstance(ls.get("presets"), dict) else {},
-                }
-
-        legacy_cfg_path = src_root / "data" / "config.json"
-        if legacy_cfg_path.exists():
-            lc = read_json_file(legacy_cfg_path)
-            if isinstance(lc, dict):
-                merged = get_default_config()
-                for k, v in lc.items():
-                    if v is not None:
-                        merged[k] = v
-                initial_config = merged
-
-    with get_session(root_dir) as session:
-        user = User(
-            id=user_id,
-            email=clean_email,
-            name=clean_name,
-            password_hash=OAUTH_ONLY_PW_MARKER,
-            google_sub=clean_sub,
-            avatar_url=clean_pic or None,
-            auth_provider="google",
-            token_version=1,
-            created_at=_utcnow(),
-        )
-        session.add(user)
-        session.flush()
-
-        p_salt = os.urandom(16)
-        p_key = _derive_server_user_key(root_dir, user_id, p_salt, purpose="vault")
-        p_token = Fernet(p_key).encrypt(
-            json.dumps(_normalize_vault_data(initial_portfolio), ensure_ascii=False).encode("utf-8")
-        ).decode("utf-8")
-        session.add(
-            UserPortfolio(
-                user_id=user_id,
-                vault_mode="server",
-                vault_salt=base64.b64encode(p_salt).decode("ascii"),
-                encrypted_payload=p_token,
-                updated_at=_utcnow(),
+    try:
+        with get_session(root_dir) as session:
+            user = User(
+                id=user_id,
+                email=clean_email,
+                name=clean_name,
+                password_hash=OAUTH_ONLY_PW_MARKER,
+                google_sub=clean_sub,
+                avatar_url=clean_pic or None,
+                auth_provider="google",
+                token_version=1,
+                created_at=_utcnow(),
             )
-        )
-        session.add(
-            UserState(
-                user_id=user_id,
-                state_json=json.dumps(initial_state, ensure_ascii=False),
-                updated_at=_utcnow(),
-            )
-        )
-        cfg_to_store = _prepare_config_for_storage(root_dir, user_id, initial_config)
-        session.add(
-            UserConfig(
-                user_id=user_id,
-                config_json=json.dumps(cfg_to_store, ensure_ascii=False),
-                updated_at=_utcnow(),
-            )
-        )
-        session.commit()
-        return _serialize_user(user), {"created": True, "linked": False, "legacyImported": legacy_imported, "legacyNote": legacy_note}
+            session.add(user)
+            session.flush()
+            _create_initial_user_records(session, root_dir, user_id, initial_portfolio, initial_state, initial_config)
+            session.commit()
+            return _serialize_user(user), {"created": True, "linked": False, "legacyImported": legacy_imported, "legacyNote": legacy_note}
+    except IntegrityError:
+        with get_session(root_dir) as session:
+            existing = session.scalar(select(User).where(User.email == clean_email))
+            if existing is not None:
+                return _serialize_user(existing), {"created": False, "linked": False, "legacyImported": False, "legacyNote": ""}
+        raise
 
 
 # ===== Per-User Encrypted Portfolio Vault =====
@@ -663,10 +651,12 @@ def read_user_portfolio(root_dir: str | Path, user_id: str) -> dict[str, Any]:
         raw = Fernet(key).decrypt(token)
         parsed = json.loads(raw.decode("utf-8"))
         return _normalize_vault_data(parsed)
-    except InvalidToken:
+    except InvalidToken as exc:
         if mode == "password":
-            raise VaultLockedError("Chave do cofre inválida. Desbloqueie novamente.")
-        return default_vault_data()
+            raise VaultLockedError("Chave do cofre inválida. Desbloqueie novamente.") from exc
+        raise VaultDecryptionError(
+            "Não foi possível descriptografar sua carteira na nuvem. Verifique a configuração de segurança (APP_SECRET_KEY)."
+        ) from exc
 
 
 def write_user_portfolio(root_dir: str | Path, user_id: str, data: dict[str, Any]) -> None:
@@ -709,6 +699,8 @@ def write_user_portfolio(root_dir: str | Path, user_id: str, data: dict[str, Any
 
 
 def unlock_user_vault(root_dir: str | Path, user_id: str, password: str) -> bool:
+    if not password or len(str(password)) > MAX_PASSWORD_LENGTH:
+        return False
     with get_session(root_dir) as session:
         row = session.get(UserPortfolio, user_id)
         if row is None or str(row.vault_mode or "server") != "password":
@@ -741,12 +733,16 @@ def set_user_vault_password(root_dir: str | Path, user_id: str, current_password
             raise ValueError("Senha mestra atual do cofre incorreta.")
 
     data = read_user_portfolio(root_dir, user_id)
-    new_pw = str(new_password or "").strip()
+    new_pw = str(new_password or "")
     payload_bytes = json.dumps(_normalize_vault_data(data), ensure_ascii=False).encode("utf-8")
 
     if new_pw:
+        if os.getenv("VERCEL") == "1":
+            raise ValueError("Senha secundária do cofre local não está disponível na nuvem.")
         if len(new_pw) < 6:
             raise ValueError("A nova senha mestra deve ter pelo menos 6 caracteres.")
+        if len(new_pw) > MAX_PASSWORD_LENGTH:
+            raise ValueError(f"A nova senha mestra deve ter no máximo {MAX_PASSWORD_LENGTH} caracteres.")
         salt = os.urandom(16)
         new_key = _derive_fernet_key(new_pw, salt)
         new_mode = "password"

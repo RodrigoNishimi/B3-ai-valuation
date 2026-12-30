@@ -39,66 +39,17 @@ const state = {
     portfolio: false,
     positiveAll: false
   },
-  bazinMode: '12M',
-  currentTicker: null,
-  currentDetail: null,
-  currentIntel: null,
   currentIntelTab: 'news',
-  detailBazinBase: '12M',
-  autoSyncTimer: null
+  detailBazinBase: '12M'
 };
 
 const {
+  escapeHtml, sanitizeHttpUrl, mdToHtml, copyTextToClipboard,
   parsePt, fmtMoney, fmtPct, fmtNum, fmtInt,
-  calcDcfPrice, computeQuantAi, enrichStock, filterAndSortStocks,
+  calcBazin, calcGraham, calcPeterLynch, calcDcfPrice, calcProjectedTarget,
+  computeQuantAi, enrichStock, filterAndSortStocks,
   buildWebAiRankingPrompt, buildWebAiStockPrompt
 } = window.ValuationCore;
-
-function escapeHtml(str) {
-  return String(str ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function mdToHtml(md) {
-  const safe = escapeHtml(md || '');
-  const lines = safe.split(/\r?\n/);
-  let html = '';
-  let inList = false;
-  for (const raw of lines) {
-    const line = raw.trim();
-    if (!line) {
-      if (inList) { html += '</ul>'; inList = false; }
-      continue;
-    }
-    const fmtInline = (t) => t
-      .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-      .replace(/\*([^*]+?)\*/g, '<em>$1</em>')
-      .replace(/`(.+?)`/g, '<code>$1</code>');
-
-    if (line.startsWith('### ')) {
-      if (inList) { html += '</ul>'; inList = false; }
-      html += `<h3>${fmtInline(line.slice(4))}</h3>`;
-    } else if (line.startsWith('## ')) {
-      if (inList) { html += '</ul>'; inList = false; }
-      html += `<h3>${fmtInline(line.slice(3))}</h3>`;
-    } else if (/^[-*]\s+/.test(line)) {
-      if (!inList) { html += '<ul>'; inList = true; }
-      html += `<li>${fmtInline(line.replace(/^[-*]\s+/, ''))}</li>`;
-    } else if (/^\d+\.\s+/.test(line)) {
-      if (!inList) { html += '<ul>'; inList = true; }
-      html += `<li>${fmtInline(line)}</li>`;
-    } else {
-      if (inList) { html += '</ul>'; inList = false; }
-      html += `<p>${fmtInline(line)}</p>`;
-    }
-  }
-  if (inList) html += '</ul>';
-  return html;
-}
 
 function showToast(msg) {
   const el = document.getElementById('toast');
@@ -264,8 +215,9 @@ function renderRankingTable() {
         <td class="rank-num">#${displayRank}</td>
         <td class="td-ticker">
           <div class="ticker-cell">
-            <img class="ticker-logo" src="${escapeHtml(s.logo)}" alt="${escapeHtml(s.ticker)}" onerror="this.style.display='none';this.nextElementSibling.style.display='inline-flex';" />
-            <span class="ticker-fallback" style="display:none;">${escapeHtml(initials)}</span>
+            ${sanitizeHttpUrl(s.logo)
+              ? `<img class="ticker-logo" src="${escapeHtml(sanitizeHttpUrl(s.logo))}" alt="${escapeHtml(s.ticker)}" /><span class="ticker-fallback" style="display:none;">${escapeHtml(initials)}</span>`
+              : `<span class="ticker-fallback" style="display:inline-flex;">${escapeHtml(initials)}</span>`}
             <div>
               <span class="ticker-sym">${escapeHtml(s.ticker)}</span>
               <div class="ticker-name-sub" title="${escapeHtml(s.companyName || '')}">${escapeHtml(s.companyName && s.companyName !== s.ticker ? s.companyName : '')}</div>
@@ -281,7 +233,7 @@ function renderRankingTable() {
         <td>${s.dlEbitda !== null ? fmtNum(s.dlEbitda) : '—'}</td>
         <td class="col-bazin"><span class="val-above">${fmtMoney(v.bazinPrice)}</span>${upTag(v.bazinUpside)}</td>
         <td class="col-graham"><span class="val-above">${fmtMoney(v.grahamPrice)}</span>${upTag(v.grahamUpside)}</td>
-        <td class="col-lynch"><span class="${v.lynchRatio >= 1.5 ? 'txt-green' : (v.lynchRatio < 1 ? 'txt-red' : '')}">${fmtNum(v.lynchRatio)}</span></td>
+        <td class="col-lynch"><span class="${v.lynchRatio !== null && Number.isFinite(v.lynchRatio) ? (v.lynchRatio >= 1.5 ? 'txt-green' : (v.lynchRatio < 1 ? 'txt-red' : '')) : ''}">${fmtNum(v.lynchRatio)}</span></td>
         <td class="col-dcf"><span class="val-above">${fmtMoney(v.dcfPrice)}</span>${upTag(v.dcfUpside)}</td>
         <td><span class="score-badge ${scoreCls}">${s.aiScore}</span></td>
       </tr>
@@ -492,7 +444,7 @@ function refreshAiHubModal() {
 
   if (chosen.length === 0) {
     tickersBar.innerHTML = '<span class="muted-note">Nenhuma ação encontrada nesta origem. Marque checkboxes na tabela ou escolha outro atalho acima.</span>';
-    textarea.value = 'Nenhuma ação selecionada para gerar o prompt. Selecione ações na tabela ou clique em "Top 5 Ranking" / "Top 10 Ranking" acima.';
+    textarea.value = 'Nenhuma ação selecionada para gerar o prompt. Selecione ações na tabela ou clique em "Top 10 Ranking" acima.';
     stats.textContent = '0 ações incluídas • 0 caracteres (~0 tokens) • 0 RPD gastos na API';
     btnCopy.disabled = true;
     btnCopyOpen.disabled = true;
@@ -518,7 +470,7 @@ function refreshAiHubModal() {
   }
 
   if (apiBody && !apiBody.dataset.hasResult) {
-    apiBody.innerHTML = `<div class="ai-hub-empty-state">Clique em <strong>Gerar Análise IA (${chosen.length})</strong> para consultar a API configurada (${escapeHtml(prov)}) com as ações selecionadas acima, ou mude para a aba <strong>Prompt IA Web (Gemini / ChatGPT)</strong> para copiar o prompt gratuito com pesquisa na internet.</div>`;
+    apiBody.innerHTML = `<div class="ai-hub-empty-state">Clique em <strong>Gerar Análise IA (${chosen.length})</strong> para consultar a API configurada (${escapeHtml(prov)}) com as ações selecionadas acima, ou mude para a aba <strong>Prompt IA</strong> para copiar o prompt gratuito com pesquisa na internet.</div>`;
   }
 
   const prompt = buildWebAiRankingPrompt({
@@ -623,14 +575,22 @@ async function openStockDetail(ticker) {
 
   // Populate immediate base data
   const params = getValuationParams();
-  const enriched = enrichStock(base, params);
+  const enriched = enrichStock(base, params, state.selic);
 
   document.getElementById('dTicker').textContent = base.ticker;
   document.getElementById('dCompanyName').textContent = base.companyName;
   const segEl = document.getElementById('dSegmentBadge');
   segEl.textContent = base.segmentoLabel;
   segEl.className = `seg-pill seg-${base.segmentoColor || 'slate'}`;
-  document.getElementById('dLogo').src = base.logo || '';
+  const dLogo = document.getElementById('dLogo');
+  const safeLogo = sanitizeHttpUrl(base.logo);
+  if (safeLogo) {
+    dLogo.style.display = '';
+    dLogo.src = safeLogo;
+  } else {
+    dLogo.removeAttribute('src');
+    dLogo.style.display = 'none';
+  }
   document.getElementById('dPriceHeader').textContent = fmtMoney(base.price);
 
   const chgEl = document.getElementById('dChangeHeader');
@@ -722,72 +682,65 @@ function recalculateDetailView() {
   if (!base) return;
   const price = base.price;
 
-  // 1. Bazin
+  // 1. Bazin (delegated to ValuationCore)
   const dpa = parsePt(document.getElementById('dBazinDpa').value) ?? 0;
   const bazinDy = parsePt(document.getElementById('dBazinDy').value) ?? 6.0;
-  const bazinPrice = (bazinDy > 0 && dpa > 0) ? dpa / (bazinDy / 100) : null;
-  const bazinMargin = (bazinPrice && price > 0) ? ((bazinPrice - price) / price) * 100 : null;
+  const bazinRes = calcBazin(dpa, bazinDy, price);
+  const bazinPrice = bazinRes.price;
+  const bazinMargin = bazinRes.upside;
 
   const bazinEl = document.getElementById('dBazinPrice');
   bazinEl.textContent = fmtMoney(bazinPrice);
-  bazinEl.className = (bazinPrice && bazinPrice >= price) ? 'txt-green' : 'txt-red';
+  bazinEl.className = (bazinPrice !== null && bazinPrice >= price) ? 'txt-green' : 'txt-red';
 
   const bazinMarginEl = document.getElementById('dBazinMargin');
   bazinMarginEl.textContent = fmtPct(bazinMargin);
   bazinMarginEl.className = (bazinMargin !== null && bazinMargin >= 0) ? 'txt-blue' : 'txt-red';
 
-  // 2. Graham
+  // 2. Graham (delegated to ValuationCore)
   const lpa = parsePt(document.getElementById('dGrahamLpa').value) ?? 0;
   const vpa = parsePt(document.getElementById('dGrahamVpa').value) ?? 0;
   const grahamCoef = getValuationParams().grahamCoef || 22.5;
-  const grahamPrice = (lpa > 0 && vpa > 0) ? Math.sqrt(grahamCoef * lpa * vpa) : null;
-  const grahamMargin = (grahamPrice && price > 0) ? ((grahamPrice - price) / price) * 100 : null;
+  const grahamRes = calcGraham(lpa, vpa, grahamCoef, price);
+  const grahamPrice = grahamRes.price;
+  const grahamMargin = grahamRes.upside;
 
   const grahamEl = document.getElementById('dGrahamPrice');
   grahamEl.textContent = fmtMoney(grahamPrice);
-  grahamEl.className = (grahamPrice && grahamPrice >= price) ? 'txt-green' : 'txt-red';
+  grahamEl.className = (grahamPrice !== null && grahamPrice >= price) ? 'txt-green' : 'txt-red';
 
   const gmEl = document.getElementById('dGrahamMargin');
   gmEl.textContent = fmtPct(grahamMargin);
   gmEl.className = (grahamMargin !== null && grahamMargin >= 0) ? 'txt-green' : 'txt-red';
 
-  // 3. Peter Lynch
+  // 3. Peter Lynch (delegated to ValuationCore)
   const dy12 = base.dy || 0;
   const lynchG = parsePt(document.getElementById('dLynchGrowth').value) ?? 0;
   const pl = base.pl || 0;
-  const lynchRatio = pl > 0 ? (dy12 + lynchG) / pl : null;
+  const lynchRes = calcPeterLynch(dy12, lynchG, pl);
+  const lynchRatio = lynchRes.ratio;
 
   const lrEl = document.getElementById('dLynchRatio');
   lrEl.textContent = fmtNum(lynchRatio);
-  lrEl.className = (lynchRatio >= 1.5) ? 'txt-green' : (lynchRatio < 1 ? 'txt-red' : 'txt-amber');
+  lrEl.className = (lynchRatio !== null && Number.isFinite(lynchRatio))
+    ? (lynchRatio >= 1.5 ? 'txt-green' : (lynchRatio < 1 ? 'txt-red' : 'txt-amber'))
+    : '';
+  document.getElementById('dLynchBadge').textContent = lynchRes.label;
 
-  const lBadge = document.getElementById('dLynchBadge');
-  if (!lynchRatio) lBadge.textContent = 'N/A';
-  else if (lynchRatio >= 2.0) lBadge.textContent = 'Excelente (>= 2,0)';
-  else if (lynchRatio >= 1.5) lBadge.textContent = 'Atrativo (>= 1,5)';
-  else if (lynchRatio >= 1.0) lBadge.textContent = 'Neutro (1,0–1,5)';
-  else lBadge.textContent = 'Caro (< 1,0)';
-
-  // 4. Preço Teto Projetivo
+  // 4. Preço Teto Projetivo (delegated to ValuationCore — never defaults shares to 1!)
   const projDy = parsePt(document.getElementById('dProjDy').value) ?? 9;
   const projPayout = parsePt(document.getElementById('dProjPayout').value) ?? 80;
   const projLucro = parsePt(document.getElementById('dProjLucro').value) ?? 0;
   const projGrowth = parsePt(document.getElementById('dProjGrowth').value) ?? 0;
-  const shares = parsePt(document.getElementById('dKpiShares').textContent) || base.numeroPapeis || 1;
+  const shares = parsePt(document.getElementById('dKpiShares').textContent) || base.numeroPapeis || 0;
 
-  const projDpa = (shares > 0 && projLucro > 0)
-    ? ((projLucro * (1 + projGrowth / 100)) * (projPayout / 100)) / shares
-    : null;
-  const projTarget = (projDpa && projDy > 0) ? projDpa / (projDy / 100) : null;
-  const projYield = (projDpa && price > 0) ? (projDpa / price) * 100 : null;
-  const projMargin = (projTarget && price > 0) ? ((projTarget - price) / price) * 100 : null;
-
-  document.getElementById('dKpiTarget').textContent = fmtMoney(projTarget);
-  document.getElementById('dKpiDpa').textContent = fmtMoney(projDpa);
-  document.getElementById('dKpiYield').textContent = fmtPct(projYield);
+  const projRes = calcProjectedTarget(projLucro, projGrowth, projPayout, projDy, shares, price);
+  document.getElementById('dKpiTarget').textContent = fmtMoney(projRes.target);
+  document.getElementById('dKpiDpa').textContent = fmtMoney(projRes.dpa);
+  document.getElementById('dKpiYield').textContent = fmtPct(projRes.yieldPct);
   const kpiMarginEl = document.getElementById('dKpiMargin');
-  kpiMarginEl.textContent = fmtPct(projMargin);
-  kpiMarginEl.className = `kpi-val ${projMargin >= 0 ? 'txt-green' : 'txt-red'}`;
+  kpiMarginEl.textContent = fmtPct(projRes.margin);
+  kpiMarginEl.className = `kpi-val ${projRes.margin !== null && projRes.margin >= 0 ? 'txt-green' : (projRes.margin !== null ? 'txt-red' : '')}`;
 
   // 5. Fluxo de Caixa (DCF)
   const dcfG = parsePt(document.getElementById('dDcfGrowth').value) ?? 6;
@@ -806,7 +759,7 @@ function recalculateDetailView() {
   if (dcfUpside !== null) upBox.classList.add(dcfUpside >= 0 ? 'pos' : 'neg');
 
   // Update Valuation Chart
-  renderValuationChart(price, bazinPrice, grahamPrice, dcfPrice, projTarget);
+  renderValuationChart(price, bazinPrice, grahamPrice, dcfPrice, projRes.target);
 }
 
 // ===== SVG Charts =====
@@ -860,7 +813,7 @@ function renderDividendsChart(yearlyDivs) {
       <g>
         <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW}" height="${barH.toFixed(1)}" rx="5" fill="#38bdf8" opacity="0.85"></rect>
         <text x="${(x + barW / 2).toFixed(1)}" y="${(y - 6).toFixed(1)}" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600">R$ ${fmtNum(d.total, 2)}</text>
-        <text x="${(x + barW / 2).toFixed(1)}" y="168" text-anchor="middle" fill="#94a3b8" font-size="11">${d.year}</text>
+        <text x="${(x + barW / 2).toFixed(1)}" y="168" text-anchor="middle" fill="#94a3b8" font-size="11">${escapeHtml(d.year)}</text>
       </g>
     `;
   }).join('');
@@ -932,17 +885,20 @@ function renderPublicIntelPanel() {
       bodyEl.innerHTML = '<div class="muted-note" style="padding:10px 0;">Nenhuma notícia recente encontrada no Google News RSS para este ticker.</div>';
       return;
     }
-    bodyEl.innerHTML = `<div class="intel-list">${news.map(n => `
+    bodyEl.innerHTML = `<div class="intel-list">${news.map(n => {
+      const safeLink = sanitizeHttpUrl(n.link);
+      return `
       <div class="intel-item">
-        ${n.link
-          ? `<a class="intel-item-title" href="${escapeHtml(n.link)}" target="_blank" rel="noopener noreferrer">${escapeHtml(n.title)} ↗</a>`
+        ${safeLink
+          ? `<a class="intel-item-title" href="${escapeHtml(safeLink)}" target="_blank" rel="noopener noreferrer">${escapeHtml(n.title)} ↗</a>`
           : `<span class="intel-item-title">${escapeHtml(n.title)}</span>`}
         <div class="intel-item-meta">
           ${n.date ? `<span>${escapeHtml(n.date)}</span>` : ''}
           ${n.source ? `<span>• ${escapeHtml(n.source)}</span>` : ''}
         </div>
       </div>
-    `).join('')}</div>`;
+    `;
+    }).join('')}</div>`;
     return;
   }
 
@@ -955,10 +911,11 @@ function renderPublicIntelPanel() {
       const cat = String(c.category || '');
       const cls = /Fato Relevante/i.test(cat) ? 'fr' : (/Aviso/i.test(cat) ? 'aviso' : '');
       const label = c.subject || c.type || cat;
+      const safeUrl = sanitizeHttpUrl(c.url);
       return `
         <div class="intel-item">
-          ${c.url
-            ? `<a class="intel-item-title" href="${escapeHtml(c.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)} ↗</a>`
+          ${safeUrl
+            ? `<a class="intel-item-title" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)} ↗</a>`
             : `<span class="intel-item-title">${escapeHtml(label)}</span>`}
           <div class="intel-item-meta">
             <span class="intel-cat-badge ${cls}">${escapeHtml(cat)}</span>
@@ -1074,26 +1031,27 @@ function buildAiMetaBar(res, onRefreshFnName) {
   }
   if (res.quota) {
     state.config.quota = res.quota;
-    parts.push(`Cota hoje: <strong>${res.quota.rpdUsed}/${res.quota.rpdLimit} RPD</strong>`);
+    parts.push(`Cota hoje: <strong>${Number(res.quota.rpdUsed) || 0}/${Number(res.quota.rpdLimit) || 0} RPD</strong>`);
   }
   if (res.webIntelUsed) {
     const st = res.webIntelStats;
     const tipParts = [];
     if (st && Array.isArray(st.sourcesUsed) && st.sourcesUsed.length > 0) tipParts.push(`Fontes: ${st.sourcesUsed.join(', ')}`);
-    if (st && st.cvmTotal !== undefined) tipParts.push(`CVM: ${st.cvmTotal} docs | Notícias: ${st.newsTotal || 0}`);
-    else if (st && st.cvmCount !== undefined) tipParts.push(`CVM: ${st.cvmCount} | Proventos: ${st.proventosCount || 0} | Notícias: ${st.newsCount || 0}${st.ultimoBalanco ? ' | Balanço: ' + st.ultimoBalanco : ''}`);
+    if (st && st.cvmTotal !== undefined) tipParts.push(`CVM: ${Number(st.cvmTotal) || 0} docs | Notícias: ${Number(st.newsTotal) || 0}`);
+    else if (st && st.cvmCount !== undefined) tipParts.push(`CVM: ${Number(st.cvmCount) || 0} | Proventos: ${Number(st.proventosCount) || 0} | Notícias: ${Number(st.newsCount) || 0}${st.ultimoBalanco ? ' | Balanço: ' + st.ultimoBalanco : ''}`);
     parts.push(`<span class="ai-intel-pill" title="${escapeHtml(tipParts.join(' • '))}">Contexto Web: CVM + Notícias</span>`);
   }
   if (res.fallbackUsed) parts.push('<span class="txt-amber">Fallback automático aplicado</span>');
   return `
     <div class="ai-meta-bar">
       <span>${parts.join(' • ')} • ${escapeHtml(res.analyzedAt || '')}</span>
-      ${res.llmUsed ? `<button type="button" class="ai-refresh-btn" data-ai-refresh="${onRefreshFnName}">Regerar (nova chamada API)</button>` : ''}
+      ${res.llmUsed ? `<button type="button" class="ai-refresh-btn" data-ai-refresh="${escapeHtml(onRefreshFnName)}">Regerar (nova chamada API)</button>` : ''}
     </div>
   `;
 }
 
 function getAiLoadingMessage(prefix, overrideModel = null) {
+  const safePrefix = escapeHtml(prefix);
   const prov = (state.config.aiProvider || 'local').toUpperCase();
   const mdl = overrideModel || state.config.model || 'gemini-helium';
   const think = overrideModel ? '' : (state.config.thinkingLevel || 'XHIGH');
@@ -1101,12 +1059,12 @@ function getAiLoadingMessage(prefix, overrideModel = null) {
     ? ' — coletando CVM/notícias gratuitas + análise IA'
     : '';
   if (state.config.aiProvider === 'gemini' && /^gemini-(4-)?helium$/i.test(mdl) && (!think || think === 'XHIGH' || think === 'HIGH')) {
-    return `${prefix} via <strong>${escapeHtml(mdl)} (${escapeHtml(think || 'XHIGH')})</strong>${intelNote} (aguarde 20–70s; inclui raciocínio profundo e retentativa automática em picos 503)...`;
+    return `${safePrefix} via <strong>${escapeHtml(mdl)} (${escapeHtml(think || 'XHIGH')})</strong>${intelNote} (aguarde 20–70s; inclui raciocínio profundo e retentativa automática em picos 503)...`;
   }
   if (state.config.aiProvider === 'gemini' && /^gemini-4-hydrogen/i.test(mdl)) {
-    return `${prefix} via <strong>${escapeHtml(mdl)}</strong>${intelNote} (aguarde 30–110s; inclui retentativa automática em picos 503)...`;
+    return `${safePrefix} via <strong>${escapeHtml(mdl)}</strong>${intelNote} (aguarde 30–110s; inclui retentativa automática em picos 503)...`;
   }
-  return `${prefix} (${escapeHtml(prov)}${mdl ? ' • ' + escapeHtml(mdl) : ''})${intelNote}...`;
+  return `${safePrefix} (${escapeHtml(prov)}${mdl ? ' • ' + escapeHtml(mdl) : ''})${intelNote}...`;
 }
 
 function buildAiErrorRecoveryHtml(errMsg, mode) {
@@ -1205,7 +1163,7 @@ async function runRankingAi(forceRefresh = false, overrideModel = null) {
   switchAiHubTab('api');
   if (runBtn) runBtn.disabled = true;
   body.dataset.hasResult = '1';
-  body.innerHTML = `<p>${getAiLoadingMessage(`Consultando IA para ${chosen.length} ações (${escapeHtml(srcLabel)})`, overrideModel)}</p>`;
+  body.innerHTML = `<p>${getAiLoadingMessage(`Consultando IA para ${chosen.length} ações (${srcLabel})`, overrideModel)}</p>`;
 
   const payloadStocks = chosen.map(s => ({
     ticker: s.ticker,
@@ -1460,8 +1418,14 @@ async function refreshUserScopedData() {
     fetch('/api/config'),
     fetch('/api/portfolio/tickers').catch(() => null)
   ]);
-  state.userState = await userRes.json();
-  state.config = await cfgRes.json();
+  if (userRes.ok) {
+    const us = await userRes.json().catch(() => null);
+    if (us && typeof us === 'object') state.userState = us;
+  }
+  if (cfgRes.ok) {
+    const cf = await cfgRes.json().catch(() => null);
+    if (cf && typeof cf === 'object') state.config = cf;
+  }
   state.realPortfolioTickers = new Set();
   if (pfTksRes && pfTksRes.ok) {
     const pfData = await pfTksRes.json().catch(() => null);
@@ -1480,6 +1444,7 @@ async function initApp() {
       fetch('/api/stocks'),
       refreshUserScopedData()
     ]);
+    if (!stocksRes.ok) throw new Error(`HTTP ${stocksRes.status}`);
     const market = await stocksRes.json();
     hydrateMarketPayload(market);
   } catch (err) {
@@ -1603,8 +1568,7 @@ function bindEvents() {
   });
 
   document.querySelectorAll('.ranking-table thead th.sortable').forEach(th => {
-    th.addEventListener('click', (e) => {
-      if (e.target.id === 'bazinPeriodPill') return;
+    th.addEventListener('click', () => {
       const key = th.dataset.sort;
       if (state.sortKey === key) {
         state.sortDir = state.sortDir === 'desc' ? 'asc' : 'desc';
@@ -1614,6 +1578,28 @@ function bindEvents() {
       }
       state.page = 1;
       applyFiltersAndRender();
+    });
+  });
+
+  // Safe logo error fallback (no inline onerror attributes)
+  document.getElementById('rankingTbody').addEventListener('error', (e) => {
+    const img = e.target;
+    if (img && img.tagName === 'IMG' && img.classList.contains('ticker-logo')) {
+      img.style.display = 'none';
+      if (img.nextElementSibling) img.nextElementSibling.style.display = 'inline-flex';
+    }
+  }, true);
+  const dLogoEl = document.getElementById('dLogo');
+  if (dLogoEl) {
+    dLogoEl.addEventListener('error', () => { dLogoEl.style.display = 'none'; });
+  }
+
+  // Close open modals on Escape key
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    ['settingsModal', 'aiHubModal', 'txModal', 'divModal', 'pfAiModal'].forEach(id => {
+      const m = document.getElementById(id);
+      if (m && !m.classList.contains('hidden')) m.classList.add('hidden');
     });
   });
 
@@ -1739,6 +1725,10 @@ function bindEvents() {
   });
 
   document.getElementById('dProjSave').addEventListener('click', () => {
+    if (window.ValuationAuth && !window.ValuationAuth.isAuthenticated()) {
+      showToast('Faça login para salvar suas projeções personalizadas.');
+      return;
+    }
     const tk = state.currentTicker;
     if (!state.userState.projections) state.userState.projections = {};
     state.userState.projections[tk] = {
@@ -1762,7 +1752,7 @@ function bindEvents() {
   document.getElementById('dDcfApplyAi').addEventListener('click', () => {
     const base = state.stocks.find(s => s.ticker === state.currentTicker);
     if (!base) return;
-    const enriched = enrichStock(base, getValuationParams());
+    const enriched = enrichStock(base, getValuationParams(), state.selic);
     document.getElementById('dDcfGrowth').value = fmtPct(enriched.quant.suggestedGrowth);
     document.getElementById('dDcfDiscount').value = fmtPct(enriched.quant.suggestedDiscount);
     document.getElementById('dDcfPerp').value = '2,50%';
@@ -1881,12 +1871,18 @@ function bindEvents() {
   });
 
   document.getElementById('btnResetQuota').addEventListener('click', async () => {
-    const resp = await fetch('/api/ai-quota/reset', { method: 'POST' });
-    if (resp.ok) {
-      const q = await resp.json();
-      state.config.quota = q;
-      renderQuotaSummary(q);
-      showToast('Contador diário de cota IA zerado!');
+    try {
+      const resp = await fetch('/api/ai-quota/reset', { method: 'POST' });
+      const q = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        state.config.quota = q;
+        renderQuotaSummary(q);
+        showToast('Contador diário de cota IA zerado!');
+      } else {
+        showToast(q.detail || q.error || 'Erro ao zerar contador de cota.');
+      }
+    } catch (err) {
+      showToast('Erro ao zerar cota: ' + err.message);
     }
   });
 
@@ -1959,16 +1955,25 @@ function bindEvents() {
       rpdLimit: Number(document.getElementById('cfgRpdLimit').value) || 20,
       aiCacheMinutes: Number(document.getElementById('cfgCacheMinutes').value) || 360
     };
-    const resp = await fetch('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-    if (resp.ok) {
+    try {
+      const resp = await fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const res = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        showToast(res.detail || res.error || 'Erro ao salvar configurações.');
+        return;
+      }
       const cfgResp = await fetch('/api/config');
-      state.config = await cfgResp.json();
+      if (cfgResp.ok) {
+        state.config = await cfgResp.json();
+      }
       document.getElementById('settingsModal').classList.add('hidden');
       showToast('Configurações salvas!');
+    } catch (err) {
+      showToast('Erro ao salvar configurações: ' + err.message);
     }
   });
 }

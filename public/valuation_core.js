@@ -192,6 +192,146 @@
     };
   }
 
+  function escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function sanitizeHttpUrl(raw) {
+    const s = String(raw ?? '').trim();
+    if (!s) return '';
+    try {
+      const parsed = new URL(s);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.href;
+      }
+    } catch {
+      return '';
+    }
+    return '';
+  }
+
+  function sanitizeCssColor(raw, fallback = '#38bdf8') {
+    const s = String(raw ?? '').trim();
+    if (/^#[0-9a-fA-F]{3,8}$/.test(s)) return s;
+    if (/^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(\s*,\s*(0|1|0?\.\d+))?\s*\)$/.test(s)) return s;
+    if (/^var\(--[a-zA-Z0-9_-]+\)$/.test(s)) return s;
+    return fallback;
+  }
+
+  function mdToHtml(md) {
+    const safe = escapeHtml(md || '');
+    const fmtInline = (t) => {
+      const codeSpans = [];
+      let out = t.replace(/`([^`]+)`/g, (_m, code) => {
+        const idx = codeSpans.length;
+        codeSpans.push(`<code>${code}</code>`);
+        return `\u0000CODE${idx}\u0000`;
+      });
+      out = out
+        .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+        .replace(/\*([^*]+?)\*/g, '<em>$1</em>');
+      return out.replace(/\u0000CODE(\d+)\u0000/g, (_m, i) => codeSpans[Number(i)] || '');
+    };
+
+    const lines = safe.split(/\r?\n/);
+    let html = '';
+    let listTag = '';
+    let inTable = false;
+    let tableHeaderPending = false;
+
+    const closeList = () => {
+      if (listTag) { html += `</${listTag}>`; listTag = ''; }
+    };
+    const closeTable = () => {
+      if (inTable) { html += '</tbody></table></div>'; inTable = false; tableHeaderPending = false; }
+    };
+
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line) {
+        closeList();
+        closeTable();
+        continue;
+      }
+      if (/^\|.+\|$/.test(line)) {
+        closeList();
+        const cells = line.slice(1, -1).split('|').map(c => c.trim());
+        if (cells.every(c => /^:?-{2,}:?$/.test(c))) {
+          tableHeaderPending = false;
+          continue;
+        }
+        if (!inTable) {
+          html += '<div class="md-table-wrap"><table class="md-table"><thead><tr>'
+            + cells.map(c => `<th>${fmtInline(c)}</th>`).join('')
+            + '</tr></thead><tbody>';
+          inTable = true;
+          tableHeaderPending = true;
+        } else {
+          html += '<tr>' + cells.map(c => `<td>${fmtInline(c)}</td>`).join('') + '</tr>';
+          tableHeaderPending = false;
+        }
+        continue;
+      }
+      closeTable();
+      if (/^-{3,}$/.test(line)) {
+        closeList();
+        html += '<hr />';
+      } else if (line.startsWith('#### ')) {
+        closeList();
+        html += `<h4>${fmtInline(line.slice(5))}</h4>`;
+      } else if (line.startsWith('### ')) {
+        closeList();
+        html += `<h3>${fmtInline(line.slice(4))}</h3>`;
+      } else if (line.startsWith('## ')) {
+        closeList();
+        html += `<h3>${fmtInline(line.slice(3))}</h3>`;
+      } else if (line.startsWith('# ')) {
+        closeList();
+        html += `<h3>${fmtInline(line.slice(2))}</h3>`;
+      } else if (/^[-*]\s+/.test(line)) {
+        if (listTag !== 'ul') { closeList(); html += '<ul>'; listTag = 'ul'; }
+        html += `<li>${fmtInline(line.replace(/^[-*]\s+/, ''))}</li>`;
+      } else if (/^\d+\.\s+/.test(line)) {
+        if (listTag !== 'ol') { closeList(); html += '<ol>'; listTag = 'ol'; }
+        html += `<li>${fmtInline(line.replace(/^\d+\.\s+/, ''))}</li>`;
+      } else {
+        closeList();
+        html += `<p>${fmtInline(line)}</p>`;
+      }
+    }
+    closeList();
+    closeTable();
+    return html;
+  }
+
+  async function copyTextToClipboard(text) {
+    const str = String(text ?? '');
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(str);
+      return true;
+    }
+    const ta = document.createElement('textarea');
+    ta.value = str;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } finally {
+      document.body.removeChild(ta);
+    }
+    if (!ok) throw new Error('Não foi possível copiar para a área de transferência.');
+    return true;
+  }
+
   function enrichStock(stock, params, selic = 13.75) {
     const price = stock.price || 0;
     const dpa = stock.dpa12m > 0 ? stock.dpa12m : price * ((stock.dy || 0) / 100);
@@ -199,7 +339,7 @@
     const graham = calcGraham(stock.lpa, stock.vpa, params.grahamCoef, price);
     const lynch = calcPeterLynch(stock.dy || 0, params.lynchGrowth, stock.pl);
 
-    const fcl = stock.fclPerShare > 0 ? stock.fclPerShare : (stock.lpa > 0 ? stock.lpa * 0.82 : 0);
+    const fcl = stock.fclPerShare > 0 ? stock.fclPerShare : (stock.lpa > 0 ? stock.lpa * 0.85 : 0);
     const dcfPrice = calcDcfPrice(fcl, params.dcfGrowth, params.dcfDiscount, params.dcfPerp ?? 2.5);
     const dcfUpside = (dcfPrice !== null && price > 0) ? ((dcfPrice - price) / price) * 100 : null;
 
@@ -547,6 +687,11 @@
   }
 
   root.ValuationCore = {
+    escapeHtml,
+    sanitizeHttpUrl,
+    sanitizeCssColor,
+    mdToHtml,
+    copyTextToClipboard,
     normalizeText,
     parsePt,
     fmtMoney,

@@ -74,13 +74,17 @@
     if (authed && u) {
       const avEl = el('userAvatar');
       if (avEl) {
-        if (u.avatarUrl) {
-          const safeSrc = String(u.avatarUrl).replace(/"/g, '&quot;');
-          avEl.innerHTML = `<img class="user-avatar-img" src="${safeSrc}" alt="" referrerpolicy="no-referrer" />`;
-          const img = avEl.querySelector('img');
-          if (img) {
-            img.addEventListener('error', () => { avEl.textContent = initials(u.name); }, { once: true });
-          }
+        const safeAvatarUrl = window.ValuationCore
+          ? window.ValuationCore.sanitizeHttpUrl(u.avatarUrl)
+          : '';
+        if (safeAvatarUrl) {
+          const img = document.createElement('img');
+          img.className = 'user-avatar-img';
+          img.src = safeAvatarUrl;
+          img.alt = '';
+          img.referrerPolicy = 'no-referrer';
+          img.addEventListener('error', () => { avEl.textContent = initials(u.name); }, { once: true });
+          avEl.replaceChildren(img);
         } else {
           avEl.textContent = initials(u.name);
         }
@@ -312,6 +316,8 @@
     if (logoutBtn) {
       logoutBtn.addEventListener('click', async () => {
         if (menuDd) menuDd.classList.add('hidden');
+        const mBtn = el('userMenuBtn');
+        if (mBtn) mBtn.setAttribute('aria-expanded', 'false');
         try {
           await fetch('/api/auth/logout', { method: 'POST' });
         } catch {}
@@ -334,19 +340,26 @@
       saveNameBtn.addEventListener('click', async () => {
         const statusEl = el('cfgAccStatus');
         const newName = (el('cfgAccName').value || '').trim();
-        const resp = await fetch('/api/auth/profile', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: newName })
-        });
-        const res = await resp.json().catch(() => ({}));
-        if (resp.ok && res.ok) {
-          authState.user = res.user;
-          applyAuthUi();
-          if (statusEl) { statusEl.textContent = 'Nome atualizado!'; statusEl.className = 'txt-green'; }
-          toast('Nome da conta atualizado!');
-        } else {
-          if (statusEl) { statusEl.textContent = res.error || 'Erro ao atualizar nome.'; statusEl.className = 'txt-red'; }
+        saveNameBtn.disabled = true;
+        try {
+          const resp = await fetch('/api/auth/profile', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: newName })
+          });
+          const res = await resp.json().catch(() => ({}));
+          if (resp.ok && res.ok) {
+            authState.user = res.user;
+            applyAuthUi();
+            if (statusEl) { statusEl.textContent = 'Nome atualizado!'; statusEl.className = 'txt-green'; }
+            toast('Nome da conta atualizado!');
+          } else {
+            if (statusEl) { statusEl.textContent = res.error || 'Erro ao atualizar nome.'; statusEl.className = 'txt-red'; }
+          }
+        } catch (err) {
+          if (statusEl) { statusEl.textContent = 'Erro de conexão: ' + err.message; statusEl.className = 'txt-red'; }
+        } finally {
+          saveNameBtn.disabled = false;
         }
       });
     }
@@ -355,23 +368,30 @@
     if (savePwBtn) {
       savePwBtn.addEventListener('click', async () => {
         const statusEl = el('cfgAccStatus');
-        const resp = await fetch('/api/auth/password', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            currentPassword: el('cfgAccCurPw').value,
-            newPassword: el('cfgAccNewPw').value
-          })
-        });
-        const res = await resp.json().catch(() => ({}));
-        if (resp.ok && res.ok) {
-          el('cfgAccCurPw').value = '';
-          el('cfgAccNewPw').value = '';
-          authState.user = res.user;
-          if (statusEl) { statusEl.textContent = 'Senha alterada!'; statusEl.className = 'txt-green'; }
-          toast('Senha da conta alterada com sucesso!');
-        } else {
-          if (statusEl) { statusEl.textContent = res.error || 'Erro ao alterar senha.'; statusEl.className = 'txt-red'; }
+        savePwBtn.disabled = true;
+        try {
+          const resp = await fetch('/api/auth/password', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              currentPassword: el('cfgAccCurPw').value,
+              newPassword: el('cfgAccNewPw').value
+            })
+          });
+          const res = await resp.json().catch(() => ({}));
+          if (resp.ok && res.ok) {
+            el('cfgAccCurPw').value = '';
+            el('cfgAccNewPw').value = '';
+            authState.user = res.user;
+            if (statusEl) { statusEl.textContent = 'Senha alterada!'; statusEl.className = 'txt-green'; }
+            toast('Senha da conta alterada com sucesso!');
+          } else {
+            if (statusEl) { statusEl.textContent = res.error || 'Erro ao alterar senha.'; statusEl.className = 'txt-red'; }
+          }
+        } catch (err) {
+          if (statusEl) { statusEl.textContent = 'Erro de conexão: ' + err.message; statusEl.className = 'txt-red'; }
+        } finally {
+          savePwBtn.disabled = false;
         }
       });
     }

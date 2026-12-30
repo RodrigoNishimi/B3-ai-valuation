@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import io
 import re
 import time
@@ -19,11 +20,21 @@ from bs4 import BeautifulSoup
 from backend.database import read_tiered_cache, write_tiered_cache
 from backend.market_data import BRT, create_async_client, get_stock_deep_dive
 from backend.storage import ensure_directory, read_json_file, write_json_file
+from backend.time_utils import now_brt, sanitize_http_url, sanitize_ticker
 from backend.valuation import format_pt_compact_money, format_pt_num, parse_pt_number
 
-_CVM_INDEX_MEM: list[dict[str, Any]] | None = None
-_CVM_INDEX_MEM_AT: float = 0.0
-_CVM_LOCK = asyncio.Lock()
+_CVM_INDEX_MEM: dict[tuple[int, str], tuple[float, list[dict[str, Any]]]] = {}
+_CVM_LOCKS: dict[int, asyncio.Lock] = {}
+
+
+def _get_cvm_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    key = id(loop)
+    lock = _CVM_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _CVM_LOCKS[key] = lock
+    return lock
 
 _CVM_CAT_RE = re.compile(
     r"Fato Relevante|Aviso aos Acionistas|Comunicado ao Mercado|Dados Econ|Relat.rio Proventos",
@@ -63,12 +74,10 @@ def _parse_cvm_zip_bytes(zip_bytes: bytes) -> list[dict[str, Any]]:
         if not csv_name:
             return []
         with zf.open(csv_name) as raw_fh:
-            text_fh = io.TextIOWrapper(raw_fh, encoding="latin-1", errors="replace")
-            _ = text_fh.readline()  # header
-            for line in text_fh:
-                if not line.strip():
-                    continue
-                cols = line.rstrip("\r\n").split(";")
+            text_fh = io.TextIOWrapper(raw_fh, encoding="latin-1", errors="replace", newline="")
+            reader = csv.reader(text_fh, delimiter=";")
+            next(reader, None)  # header
+            for cols in reader:
                 if len(cols) < 13:
                     continue
                 cat = cols[4].strip()
@@ -86,7 +95,7 @@ def _parse_cvm_zip_bytes(zip_bytes: bytes) -> list[dict[str, Any]]:
                 subj_txt = (cols[7].strip() or cols[6].strip() or type_txt)[:180]
                 if type_txt == subj_txt:
                     type_txt = ""
-                link_url = cols[12].strip()
+                link_url = sanitize_http_url(cols[12].strip())
                 by_comp.setdefault(comp_name, []).append(
                     {
                         "isoDate": iso_date,
@@ -98,7 +107,7 @@ def _parse_cvm_zip_bytes(zip_bytes: bytes) -> list[dict[str, Any]]:
                     }
                 )
 
-    cutoff_iso = (datetime.now() - timedelta(days=270)).strftime("%Y-%m-%d")
+    cutoff_iso = (now_brt() - timedelta(days=270)).strftime("%Y-%m-%d")
     out: list[dict[str, Any]] = []
     for comp_name, filings in by_comp.items():
         norm = normalize_company_match_name(comp_name)
@@ -128,16 +137,19 @@ async def get_cvm_recent_filings_index(
     root_dir: str | Path = "",
     force_refresh: bool = False,
 ) -> list[dict[str, Any]]:
-    global _CVM_INDEX_MEM, _CVM_INDEX_MEM_AT
+    yr = now_brt().year
+    mem_key = (yr, str(root_dir or ""))
+    if isinstance(_CVM_INDEX_MEM, dict):
+        mem_entry = _CVM_INDEX_MEM.get(mem_key)
+        if not force_refresh and mem_entry and (time.time() - mem_entry[0]) < 24 * 3600:
+            return mem_entry[1]
 
-    if not force_refresh and _CVM_INDEX_MEM and (time.time() - _CVM_INDEX_MEM_AT) < 24 * 3600:
-        return _CVM_INDEX_MEM
+    async with _get_cvm_lock():
+        if isinstance(_CVM_INDEX_MEM, dict):
+            mem_entry = _CVM_INDEX_MEM.get(mem_key)
+            if not force_refresh and mem_entry and (time.time() - mem_entry[0]) < 24 * 3600:
+                return mem_entry[1]
 
-    async with _CVM_LOCK:
-        if not force_refresh and _CVM_INDEX_MEM and (time.time() - _CVM_INDEX_MEM_AT) < 24 * 3600:
-            return _CVM_INDEX_MEM
-
-        yr = datetime.now().year
         cache_path = Path(root_dir) / "data" / f"cvm_ipe_{yr}.json" if root_dir else None
 
         if not force_refresh and root_dir:
@@ -149,9 +161,9 @@ async def get_cvm_recent_filings_index(
                 expected_type=list,
             )
             if isinstance(cached, list) and len(cached) > 0:
-                _CVM_INDEX_MEM = cached
-                _CVM_INDEX_MEM_AT = time.time()
-                return _CVM_INDEX_MEM
+                if isinstance(_CVM_INDEX_MEM, dict):
+                    _CVM_INDEX_MEM[mem_key] = (time.time(), cached)
+                return cached
 
         zip_bytes: bytes | None = None
         async with create_async_client(timeout=25.0) as client:
@@ -175,8 +187,8 @@ async def get_cvm_recent_filings_index(
 
         if root_dir and index_list:
             write_tiered_cache(root_dir, cache_path, f"cvm_ipe_{yr}", index_list)
-        _CVM_INDEX_MEM = index_list
-        _CVM_INDEX_MEM_AT = time.time()
+        if isinstance(_CVM_INDEX_MEM, dict):
+            _CVM_INDEX_MEM[mem_key] = (time.time(), index_list)
         return index_list
 
 
@@ -353,7 +365,7 @@ async def get_google_news_rss(
                 except Exception:
                     pass
 
-            link_txt = (link_el.text or "").strip() if link_el is not None else ""
+            link_txt = sanitize_http_url((link_el.text or "").strip() if link_el is not None else "")
             parsed.append(
                 {
                     "title": clean_title,
@@ -393,21 +405,32 @@ async def get_stock_public_intel(
     cvm_limit: int = 8,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
-    tk = ticker.strip().upper()
+    tk = sanitize_ticker(ticker)
     intel_dir = ensure_directory(Path(root_dir) / "data" / "intel_cache")
-    cache_path = intel_dir / f"{tk}.json"
+    cache_path = (intel_dir / f"{tk}.json").resolve()
+    if not cache_path.is_relative_to(intel_dir.resolve()):
+        raise ValueError("Ticker inválido.")
 
-    if not force_refresh and cache_path.exists():
-        age_min = (time.time() - cache_path.stat().st_mtime) / 60.0
-        if age_min < 240.0:
-            cached = read_json_file(cache_path)
-            if isinstance(cached, dict):
-                has_prov = bool(cached.get("proventosLoaded"))
+    existing_cached: dict[str, Any] | None = None
+    if cache_path.exists():
+        raw_existing = read_json_file(cache_path)
+        if isinstance(raw_existing, dict):
+            existing_cached = raw_existing
+        if not force_refresh and existing_cached is not None:
+            age_min = (time.time() - cache_path.stat().st_mtime) / 60.0
+            if age_min < 240.0:
+                has_prov = bool(existing_cached.get("proventosLoaded"))
                 if not include_proventos or has_prov:
-                    return cached
+                    return existing_cached
 
     if not company_name or not company_name.strip():
-        stock_cache = read_json_file(Path(root_dir) / "data" / "stocks_cache.json")
+        stock_cache = read_tiered_cache(
+            root_dir,
+            Path(root_dir) / "data" / "stocks_cache.json",
+            "stocks_cache",
+            max_age_hours=168.0,
+            expected_type=dict,
+        )
         if isinstance(stock_cache, dict):
             for st in stock_cache.get("stocks") or []:
                 if st.get("ticker") == tk and st.get("companyName"):
@@ -463,7 +486,7 @@ async def get_stock_public_intel(
     result = {
         "ticker": tk,
         "companyName": company_name,
-        "fetchedAt": datetime.now().strftime("%d/%m/%Y %H:%M"),
+        "fetchedAt": now_brt().strftime("%d/%m/%Y %H:%M"),
         "proventosLoaded": proventos_loaded,
         "financials": financials,
         "proventos": proventos,
@@ -471,7 +494,14 @@ async def get_stock_public_intel(
         "news": news,
         "sourcesUsed": sources,
     }
-    write_json_file(cache_path, result)
+    # Never downgrade a richer cached entry (with proventos) with a lightweight ranking fetch
+    should_write = True
+    if not include_proventos and not force_refresh and existing_cached and existing_cached.get("proventosLoaded"):
+        age_min = (time.time() - cache_path.stat().st_mtime) / 60.0
+        if age_min < 240.0:
+            should_write = False
+    if should_write:
+        write_json_file(cache_path, result)
     return result
 
 

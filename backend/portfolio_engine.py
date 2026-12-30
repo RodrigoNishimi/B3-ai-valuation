@@ -1,15 +1,21 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
+import bisect
+import csv
 import hashlib
+import io
+import json as _json
+import logging
 import math
 import re
 import time
 import uuid
+from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote as _url_quote
 
 import httpx
 from bs4 import BeautifulSoup
@@ -20,8 +26,18 @@ from backend.database import (
     read_tiered_cache,
     write_tiered_cache,
 )
-from backend.market_data import BRT, create_async_client, get_bcb_selic
-from backend.storage import ensure_directory, read_json_file, write_json_file
+from backend.market_data import create_async_client, get_bcb_selic
+from backend.storage import read_json_file, write_json_file
+from backend.time_utils import BRT, now_brt, sanitize_http_url, today_brt
+from backend.valuation import (
+    compute_default_stock_valuations,
+    format_pt_num,
+    get_quant_ai_assessment,
+    parse_pt_number,
+)
+
+logger = logging.getLogger("b3.portfolio")
+_SORTED_KEYS_CACHE: dict[int, tuple[int, list[str]]] = {}
 
 
 def _load_shared_stocks_cache(
@@ -38,12 +54,6 @@ def _load_shared_stocks_cache(
         if isinstance(stale, dict):
             return stale
     return {}
-from backend.valuation import (
-    compute_default_stock_valuations,
-    format_pt_num,
-    get_quant_ai_assessment,
-    parse_pt_number,
-)
 
 ASSET_CLASS_LABELS = {
     "acao": "Ações",
@@ -242,24 +252,16 @@ def _parse_iso_date(val: Any) -> date:
     try:
         return datetime.strptime(s, "%Y-%m-%d").date()
     except ValueError:
-        return date.today()
+        return today_brt()
 
 
-def _months_back_labels(count: int = 12) -> list[str]:
-    today = date.today()
-    y, m = today.year, today.month
-    labels: list[str] = []
-    for _ in range(count):
-        labels.append(f"{y:04d}-{m:02d}")
-        m -= 1
-        if m == 0:
-            m = 12
-            y -= 1
-    labels.reverse()
-    return labels
+async def get_bcb_macro_rates(root_dir: str | Path | None = None) -> dict[str, Any]:
+    cache_path = Path(root_dir) / "data" / "bcb_macro_rates.json" if root_dir else None
+    if root_dir:
+        cached = read_tiered_cache(root_dir, cache_path, "bcb_macro_rates", max_age_hours=6.0, expected_type=dict)
+        if isinstance(cached, dict) and cached.get("selic"):
+            return cached
 
-
-async def get_bcb_macro_rates() -> dict[str, Any]:
     selic = 13.75
     ipca_12m = 4.50
     async with create_async_client(timeout=8.0) as client:
@@ -281,16 +283,19 @@ async def get_bcb_macro_rates() -> dict[str, Any]:
                     if v is not None:
                         factor *= 1.0 + v / 100.0
                 ipca_12m = round((factor - 1.0) * 100.0, 2)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("BCB IPCA parse failed: %s", exc)
 
     cdi = round(max(0.0, selic - 0.10), 2)
-    return {
+    out = {
         "selic": round(selic, 2),
         "cdi": cdi,
         "ipca12m": ipca_12m,
-        "updatedAt": datetime.now().strftime("%d/%m/%Y"),
+        "updatedAt": now_brt().strftime("%d/%m/%Y"),
     }
+    if root_dir:
+        write_tiered_cache(root_dir, cache_path, "bcb_macro_rates", out)
+    return out
 
 
 async def get_fii_catalog(root_dir: str | Path, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
@@ -333,11 +338,11 @@ async def get_fii_catalog(root_dir: str | Path, force_refresh: bool = False) -> 
             }
         if catalog:
             write_tiered_cache(root_dir, cache_path, "fii_cache", catalog)
-    except Exception:
-        if cache_path.exists():
-            fallback = read_json_file(cache_path)
-            if isinstance(fallback, dict):
-                return fallback
+    except Exception as exc:
+        logger.warning("get_fii_catalog failed: %s", exc)
+        fallback = read_tiered_cache(root_dir, cache_path, "fii_cache", max_age_hours=168.0, expected_type=dict)
+        if isinstance(fallback, dict):
+            return fallback
     return catalog
 
 
@@ -396,11 +401,11 @@ async def get_brapi_multi_catalog(root_dir: str | Path, force_refresh: bool = Fa
                 }
         if catalog:
             write_tiered_cache(root_dir, cache_path, "portfolio_quotes_cache", catalog)
-    except Exception:
-        if cache_path.exists():
-            fallback = read_json_file(cache_path)
-            if isinstance(fallback, dict):
-                return fallback
+    except Exception as exc:
+        logger.warning("get_brapi_multi_catalog failed: %s", exc)
+        fallback = read_tiered_cache(root_dir, cache_path, "portfolio_quotes_cache", max_age_hours=168.0, expected_type=dict)
+        if isinstance(fallback, dict):
+            return fallback
     return catalog
 
 
@@ -503,11 +508,11 @@ async def get_tesouro_direto_catalog(
                         break
         if catalog:
             write_tiered_cache(root_dir, cache_path, "tesouro_cache", catalog)
-    except Exception:
-        if cache_path.exists():
-            fallback = read_json_file(cache_path)
-            if isinstance(fallback, dict):
-                return fallback
+    except Exception as exc:
+        logger.warning("get_tesouro_direto_catalog failed: %s", exc)
+        fallback = read_tiered_cache(root_dir, cache_path, "tesouro_cache", max_age_hours=168.0, expected_type=dict)
+        if isinstance(fallback, dict):
+            return fallback
     return catalog
 
 
@@ -551,7 +556,7 @@ async def get_tesouro_direto_history(
     cache: dict[str, Any] = load_tiered_dict_cache(root_dir, cache_path, "tesouro_history_cache", max_age_hours=72.0)
     now = time.time()
     ttl_sec = 12.0 * 3600.0
-    effective_earliest = earliest_date or (date.today() - timedelta(days=365 * 6))
+    effective_earliest = earliest_date or (today_brt() - timedelta(days=365 * 6))
     earliest_iso = effective_earliest.strftime("%Y-%m-%d")
 
     to_fetch: list[str] = []
@@ -691,9 +696,6 @@ async def get_crypto_quotes_brl(
         binance_pairs = [f"{s}BRL" for s in missing]
         if binance_pairs:
             try:
-                import json as _json
-                from urllib.parse import quote as _url_quote
-
                 url = "https://api.binance.com/api/v3/ticker/price?symbols=" + _url_quote(
                     _json.dumps(binance_pairs, separators=(",", ":"))
                 )
@@ -1039,8 +1041,14 @@ async def fetch_live_quotes_for_tickers(
         quotes.update(crypto_res)
 
     if need_yahoo:
+        y_sem = asyncio.Semaphore(6)
+
+        async def _fetch_y_limited(client: httpx.AsyncClient, tk: str) -> dict[str, Any] | None:
+            async with y_sem:
+                return await _fetch_yahoo_quote_quick(client, tk)
+
         async with create_async_client(timeout=8.0) as client:
-            res_list = await asyncio.gather(*[_fetch_yahoo_quote_quick(client, tk) for tk in need_yahoo])
+            res_list = await asyncio.gather(*[_fetch_y_limited(client, tk) for tk in need_yahoo])
         for y in res_list:
             if not y:
                 continue
@@ -1100,7 +1108,7 @@ def compute_fixed_income_position(
     market_rate: float | None = None,
     market_base_date: str | None = None,
 ) -> dict[str, Any]:
-    ref_date = as_of or date.today()
+    ref_date = as_of or today_brt()
     ordered = sorted(tx_list, key=lambda t: (str(t.get("date") or ""), str(t.get("id") or "")))
     lots: list[dict[str, Any]] = []
     realized_gain = 0.0
@@ -1113,7 +1121,9 @@ def compute_fixed_income_position(
         amount = qty * unit_p + (fees if op in ("compra", "aplicacao") else 0.0)
         tx_date = _parse_iso_date(tx.get("date"))
         indexer = str(tx.get("indexer") or "CDI").upper()
-        rate = float(parse_pt_number(tx.get("rate")) if parse_pt_number(tx.get("rate")) is not None else 100.0)
+        parsed_rate = parse_pt_number(tx.get("rate"))
+        default_rate = 100.0 if indexer == "CDI" else 0.0
+        rate = float(parsed_rate if parsed_rate is not None else default_rate)
         mat_str = str(tx.get("maturityDate") or "").strip()
         mat_date = _parse_iso_date(mat_str) if mat_str else None
         is_exempt = bool(tx.get("isTaxExempt"))
@@ -1156,13 +1166,23 @@ def compute_fixed_income_position(
                     if lot["qty"] <= 1e-8:
                         lots.pop(0)
             else:
-                rem = qty * unit_p
+                total_redemption = qty * unit_p
+                rem = total_redemption
                 while rem > 0.001 and lots:
                     lot = lots[0]
+                    fee_share = fees * (min(lot["principal"], rem) / total_redemption) if total_redemption > 0 else 0.0
                     if lot["principal"] <= rem:
-                        rem -= lot["principal"]
+                        sold_p = lot["principal"]
+                        # Estimate accrued principal proportion on full lot redemption
+                        end_dt = min(tx_date, lot["maturityDate"]) if lot["maturityDate"] else tx_date
+                        days_held = max(0, (end_dt - lot["date"]).days)
+                        ann = _annual_rate_for_fixed_income(lot["indexer"], lot["rate"], macro_rates)
+                        gross_est = sold_p * math.pow(1.0 + ann, days_held / 365.0)
+                        realized_gain += (gross_est - fee_share) - sold_p
+                        rem -= sold_p
                         lots.pop(0)
                     else:
+                        realized_gain -= fee_share
                         lot["principal"] -= rem
                         rem = 0.0
 
@@ -1242,21 +1262,25 @@ def _get_holding_group_key(asset_class: str, ticker: str, name: str = "", market
 def _lookup_price_on_date(series: dict[str, float], dt_str: str, fallback: float) -> float:
     if not series:
         return fallback
-    if dt_str in series and series[dt_str] > 0:
-        return float(series[dt_str])
-    # Latest available close <= dt_str
-    best_le = None
-    earliest = None
-    for d in series:
-        if earliest is None or d < earliest:
-            earliest = d
-        if d <= dt_str and (best_le is None or d > best_le):
-            best_le = d
-    if best_le is not None:
-        return float(series[best_le])
-    if earliest is not None:
-        return float(series[earliest])
-    return fallback
+    direct = series.get(dt_str)
+    if direct is not None and direct > 0:
+        return float(direct)
+    sid = id(series)
+    cached = _SORTED_KEYS_CACHE.get(sid)
+    if cached is None or cached[0] != len(series):
+        if len(_SORTED_KEYS_CACHE) > 256:
+            _SORTED_KEYS_CACHE.clear()
+        keys = sorted(series.keys())
+        _SORTED_KEYS_CACHE[sid] = (len(series), keys)
+    else:
+        keys = cached[1]
+    idx = bisect.bisect_right(keys, dt_str) - 1
+    if idx >= 0:
+        return float(series[keys[idx]])
+    # Avoid look-ahead bias when caller provides a valid trade/fallback price
+    if fallback > 0:
+        return fallback
+    return float(series[keys[0]]) if keys else fallback
 
 
 def _interpolate_log_price(
@@ -1276,6 +1300,27 @@ def _interpolate_log_price(
     return first_p * math.pow(end_p / first_p, frac)
 
 
+async def _fetch_yahoo_chart(client: httpx.AsyncClient, symbol: str, y_rng: str, timeout: float = 12.0) -> dict[str, float]:
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range={y_rng}"
+    resp = await client.get(url, timeout=timeout)
+    resp.raise_for_status()
+    res = resp.json()["chart"]["result"][0]
+    ts = res.get("timestamp") or []
+    closes = ((res.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
+    series: dict[str, float] = {}
+    for t_val, c_val in zip(ts, closes):
+        if c_val is None:
+            continue
+        try:
+            fv = float(c_val)
+        except (TypeError, ValueError):
+            continue
+        if fv > 0 and not math.isnan(fv):
+            dt_s = datetime.fromtimestamp(int(t_val), tz=timezone.utc).strftime("%Y-%m-%d")
+            series[dt_s] = round(fv, 4)
+    return series
+
+
 async def get_portfolio_price_history(
     root_dir: str | Path,
     tickers: list[str],
@@ -1292,7 +1337,7 @@ async def get_portfolio_price_history(
     cache: dict[str, Any] = load_tiered_dict_cache(root_dir, cache_path, "portfolio_history_cache", max_age_hours=72.0)
     now = time.time()
     ttl_sec = 12.0 * 3600.0
-    use_10y = bool(earliest_date and (date.today() - earliest_date).days > 1750)
+    use_10y = bool(earliest_date and (today_brt() - earliest_date).days > 1750)
     rng = "10y" if use_10y else "5y"
 
     to_fetch: list[str] = []
@@ -1309,72 +1354,56 @@ async def get_portfolio_price_history(
             to_fetch.append(tk)
 
     if to_fetch:
-        async def _fetch_yahoo_series(client: httpx.AsyncClient, symbol: str, y_rng: str) -> dict[str, float]:
-            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range={y_rng}"
-            resp = await client.get(url, timeout=10.0)
-            resp.raise_for_status()
-            res = resp.json()["chart"]["result"][0]
-            ts = res.get("timestamp") or []
-            closes = ((res.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
-            series: dict[str, float] = {}
-            for t_val, c_val in zip(ts, closes):
-                if c_val is None:
-                    continue
-                try:
-                    fv = float(c_val)
-                except (TypeError, ValueError):
-                    continue
-                if fv > 0 and not math.isnan(fv):
-                    dt_s = datetime.fromtimestamp(int(t_val), tz=timezone.utc).strftime("%Y-%m-%d")
-                    series[dt_s] = round(fv, 4)
-            return series
+        hist_sem = asyncio.Semaphore(6)
 
         async def _fetch_one(client: httpx.AsyncClient, tk: str) -> tuple[str, dict[str, float]]:
-            if tk in CRYPTO_SYMBOLS or tk in crypto_set:
-                # 1) Primary: Binance daily klines in BRL
-                try:
-                    url = f"https://api.binance.com/api/v3/klines?symbol={tk}BRL&interval=1d&limit=1000"
-                    resp = await client.get(url, timeout=10.0)
-                    if resp.status_code == 200:
-                        rows = resp.json()
-                        if isinstance(rows, list) and rows:
-                            series: dict[str, float] = {}
-                            for row in rows:
-                                if not isinstance(row, list) or len(row) < 5:
-                                    continue
-                                fv = parse_pt_number(row[4])
-                                if fv is not None and fv > 0:
-                                    dt_s = datetime.fromtimestamp(int(row[0]) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
-                                    series[dt_s] = round(fv, 4)
+            async with hist_sem:
+                if tk in CRYPTO_SYMBOLS or tk in crypto_set:
+                    # 1) Primary: Binance daily klines in BRL
+                    try:
+                        url = f"https://api.binance.com/api/v3/klines?symbol={tk}BRL&interval=1d&limit=1000"
+                        resp = await client.get(url, timeout=10.0)
+                        if resp.status_code == 200:
+                            rows = resp.json()
+                            if isinstance(rows, list) and rows:
+                                series: dict[str, float] = {}
+                                for row in rows:
+                                    if not isinstance(row, list) or len(row) < 5:
+                                        continue
+                                    fv = parse_pt_number(row[4])
+                                    if fv is not None and fv > 0:
+                                        dt_s = datetime.fromtimestamp(int(row[0]) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+                                        series[dt_s] = round(fv, 4)
+                                if series:
+                                    return tk, series
+                    except Exception as exc:
+                        logger.warning("Binance klines failed for %s: %s", tk, exc)
+                    # 2) Fallback: Yahoo {tk}-USD * BRL=X
+                    try:
+                        usd_s, fx_s = await asyncio.gather(
+                            _fetch_yahoo_chart(client, f"{tk}-USD", rng, timeout=10.0),
+                            _fetch_yahoo_chart(client, "BRL=X", rng, timeout=10.0),
+                        )
+                        if usd_s and fx_s:
+                            last_fx = 0.0
+                            series = {}
+                            for dt_s in sorted(usd_s.keys()):
+                                fx = fx_s.get(dt_s) or _lookup_price_on_date(fx_s, dt_s, last_fx)
+                                if fx > 0:
+                                    last_fx = fx
+                                    series[dt_s] = round(usd_s[dt_s] * fx, 4)
                             if series:
                                 return tk, series
-                except Exception:
-                    pass
-                # 2) Fallback: Yahoo {tk}-USD * BRL=X
-                try:
-                    usd_s, fx_s = await asyncio.gather(
-                        _fetch_yahoo_series(client, f"{tk}-USD", rng),
-                        _fetch_yahoo_series(client, "BRL=X", rng),
-                    )
-                    if usd_s and fx_s:
-                        last_fx = 0.0
-                        series = {}
-                        for dt_s in sorted(usd_s.keys()):
-                            fx = fx_s.get(dt_s) or _lookup_price_on_date(fx_s, dt_s, last_fx)
-                            if fx > 0:
-                                last_fx = fx
-                                series[dt_s] = round(usd_s[dt_s] * fx, 4)
-                        if series:
-                            return tk, series
-                except Exception:
-                    pass
-                return tk, {}
+                    except Exception as exc:
+                        logger.warning("Yahoo crypto history failed for %s: %s", tk, exc)
+                    return tk, {}
 
-            try:
-                series = await _fetch_yahoo_series(client, f"{tk}.SA", rng)
-                return tk, series
-            except Exception:
-                return tk, {}
+                try:
+                    series = await _fetch_yahoo_chart(client, f"{tk}.SA", rng, timeout=10.0)
+                    return tk, series
+                except Exception as exc:
+                    logger.warning("Yahoo history failed for %s: %s", tk, exc)
+                    return tk, {}
 
         async with create_async_client(timeout=12.0) as client:
             fetched = await asyncio.gather(*[_fetch_one(client, tk) for tk in to_fetch])
@@ -1469,7 +1498,7 @@ async def get_benchmarks_history(
     now = time.time()
     ttl_sec = 12.0 * 3600.0
 
-    ref_today = date.today()
+    ref_today = today_brt()
     min_allowed = ref_today - timedelta(days=3600)
     raw_start = (earliest_date - timedelta(days=45)) if earliest_date else (ref_today - timedelta(days=365 * 5))
     start_dt = max(min_allowed, min(raw_start, ref_today - timedelta(days=365 * 5)))
@@ -1523,24 +1552,7 @@ async def get_benchmarks_history(
         return out
 
     async def _fetch_yahoo_daily(client: httpx.AsyncClient, symbol: str) -> dict[str, float]:
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range={y_rng}"
-        resp = await client.get(url, timeout=15.0)
-        resp.raise_for_status()
-        res = resp.json()["chart"]["result"][0]
-        ts = res.get("timestamp") or []
-        closes = ((res.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
-        daily: dict[str, float] = {}
-        for t_val, c_val in zip(ts, closes):
-            if c_val is None:
-                continue
-            try:
-                fv = float(c_val)
-            except (TypeError, ValueError):
-                continue
-            if fv > 0 and not math.isnan(fv):
-                dt_s = datetime.fromtimestamp(int(t_val), tz=timezone.utc).strftime("%Y-%m-%d")
-                daily[dt_s] = round(fv, 4)
-        return daily
+        return await _fetch_yahoo_chart(client, symbol, y_rng, timeout=15.0)
 
     async def _fetch_ifix(client: httpx.AsyncClient) -> tuple[dict[str, float], str]:
         try:
@@ -1645,7 +1657,7 @@ def compute_asset_twr(
     as_of: date | None = None,
 ) -> float:
     """Rentabilidade Ponderada pelo Tempo (TWR / Sistema de Cotas) para um ativo."""
-    ref_date = as_of or date.today()
+    ref_date = as_of or today_brt()
     today_str = ref_date.strftime("%Y-%m-%d")
     series = price_series or {}
 
@@ -1654,7 +1666,7 @@ def compute_asset_twr(
     first_p = 0.0
     for t in sorted(asset_txs, key=lambda x: (str(x.get("date") or ""), str(x.get("id") or ""))):
         dt_s = str(t.get("date") or "")[:10]
-        if not dt_s:
+        if not dt_s or dt_s > today_str:
             continue
         events[dt_s]["txs"].append(t)
         up = float(parse_pt_number(t.get("unitPrice")) or 0.0)
@@ -1664,7 +1676,7 @@ def compute_asset_twr(
     for d in asset_divs:
         dt_s = str(d.get("payDate") or "")[:10]
         val = float(parse_pt_number(d.get("netValue")) or 0.0)
-        if dt_s and val > 0:
+        if dt_s and dt_s <= today_str and val > 0:
             events[dt_s]["div"] += val
 
     if not events:
@@ -1677,6 +1689,8 @@ def compute_asset_twr(
     last_price = current_price if current_price > 0 else first_p
 
     for dt_s in sorted(events.keys()):
+        if dt_s > today_str:
+            break
         ev = events[dt_s]
         trade_prices = [
             float(parse_pt_number(t.get("unitPrice")) or 0.0)
@@ -1752,7 +1766,7 @@ def compute_group_twr(
     """Rentabilidade Ponderada pelo Tempo (TWR / Sistema de Cotas) consolidada do grupo."""
     if not group_txs:
         return 0.0
-    ref_date = as_of or date.today()
+    ref_date = as_of or today_brt()
     today_str = ref_date.strftime("%Y-%m-%d")
     hist = price_history or {}
 
@@ -1893,7 +1907,7 @@ def compute_holdings_from_ledger(
     hist_map = price_history or {}
     proj_map = saved_projections or {}
     fii_meta_map = fii_meta or {}
-    ref_date = as_of or date.today()
+    ref_date = as_of or today_brt()
     cut_12m = ref_date - timedelta(days=365)
 
     # Group dividends by ticker
@@ -2076,10 +2090,14 @@ def compute_holdings_from_ledger(
             lpa = float(parse_pt_number(st.get("lpa")) or 0.0)
             st_price = float(parse_pt_number(st.get("price")) or cur_price or 0.0)
             if saved_p:
-                dy_target = float(parse_pt_number(saved_p.get("dyTarget")) or 9.0)
-                payout = float(parse_pt_number(saved_p.get("payout")) or 80.0)
-                growth = float(parse_pt_number(saved_p.get("growth")) or 0.0)
-                lucro_proj = float(parse_pt_number(saved_p.get("lucroProj")) or 0.0)
+                raw_dy = parse_pt_number(saved_p.get("dyTarget"))
+                raw_po = parse_pt_number(saved_p.get("payout"))
+                raw_gr = parse_pt_number(saved_p.get("growth"))
+                raw_lp = parse_pt_number(saved_p.get("lucroProj"))
+                dy_target = float(raw_dy) if (raw_dy is not None and raw_dy > 0) else 9.0
+                payout = float(raw_po) if (raw_po is not None and raw_po >= 0) else 80.0
+                growth = float(raw_gr) if raw_gr is not None else 0.0
+                lucro_proj = float(raw_lp) if (raw_lp is not None and raw_lp > 0) else (round(shares * lpa) if (shares > 0 and lpa > 0) else 0.0)
                 proj_saved = True
             else:
                 dy_target = 9.0
@@ -2115,7 +2133,7 @@ def compute_holdings_from_ledger(
                 "consensusCount": qa["consensusCount"],
             }
 
-        logo_url = str(q_info.get("logo") or "").strip()
+        logo_url = sanitize_http_url(str(q_info.get("logo") or ""))
         if not logo_url and ac == "acao" and re.match(r"^[A-Z]{4}\d{1,2}$", tk):
             logo_url = f"https://icons.brapi.dev/icons/{tk}.svg"
 
@@ -2158,24 +2176,6 @@ def compute_holdings_from_ledger(
 
     holdings.sort(key=lambda h: h["currentValue"], reverse=True)
     return holdings
-
-
-def _qty_held_on_date(tx_list: list[dict[str, Any]], target_date: date) -> float:
-    ordered = sorted(tx_list, key=lambda t: (str(t.get("date") or ""), str(t.get("id") or "")))
-    qty = 0.0
-    for tx in ordered:
-        tx_dt = _parse_iso_date(tx.get("date"))
-        if tx_dt >= target_date:
-            break
-        op = str(tx.get("operation") or "compra").lower()
-        q = float(parse_pt_number(tx.get("quantity")) or 0.0)
-        if op in ("compra", "aplicacao", "bonificacao"):
-            qty += q
-        elif op in ("venda", "resgate", "fracao"):
-            qty = max(0.0, qty - q)
-        elif op in ("desdobramento", "grupamento") and q > 0:
-            qty *= q
-    return qty
 
 
 JCP_IR_RATE = 0.175  # 17,5% IR na fonte em JCP (LC 224/2025)
@@ -2238,7 +2238,7 @@ async def get_upcoming_dividends_catalog(
     if not eligible:
         return {}
 
-    ref_date = as_of or date.today()
+    ref_date = as_of or today_brt()
     min_pay_keep = ref_date - timedelta(days=7)
     min_com_prov = ref_date - timedelta(days=120)
 
@@ -2378,7 +2378,7 @@ def compute_upcoming_dividends(
     upcoming_catalog: dict[str, list[dict[str, Any]]],
     as_of: date | None = None,
 ) -> dict[str, Any]:
-    ref_date = as_of or date.today()
+    ref_date = as_of or today_brt()
     min_com_prov = ref_date - timedelta(days=120)
     cut_30d = ref_date + timedelta(days=30)
 
@@ -2647,7 +2647,7 @@ async def sync_portfolio_dividends_from_yahoo(
     vault_data: dict[str, Any],
     as_of: date | None = None,
 ) -> dict[str, Any]:
-    ref_date = as_of or date.today()
+    ref_date = as_of or today_brt()
     txs = list(vault_data.get("transactions") or [])
     raw_existing = list(vault_data.get("dividends") or [])
 
@@ -2742,7 +2742,7 @@ async def sync_portfolio_dividends_from_yahoo(
 
 
 def _build_monthly_dividends_all(dividends: list[dict[str, Any]], as_of: date | None = None) -> list[dict[str, Any]]:
-    ref_date = as_of or date.today()
+    ref_date = as_of or today_brt()
     cur_ym = ref_date.strftime("%Y-%m")
     valid_months = sorted({str(d.get("payDate") or "")[:7] for d in dividends if len(str(d.get("payDate") or "")) >= 7})
     earliest_ym = valid_months[0] if valid_months else cur_ym
@@ -2761,10 +2761,6 @@ def _build_monthly_dividends_all(dividends: list[dict[str, Any]], as_of: date | 
         buckets[m][k] = round(buckets[m][k] + val, 2)
         buckets[m]["total"] = round(buckets[m]["total"] + val, 2)
     return [buckets[m] for m in months]
-
-
-def _build_monthly_dividends_12m(dividends: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return _build_monthly_dividends_all(dividends)[-12:]
 
 
 def _month_end_date(ym: str) -> date:
@@ -2813,7 +2809,7 @@ def compute_portfolio_twr_series(
     if not transactions:
         return {"twrTotalPct": 0.0, "twr12mPct": 0.0, "sparkTotal": [0.0, 0.0], "spark12m": [0.0, 0.0]}
 
-    ref_date = as_of or date.today()
+    ref_date = as_of or today_brt()
     today_str = ref_date.strftime("%Y-%m-%d")
     hist = price_history or {}
 
@@ -3002,7 +2998,7 @@ def compute_twr_monthly_breakdown(
     if not transactions:
         return empty
 
-    ref_date = as_of or date.today()
+    ref_date = as_of or today_brt()
     today_str = ref_date.strftime("%Y-%m-%d")
     hist = price_history or {}
 
@@ -3221,7 +3217,7 @@ def _build_evolution_by_group(
     price_history: dict[str, dict[str, float]] | None,
     as_of: date | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    ref_date = as_of or date.today()
+    ref_date = as_of or today_brt()
     cur_ym = ref_date.strftime("%Y-%m")
     hist = price_history or {}
 
@@ -3375,59 +3371,6 @@ def _build_evolution_by_group(
     return result
 
 
-def _build_evolution_12m(
-    transactions: list[dict[str, Any]],
-    dividends: list[dict[str, Any]],
-    current_total: float,
-    total_invested: float,
-) -> list[dict[str, Any]]:
-    months = _months_back_labels(12)
-    out: list[dict[str, Any]] = []
-    for idx, m in enumerate(months):
-        inv = 0.0
-        for tx in transactions:
-            tx_m = str(tx.get("date") or "")[:7]
-            if not tx_m or tx_m > m:
-                continue
-            op = str(tx.get("operation") or "compra").lower()
-            q = float(parse_pt_number(tx.get("quantity")) or 0.0)
-            p = float(parse_pt_number(tx.get("unitPrice")) or 0.0)
-            f = float(parse_pt_number(tx.get("fees")) or 0.0)
-            if op in ("compra", "aplicacao"):
-                inv += q * p + f
-            elif op in ("venda", "resgate"):
-                inv = max(0.0, inv - q * p)
-
-        cum_div = sum(
-            float(parse_pt_number(d.get("netValue")) or 0.0)
-            for d in dividends
-            if str(d.get("payDate") or "")[:7] <= m
-        )
-
-        if idx == len(months) - 1:
-            est_val = current_total
-            inv = total_invested if total_invested > 0 else inv
-        elif total_invested > 0:
-            ratio = current_total / total_invested
-            progress = (idx + 1) / len(months)
-            blended_ratio = 1.0 + (ratio - 1.0) * progress
-            est_val = inv * blended_ratio
-        else:
-            est_val = inv
-
-        out.append(
-            {
-                "month": m,
-                "label": f"{m[5:7]}/{m[2:4]}",
-                "invested": round(inv, 2),
-                "equity": round(est_val, 2),
-                "capitalGain": round(est_val - inv, 2),
-                "cumulativeDividends": round(cum_div, 2),
-            }
-        )
-    return out
-
-
 def _generate_portfolio_insights(
     holdings: list[dict[str, Any]],
     alloc_sector: list[dict[str, Any]],
@@ -3517,6 +3460,7 @@ async def compute_portfolio_dashboard(
     vault_data: dict[str, Any],
     vault_status: dict[str, Any],
     refresh_quotes: bool = False,
+    saved_projections: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     txs = list(vault_data.get("transactions") or [])
     divs = list(vault_data.get("dividends") or [])
@@ -3577,7 +3521,7 @@ async def compute_portfolio_dashboard(
     }
 
     macro_rates, quotes_map, tesouro_catalog, tesouro_history, price_history, fii_meta, upcoming_cat, benchmarks_history = await asyncio.gather(
-        get_bcb_macro_rates(),
+        get_bcb_macro_rates(root_dir),
         fetch_live_quotes_for_tickers(root_dir, var_tickers, force_refresh=refresh_quotes, crypto_tickers=crypto_tickers) if var_tickers else asyncio.sleep(0, result={}),
         get_tesouro_direto_catalog(root_dir, force_refresh=refresh_quotes) if has_tesouro else asyncio.sleep(0, result={}),
         get_tesouro_direto_history(root_dir, tesouro_bond_aliases, earliest_date=earliest_tesouro_dt, force_refresh=refresh_quotes) if has_tesouro else asyncio.sleep(0, result={}),
@@ -3595,8 +3539,7 @@ async def compute_portfolio_dashboard(
 
     stocks_cache = _load_shared_stocks_cache(root_dir, max_age_hours=1.0, allow_stale_fallback=True)
     stocks_by_tk = {s["ticker"]: s for s in (stocks_cache.get("stocks") or [])}
-    user_state = read_json_file(Path(root_dir) / "data" / "user_state.json") or {}
-    saved_projections = user_state.get("projections") if isinstance(user_state.get("projections"), dict) else {}
+    proj_map = saved_projections if isinstance(saved_projections, dict) else {}
 
     holdings = compute_holdings_from_ledger(
         txs,
@@ -3606,7 +3549,7 @@ async def compute_portfolio_dashboard(
         stocks_by_tk,
         tesouro_catalog=tesouro_catalog,
         price_history=price_history,
-        saved_projections=saved_projections,
+        saved_projections=proj_map,
         fii_meta=fii_meta,
     )
 
@@ -3636,7 +3579,7 @@ async def compute_portfolio_dashboard(
     capital_gain = round(total_value - total_invested, 2)
     capital_gain_pct = round((capital_gain / total_invested) * 100.0, 2) if total_invested > 0 else 0.0
     total_div = round(sum(float(parse_pt_number(d.get("netValue")) or 0.0) for d in divs), 2)
-    cut_12m = date.today() - timedelta(days=365)
+    cut_12m = today_brt() - timedelta(days=365)
     div_12m = round(
         sum(
             float(parse_pt_number(d.get("netValue")) or 0.0)
@@ -3977,30 +3920,40 @@ def export_portfolio_csv(holdings: list[dict[str, Any]]) -> bytes:
             return s.replace(".", ",")
         return str(v).replace(".", ",")
 
-    lines = [
-        "Ticker;Nome;Classe;Setor;Quantidade;Preco_Medio;Cotacao_Atual;Valor_Aplicado;Saldo_Atual;Variacao_RS;Variacao_Pct;Rentabilidade_TWR_Pct;Proventos_Total;Proventos_12M;YoC_Pct;Peso_Pct"
-    ]
+    def _safe_txt(v: Any) -> str:
+        s = str(v or "").replace("\r", " ").replace("\n", " ").strip()
+        if s and s[0] in ("=", "+", "-", "@"):
+            s = "'" + s
+        return s
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter=";", lineterminator="\r\n")
+    writer.writerow(
+        [
+            "Ticker", "Nome", "Classe", "Setor", "Quantidade", "Preco_Medio", "Cotacao_Atual",
+            "Valor_Aplicado", "Saldo_Atual", "Variacao_RS", "Variacao_Pct", "Rentabilidade_TWR_Pct",
+            "Proventos_Total", "Proventos_12M", "YoC_Pct", "Peso_Pct",
+        ]
+    )
     for h in holdings:
-        lines.append(
-            ";".join(
-                [
-                    str(h.get("ticker") or ""),
-                    str(h.get("name") or "").replace(";", ","),
-                    str(h.get("assetClassLabel") or ""),
-                    str(h.get("sector") or "").replace(";", ","),
-                    _fmt(h.get("quantity")),
-                    _fmt(h.get("avgPrice")),
-                    _fmt(h.get("currentPrice")),
-                    _fmt(h.get("invested")),
-                    _fmt(h.get("currentValue")),
-                    _fmt(h.get("capitalGain")),
-                    _fmt(h.get("capitalGainPct")),
-                    _fmt(h.get("twrPct")),
-                    _fmt(h.get("dividendsTotal")),
-                    _fmt(h.get("dividends12m")),
-                    _fmt(h.get("yocPct")),
-                    _fmt(h.get("weightPct")),
-                ]
-            )
+        writer.writerow(
+            [
+                _safe_txt(h.get("ticker")),
+                _safe_txt(h.get("name")),
+                _safe_txt(h.get("assetClassLabel")),
+                _safe_txt(h.get("sector")),
+                _fmt(h.get("quantity")),
+                _fmt(h.get("avgPrice")),
+                _fmt(h.get("currentPrice")),
+                _fmt(h.get("invested")),
+                _fmt(h.get("currentValue")),
+                _fmt(h.get("capitalGain")),
+                _fmt(h.get("capitalGainPct")),
+                _fmt(h.get("twrPct")),
+                _fmt(h.get("dividendsTotal")),
+                _fmt(h.get("dividends12m")),
+                _fmt(h.get("yocPct")),
+                _fmt(h.get("weightPct")),
+            ]
         )
-    return "\r\n".join(lines).encode("utf-8-sig")
+    return buf.getvalue().encode("utf-8-sig")

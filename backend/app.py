@@ -20,12 +20,9 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from backend.ai_engine import (
     get_ai_quota_status,
     invoke_ai_analysis,
-    invoke_external_llm,
-    record_ai_quota_usage,
     reset_ai_quota,
-    send_webhook_alert,
+    run_llm_with_quota,
     test_ai_connection,
-    test_ai_quota_allowance,
 )
 from backend.auth import (
     OAUTH_STATE_COOKIE_NAME,
@@ -64,6 +61,7 @@ from backend.database import (
     get_storage_backend_label,
     is_db_cache_enabled,
     read_db_market_cache,
+    read_tiered_cache,
     write_db_market_cache,
 )
 from backend.market_data import (
@@ -97,14 +95,17 @@ from backend.storage import (
     write_json_file,
     write_server_log,
 )
-from backend.valuation import export_ranking_csv, parse_pt_number
-from backend.vault import VaultLockedError
+from backend.time_utils import fmt_brt_datetime, sanitize_ticker, today_brt_iso
+from backend.valuation import build_ranking_csv_bytes, parse_pt_number
+from backend.vault import VaultDecryptionError, VaultLockedError
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 PUBLIC_DIR = ROOT_DIR / "public"
 DATA_DIR = ROOT_DIR / "data"
 CACHE_PATH = DATA_DIR / "stocks_cache.json"
-USER_STATE_PATH = DATA_DIR / "user_state.json"
+MAX_B3_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_USER_STATE_BYTES = 256 * 1024  # 256 KB
+_ALLOWED_USER_STATE_KEYS = {"favorites", "portfolio", "projections", "presets"}
 
 app = FastAPI(title="B3 AI Valuation API", version="3.0.0")
 
@@ -135,7 +136,7 @@ class VercelPathMiddleware:
                 if vpath is not None:
                     cleaned = unquote(vpath).lstrip("/")
                     new_path = f"/api/{cleaned}" if cleaned else "/api"
-                else:
+                elif os.getenv("VERCEL") == "1" or cur_path != "/":
                     headers = {
                         (hk.decode("latin-1").lower() if isinstance(hk, (bytes, bytearray)) else str(hk).lower()): (
                             hv.decode("latin-1") if isinstance(hv, (bytes, bytearray)) else str(hv)
@@ -192,7 +193,37 @@ def _cache_path() -> Path:
 
 STOCKS_CACHE_TTL_HOURS = 1.0
 MANUAL_SYNC_COOLDOWN_SECONDS = 120
-_MANUAL_SYNC_LAST_TS: dict[str, float] = {}
+_MANUAL_SYNC_LAST_TS: dict[tuple[str, str], float] = {}
+_SYNC_LOCKS: dict[int, asyncio.Lock] = {}
+
+
+def _get_sync_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lid = id(loop)
+    lock = _SYNC_LOCKS.get(lid)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SYNC_LOCKS[lid] = lock
+    return lock
+
+
+async def _read_json_body(request: Request) -> dict[str, Any]:
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Corpo JSON inválido.")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Corpo JSON deve ser um objeto.")
+    return body
+
+
+def _decryption_error_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=500,
+        content={
+            "error": "Não foi possível descriptografar sua carteira na nuvem. Verifique a variável APP_SECRET_KEY."
+        },
+    )
 
 
 def _format_cooldown_pt(seconds: int) -> str:
@@ -209,7 +240,8 @@ def _get_sync_cooldown_remaining(
     cooldown_sec: int = MANUAL_SYNC_COOLDOWN_SECONDS,
 ) -> int:
     now = time.time()
-    last_ts = float(_MANUAL_SYNC_LAST_TS.get(key) or 0.0)
+    mem_key = (str(rt), key)
+    last_ts = float(_MANUAL_SYNC_LAST_TS.get(mem_key) or 0.0)
     meta_path = rt / "data" / f"{key}.json"
     if is_db_cache_enabled():
         db_meta = read_db_market_cache(
@@ -229,13 +261,13 @@ def _get_sync_cooldown_remaining(
             pass
     if last_ts <= 0.0:
         return 0
-    _MANUAL_SYNC_LAST_TS[key] = last_ts
+    _MANUAL_SYNC_LAST_TS[mem_key] = last_ts
     return max(0, int(math.ceil(cooldown_sec - (now - last_ts))))
 
 
 def _record_sync_timestamp(rt: Path, key: str, ts: float | None = None) -> None:
     now = float(time.time() if ts is None else ts)
-    _MANUAL_SYNC_LAST_TS[key] = now
+    _MANUAL_SYNC_LAST_TS[(str(rt), key)] = now
     payload = {"lastSyncTs": now}
     try:
         ensure_directory(rt / "data")
@@ -246,22 +278,19 @@ def _record_sync_timestamp(rt: Path, key: str, ts: float | None = None) -> None:
         write_db_market_cache(rt, key, payload)
 
 
-def _load_stocks_cache(max_age_hours: float = STOCKS_CACHE_TTL_HOURS) -> dict[str, Any] | None:
+def _load_stocks_cache(
+    max_age_hours: float = STOCKS_CACHE_TTL_HOURS,
+    allow_stale_fallback: bool = False,
+) -> dict[str, Any] | None:
+    rt = _runtime_root()
     cp = _cache_path()
-    if cp.exists():
-        age_hours = (time.time() - cp.stat().st_mtime) / 3600.0
-        if age_hours < max_age_hours:
-            cached = read_json_file(cp)
-            if isinstance(cached, dict) and cached.get("stocks"):
-                return cached
-    if is_db_cache_enabled():
-        db_cached = read_db_market_cache(_runtime_root(), "stocks_cache", max_age_hours=max_age_hours, expected_type=dict)
-        if isinstance(db_cached, dict) and db_cached.get("stocks"):
-            try:
-                write_json_file(cp, db_cached)
-            except Exception:
-                pass
-            return db_cached
+    cached = read_tiered_cache(rt, cp, "stocks_cache", max_age_hours=max_age_hours, expected_type=dict)
+    if isinstance(cached, dict) and cached.get("stocks"):
+        return cached
+    if allow_stale_fallback:
+        stale = read_tiered_cache(rt, cp, "stocks_cache", max_age_hours=168.0, expected_type=dict)
+        if isinstance(stale, dict) and stale.get("stocks"):
+            return stale
     return None
 
 
@@ -320,16 +349,23 @@ async def no_store_headers(request: Request, call_next):
         response = await call_next(request)
     except Exception as exc:
         write_server_log(_runtime_root(), f"HTTP 500 ({request.url.path}): {exc}")
-        return JSONResponse(status_code=500, content={"error": str(exc)})
-    response.headers["Cache-Control"] = "no-store"
+        response = JSONResponse(status_code=500, content={"error": "Erro interno do servidor."})
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    xf_proto = str(request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if xf_proto == "https" or str(request.url.scheme).lower() == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
 
 
 # ===== Public Health & Market Data Endpoints =====
 @app.get("/api/health")
 async def api_health() -> dict[str, Any]:
-    cache = _load_stocks_cache(max_age_hours=24.0) or read_json_file(_cache_path())
-    selic = cache.get("selic") if isinstance(cache, dict) and cache.get("selic") else (await get_bcb_selic())["rate"]
+    cache = _load_stocks_cache(max_age_hours=24.0, allow_stale_fallback=True) or read_json_file(_cache_path())
+    selic = cache.get("selic") if isinstance(cache, dict) and cache.get("selic") else 13.75
     return {
         "ok": True,
         "backend": "python-fastapi",
@@ -343,41 +379,59 @@ async def api_health() -> dict[str, Any]:
 @app.get("/api/stocks")
 async def api_stocks() -> dict[str, Any]:
     cache = _load_stocks_cache()
-    if not isinstance(cache, dict) or not cache.get("stocks"):
-        cache = await _sync_and_store_stocks_cache()
-    return cache
+    if isinstance(cache, dict) and cache.get("stocks"):
+        return cache
+    async with _get_sync_lock():
+        cache = _load_stocks_cache()
+        if not isinstance(cache, dict) or not cache.get("stocks"):
+            cache = await _sync_and_store_stocks_cache()
+        return cache
 
 
 @app.post("/api/sync")
 async def api_sync():
     rt = _runtime_root()
-    remaining = _get_sync_cooldown_remaining(rt, "manual_sync_meta")
-    if remaining > 0:
-        return JSONResponse(
-            status_code=429,
-            headers={"Retry-After": str(remaining)},
-            content={
-                "error": f"Aguarde {_format_cooldown_pt(remaining)} antes de sincronizar novamente.",
-                "retryAfterSeconds": remaining,
-                "cooldownSeconds": MANUAL_SYNC_COOLDOWN_SECONDS,
-            },
-        )
-    cache = await _sync_and_store_stocks_cache()
-    _record_sync_timestamp(rt, "manual_sync_meta")
-    return {**cache, "cooldownSeconds": MANUAL_SYNC_COOLDOWN_SECONDS}
+    async with _get_sync_lock():
+        remaining = _get_sync_cooldown_remaining(rt, "manual_sync_meta")
+        if remaining > 0:
+            return JSONResponse(
+                status_code=429,
+                headers={"Retry-After": str(remaining)},
+                content={
+                    "error": f"Aguarde {_format_cooldown_pt(remaining)} antes de sincronizar novamente.",
+                    "retryAfterSeconds": remaining,
+                    "cooldownSeconds": MANUAL_SYNC_COOLDOWN_SECONDS,
+                },
+            )
+        prev_ts = _MANUAL_SYNC_LAST_TS.get((str(rt), "manual_sync_meta"))
+        _record_sync_timestamp(rt, "manual_sync_meta")
+        try:
+            cache = await _sync_and_store_stocks_cache()
+        except Exception:
+            if prev_ts is not None:
+                _MANUAL_SYNC_LAST_TS[(str(rt), "manual_sync_meta")] = prev_ts
+            else:
+                _MANUAL_SYNC_LAST_TS.pop((str(rt), "manual_sync_meta"), None)
+            raise
+        return {**cache, "cooldownSeconds": MANUAL_SYNC_COOLDOWN_SECONDS}
 
 
 @app.get("/api/validate")
-async def api_validate(live: str = "0") -> dict[str, Any]:
-    return await test_market_data_quality(_runtime_root(), include_live=(live == "1"))
+async def api_validate(request: Request, live: str = "0") -> dict[str, Any]:
+    rt = _runtime_root()
+    allow_live = live == "1" and get_current_user_from_request(request, rt) is not None
+    return await test_market_data_quality(rt, include_live=allow_live)
 
 
 @app.get("/api/stock")
 async def api_stock(ticker: str = "") -> dict[str, Any]:
     if not ticker or not ticker.strip():
         raise HTTPException(status_code=400, detail="Parâmetro 'ticker' obrigatório.")
-    tk = ticker.strip().upper()
-    cache = _load_stocks_cache() or read_json_file(_cache_path())
+    try:
+        tk = sanitize_ticker(ticker)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    cache = _load_stocks_cache(allow_stale_fallback=True) or read_json_file(_cache_path())
     base = None
     if isinstance(cache, dict):
         for s in cache.get("stocks") or []:
@@ -389,39 +443,41 @@ async def api_stock(ticker: str = "") -> dict[str, Any]:
 
 
 @app.get("/api/intel")
-async def api_intel(ticker: str = "", refresh: str = "0") -> dict[str, Any]:
+async def api_intel(request: Request, ticker: str = "", refresh: str = "0") -> dict[str, Any]:
     if not ticker or not ticker.strip():
         raise HTTPException(status_code=400, detail="Parâmetro 'ticker' obrigatório.")
-    tk = ticker.strip().upper()
+    try:
+        tk = sanitize_ticker(ticker)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    rt = _runtime_root()
     company_name = ""
-    cache = _load_stocks_cache() or read_json_file(_cache_path())
+    cache = _load_stocks_cache(allow_stale_fallback=True) or read_json_file(_cache_path())
     if isinstance(cache, dict):
         for s in cache.get("stocks") or []:
             if s.get("ticker") == tk and s.get("companyName"):
                 company_name = str(s["companyName"])
                 break
+    allow_refresh = refresh == "1" and get_current_user_from_request(request, rt) is not None
     return await get_stock_public_intel(
-        root_dir=_runtime_root(),
+        root_dir=rt,
         ticker=tk,
         company_name=company_name,
         include_proventos=True,
         news_limit=7,
         cvm_limit=8,
-        force_refresh=(refresh == "1"),
+        force_refresh=allow_refresh,
     )
 
 
 @app.get("/api/export.csv")
 async def api_export_csv() -> Response:
-    rt = _runtime_root()
-    cache = _load_stocks_cache()
+    cache = _load_stocks_cache(allow_stale_fallback=True)
     if not isinstance(cache, dict) or not cache.get("stocks"):
         cache = await _sync_and_store_stocks_cache()
-    data_dir = ensure_directory(rt / "data")
-    csv_path = data_dir / "ranking_valuation.csv"
-    export_ranking_csv(csv_path, cache["stocks"], selic=float(cache.get("selic") or 13.75))
+    csv_bytes = build_ranking_csv_bytes(cache["stocks"], selic=float(cache.get("selic") or 13.75))
     return Response(
-        content=csv_path.read_bytes(),
+        content=csv_bytes,
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="ranking_valuation_b3.csv"'},
     )
@@ -502,7 +558,7 @@ async def api_auth_google_callback(
     target = "/?auth=google_ok&legacy_imported=1" if meta.get("legacyImported") else "/?auth=google_ok"
     resp = RedirectResponse(url=target, status_code=302)
     set_session_cookie(resp, request, rt, user)
-    clear_oauth_state_cookie(resp)
+    clear_oauth_state_cookie(resp, request)
     return resp
 
 
@@ -574,7 +630,7 @@ async def api_auth_logout(request: Request) -> JSONResponse:
     if user is not None:
         lock_user_vault(rt, user["id"])
     resp = JSONResponse(content={"ok": True})
-    clear_session_cookie(resp)
+    clear_session_cookie(resp, request)
     return resp
 
 
@@ -582,7 +638,7 @@ async def api_auth_logout(request: Request) -> JSONResponse:
 async def api_auth_profile(request: Request) -> JSONResponse:
     user = _require_user(request)
     rt = _runtime_root()
-    body = await request.json()
+    body = await _read_json_body(request)
     try:
         updated = update_user_profile(rt, user["id"], str(body.get("name") or ""))
         return JSONResponse(content={"ok": True, "user": updated})
@@ -594,7 +650,7 @@ async def api_auth_profile(request: Request) -> JSONResponse:
 async def api_auth_password(request: Request) -> JSONResponse:
     user = _require_user(request)
     rt = _runtime_root()
-    body = await request.json()
+    body = await _read_json_body(request)
     cur_pw = str(body.get("currentPassword") or "")
     new_pw = str(body.get("newPassword") or "")
     try:
@@ -619,13 +675,13 @@ async def api_user_state_get(request: Request) -> dict[str, Any]:
 @app.post("/api/user-state")
 async def api_user_state_post(request: Request) -> dict[str, Any]:
     user = _require_user(request)
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Corpo JSON inválido.")
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="Corpo JSON inválido.")
-    write_user_state(_runtime_root(), user["id"], body)
+    body = await _read_json_body(request)
+    filtered = {k: body[k] for k in _ALLOWED_USER_STATE_KEYS if k in body}
+    import json as _json
+
+    if len(_json.dumps(filtered, ensure_ascii=False).encode("utf-8")) > MAX_USER_STATE_BYTES:
+        raise HTTPException(status_code=413, detail="Estado do usuário excede o tamanho máximo permitido (256 KB).")
+    write_user_state(_runtime_root(), user["id"], filtered)
     return {"ok": True}
 
 
@@ -645,32 +701,37 @@ async def api_config_get(request: Request) -> dict[str, Any]:
 async def api_config_post(request: Request) -> dict[str, Any]:
     user = _require_user(request)
     rt = _runtime_root()
-    body = await request.json()
+    body = await _read_json_body(request)
     current = read_user_config(rt, user["id"])
-    if "aiProvider" in body and body["aiProvider"] is not None:
-        current["aiProvider"] = str(body["aiProvider"])
-    if "model" in body and body["model"] is not None:
-        current["model"] = str(body["model"])
-    if "thinkingLevel" in body and body["thinkingLevel"] is not None:
-        current["thinkingLevel"] = str(body["thinkingLevel"]).strip().upper()
-    if "ollamaUrl" in body and body["ollamaUrl"] is not None:
-        current["ollamaUrl"] = str(body["ollamaUrl"])
-    if "autoSyncMinutes" in body and body["autoSyncMinutes"] is not None:
-        current["autoSyncMinutes"] = int(body["autoSyncMinutes"])
-    if "webhookUrl" in body and body["webhookUrl"] is not None:
-        current["webhookUrl"] = str(body["webhookUrl"])
-    if "allowFallback" in body and body["allowFallback"] is not None:
-        current["allowFallback"] = bool(body["allowFallback"])
-    if "useWebIntel" in body and body["useWebIntel"] is not None:
-        current["useWebIntel"] = bool(body["useWebIntel"])
-    if "rpmLimit" in body and body["rpmLimit"] is not None:
-        current["rpmLimit"] = max(1, int(body["rpmLimit"]))
-    if "tpmLimit" in body and body["tpmLimit"] is not None:
-        current["tpmLimit"] = max(1000, int(body["tpmLimit"]))
-    if "rpdLimit" in body and body["rpdLimit"] is not None:
-        current["rpdLimit"] = max(1, int(body["rpdLimit"]))
-    if "aiCacheMinutes" in body and body["aiCacheMinutes"] is not None:
-        current["aiCacheMinutes"] = max(1, int(body["aiCacheMinutes"]))
+    try:
+        if "aiProvider" in body and body["aiProvider"] is not None:
+            prov = str(body["aiProvider"]).strip().lower()
+            if prov in ("local", "gemini", "groq", "openrouter", "ollama"):
+                current["aiProvider"] = prov
+        if "model" in body and body["model"] is not None:
+            current["model"] = str(body["model"]).strip()[:120]
+        if "thinkingLevel" in body and body["thinkingLevel"] is not None:
+            current["thinkingLevel"] = str(body["thinkingLevel"]).strip().upper()
+        if "ollamaUrl" in body and body["ollamaUrl"] is not None:
+            current["ollamaUrl"] = str(body["ollamaUrl"]).strip()
+        if "autoSyncMinutes" in body and body["autoSyncMinutes"] is not None:
+            current["autoSyncMinutes"] = max(1, int(body["autoSyncMinutes"]))
+        if "webhookUrl" in body and body["webhookUrl"] is not None:
+            current["webhookUrl"] = str(body["webhookUrl"]).strip()
+        if "allowFallback" in body and body["allowFallback"] is not None:
+            current["allowFallback"] = bool(body["allowFallback"])
+        if "useWebIntel" in body and body["useWebIntel"] is not None:
+            current["useWebIntel"] = bool(body["useWebIntel"])
+        if "rpmLimit" in body and body["rpmLimit"] is not None:
+            current["rpmLimit"] = max(1, int(body["rpmLimit"]))
+        if "tpmLimit" in body and body["tpmLimit"] is not None:
+            current["tpmLimit"] = max(1000, int(body["tpmLimit"]))
+        if "rpdLimit" in body and body["rpdLimit"] is not None:
+            current["rpdLimit"] = max(1, int(body["rpdLimit"]))
+        if "aiCacheMinutes" in body and body["aiCacheMinutes"] is not None:
+            current["aiCacheMinutes"] = max(1, int(body["aiCacheMinutes"]))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Parâmetros de configuração numéricos inválidos.")
     if body.get("apiKey") and str(body["apiKey"]).strip():
         current["apiKey"] = str(body["apiKey"]).strip()
     elif body.get("clearApiKey") is True:
@@ -702,11 +763,11 @@ async def api_ai_quota_reset(request: Request) -> dict[str, Any]:
 @app.post("/api/ai-analyze")
 async def api_ai_analyze(request: Request) -> dict[str, Any]:
     rt = _runtime_root()
-    body = await request.json()
+    body = await _read_json_body(request)
     user = get_current_user_from_request(request, rt)
     if user is None:
         cfg = {**get_default_config(), "aiProvider": "local", "apiKey": ""}
-        return await invoke_ai_analysis(body, cfg, root_dir=rt)
+        return await invoke_ai_analysis(body, cfg, root_dir="", intel_root_dir=rt)
     cfg = read_user_config(rt, user["id"])
     res = await invoke_ai_analysis(body, cfg, root_dir=user_quota_root(rt, user["id"]), intel_root_dir=rt)
     if res.get("llmError"):
@@ -720,35 +781,26 @@ async def api_test_ai(request: Request) -> dict[str, Any]:
     rt = _runtime_root()
     try:
         body = await request.json()
+        if not isinstance(body, dict):
+            body = {}
     except Exception:
         body = {}
     saved = read_user_config(rt, user["id"])
-    merged_cfg = {
-        "aiProvider": str(body.get("aiProvider") or saved.get("aiProvider") or "local"),
-        "model": str(body.get("model") or saved.get("model") or "gemini-helium"),
-        "thinkingLevel": str(body.get("thinkingLevel") or saved.get("thinkingLevel") or "XHIGH").strip().upper(),
-        "apiKey": str(body["apiKey"]).strip() if (body.get("apiKey") and str(body["apiKey"]).strip()) else str(saved.get("apiKey") or ""),
-        "ollamaUrl": str(body.get("ollamaUrl") or saved.get("ollamaUrl") or "http://localhost:11434"),
-        "allowFallback": bool(body["allowFallback"]) if body.get("allowFallback") is not None else bool(saved.get("allowFallback")),
-        "rpmLimit": int(body.get("rpmLimit") or saved.get("rpmLimit") or 5),
-        "tpmLimit": int(body.get("tpmLimit") or saved.get("tpmLimit") or 250000),
-        "rpdLimit": int(body.get("rpdLimit") or saved.get("rpdLimit") or 20),
-    }
-    return await test_ai_connection(merged_cfg, root_dir=user_quota_root(rt, user["id"]))
-
-
-@app.post("/api/test-webhook")
-async def api_test_webhook(request: Request) -> dict[str, Any]:
-    user = _require_user(request)
-    rt = _runtime_root()
     try:
-        body = await request.json()
-    except Exception:
-        body = {}
-    cfg = read_user_config(rt, user["id"])
-    url = str(body.get("webhookUrl") or cfg.get("webhookUrl") or "")
-    stamp = datetime.now().strftime("%d/%m/%Y %H:%M")
-    return await send_webhook_alert(url, f"B3 AI Valuation ({user['name']}): Teste de alerta automático concluído! ({stamp})")
+        merged_cfg = {
+            "aiProvider": str(body.get("aiProvider") or saved.get("aiProvider") or "local"),
+            "model": str(body.get("model") or saved.get("model") or "gemini-helium"),
+            "thinkingLevel": str(body.get("thinkingLevel") or saved.get("thinkingLevel") or "XHIGH").strip().upper(),
+            "apiKey": str(body["apiKey"]).strip() if (body.get("apiKey") and str(body["apiKey"]).strip()) else str(saved.get("apiKey") or ""),
+            "ollamaUrl": str(body.get("ollamaUrl") or saved.get("ollamaUrl") or "http://localhost:11434"),
+            "allowFallback": bool(body["allowFallback"]) if body.get("allowFallback") is not None else bool(saved.get("allowFallback")),
+            "rpmLimit": max(1, int(body.get("rpmLimit") or saved.get("rpmLimit") or 5)),
+            "tpmLimit": max(1000, int(body.get("tpmLimit") or saved.get("tpmLimit") or 250000)),
+            "rpdLimit": max(1, int(body.get("rpdLimit") or saved.get("rpdLimit") or 20)),
+        }
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Parâmetros de teste de IA inválidos.")
+    return await test_ai_connection(merged_cfg, root_dir=user_quota_root(rt, user["id"]))
 
 
 # ===== Portfolio Consolidator & Per-User Encrypted Vault API =====
@@ -802,18 +854,23 @@ async def api_pf_dashboard(request: Request, refresh_quotes: str = "0"):
         vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
+    except VaultDecryptionError:
+        return _decryption_error_response()
+    pq_key = f"portfolio_quotes_sync:{user['id']}"
     want_refresh = refresh_quotes == "1"
     effective_refresh = False
     if want_refresh:
-        effective_refresh = _get_sync_cooldown_remaining(rt, "portfolio_quotes_sync_meta") == 0
+        effective_refresh = _get_sync_cooldown_remaining(rt, pq_key) == 0
+        if effective_refresh:
+            _record_sync_timestamp(rt, pq_key)
+    saved_projections = read_user_state(rt, user["id"]).get("projections")
     dash = await compute_portfolio_dashboard(
         rt,
         vault,
         get_user_vault_status(rt, user["id"]),
         refresh_quotes=effective_refresh,
+        saved_projections=saved_projections if isinstance(saved_projections, dict) else {},
     )
-    if effective_refresh:
-        _record_sync_timestamp(rt, "portfolio_quotes_sync_meta")
     return dash
 
 
@@ -844,27 +901,30 @@ async def api_pf_add_tx(request: Request):
         vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
-    body = await request.json()
+    body = await _read_json_body(request)
     ticker = str(body.get("ticker") or "").strip().upper()
     if not ticker:
         raise HTTPException(status_code=400, detail="Informe o ticker ou nome do ativo.")
     qty = parse_pt_number(body.get("quantity"))
     unit_p = parse_pt_number(body.get("unitPrice"))
+    fees_v = parse_pt_number(body.get("fees"))
     if qty is None or qty <= 0:
         raise HTTPException(status_code=400, detail="Quantidade deve ser maior que zero.")
     if unit_p is None or unit_p < 0:
         raise HTTPException(status_code=400, detail="Preço unitário inválido.")
+    if fees_v is not None and fees_v < 0:
+        raise HTTPException(status_code=400, detail="Taxas não podem ser negativas.")
 
     tx: dict[str, Any] = {
         "id": str(uuid.uuid4()),
-        "date": str(body.get("date") or datetime.now().strftime("%Y-%m-%d"))[:10],
+        "date": str(body.get("date") or today_brt_iso())[:10],
         "operation": str(body.get("operation") or "compra").lower(),
         "assetClass": str(body.get("assetClass") or "acao").lower(),
         "ticker": ticker,
         "name": str(body.get("name") or ticker).strip(),
         "quantity": round(qty, 10),
         "unitPrice": round(unit_p, 6),
-        "fees": round(parse_pt_number(body.get("fees")) or 0.0, 2),
+        "fees": round(fees_v or 0.0, 2),
         "broker": str(body.get("broker") or "").strip(),
         "sector": str(body.get("sector") or "").strip(),
         "notes": str(body.get("notes") or "").strip(),
@@ -891,7 +951,7 @@ async def api_pf_update_tx(tx_id: str, request: Request):
         vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
-    body = await request.json()
+    body = await _read_json_body(request)
     found = None
     for tx in vault["transactions"]:
         if tx.get("id") == tx_id:
@@ -912,18 +972,21 @@ async def api_pf_update_tx(tx_id: str, request: Request):
             found[field] = val
     for num_field in ("quantity", "unitPrice", "fees", "rate", "manualCurrentValue"):
         if num_field in body:
-            parsed = parse_pt_number(body[num_field])
+            raw_val = body[num_field]
+            if num_field == "manualCurrentValue" and (raw_val is None or str(raw_val).strip() == ""):
+                found.pop("manualCurrentValue", None)
+                continue
+            parsed = parse_pt_number(raw_val)
             if num_field == "quantity":
                 if parsed is None or parsed <= 0:
                     raise HTTPException(status_code=400, detail="Quantidade deve ser maior que zero.")
                 found[num_field] = round(parsed, 10)
+            elif num_field in ("unitPrice", "fees"):
+                if parsed is None or parsed < 0:
+                    raise HTTPException(status_code=400, detail=f"Valor inválido para {num_field}.")
+                found[num_field] = round(parsed, 6 if num_field == "unitPrice" else 2)
             elif parsed is not None:
-                if num_field == "unitPrice":
-                    found[num_field] = round(parsed, 6)
-                elif num_field == "fees":
-                    found[num_field] = round(parsed, 2)
-                else:
-                    found[num_field] = parsed
+                found[num_field] = parsed
     if "isTaxExempt" in body:
         found["isTaxExempt"] = bool(body["isTaxExempt"])
 
@@ -955,14 +1018,14 @@ async def api_pf_add_div(request: Request):
         vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
-    body = await request.json()
+    body = await _read_json_body(request)
     ticker = str(body.get("ticker") or "").strip().upper()
     net_val = parse_pt_number(body.get("netValue"))
     if not ticker or net_val is None or net_val <= 0:
         raise HTTPException(status_code=400, detail="Informe ticker e valor líquido > 0.")
     div = {
         "id": str(uuid.uuid4()),
-        "payDate": str(body.get("payDate") or datetime.now().strftime("%Y-%m-%d"))[:10],
+        "payDate": str(body.get("payDate") or today_brt_iso())[:10],
         "ticker": ticker,
         "assetClass": str(body.get("assetClass") or "acao").lower(),
         "type": str(body.get("type") or "dividendo").lower(),
@@ -1045,10 +1108,12 @@ async def api_pf_import_b3(
     except VaultLockedError:
         return _locked_response()
 
-    content = await file.read()
+    content = await file.read(MAX_B3_UPLOAD_BYTES + 1)
+    if len(content) > MAX_B3_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Arquivo muito grande (limite máximo: 10 MB).")
     filename = file.filename or "b3_export.xlsx"
 
-    stocks_cache = _load_stocks_cache() or read_json_file(_cache_path()) or {}
+    stocks_cache = _load_stocks_cache(allow_stale_fallback=True) or read_json_file(_cache_path()) or {}
     stock_tks = {s["ticker"] for s in (stocks_cache.get("stocks") or [])}
     fii_cat, brapi_cat = await asyncio.gather(
         get_fii_catalog(rt),
@@ -1070,17 +1135,20 @@ async def api_pf_import_b3(
     )
     effective_skip_liq = bool(skip_liquidacao or has_neg)
 
-    parsed = parse_b3_file(
-        file_bytes=content,
-        filename=filename,
-        existing_tx_hashes=existing_tx_hashes,
-        existing_div_hashes=existing_div_hashes,
-        fii_tickers=fii_tks,
-        stock_tickers=stock_tks,
-        etf_tickers=etf_tks,
-        brapi_names=brapi_names,
-        skip_liquidacao=effective_skip_liq,
-    )
+    try:
+        parsed = parse_b3_file(
+            file_bytes=content,
+            filename=filename,
+            existing_tx_hashes=existing_tx_hashes,
+            existing_div_hashes=existing_div_hashes,
+            fii_tickers=fii_tks,
+            stock_tickers=stock_tks,
+            etf_tickers=etf_tks,
+            brapi_names=brapi_names,
+            skip_liquidacao=effective_skip_liq,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     if (
         parsed["formatDetected"] == "b3_movimentacao"
@@ -1114,7 +1182,7 @@ async def api_pf_import_b3(
         vault.setdefault("b3Imports", []).insert(
             0,
             {
-                "date": datetime.now().strftime("%d/%m/%Y %H:%M"),
+                "date": fmt_brt_datetime(),
                 "filename": filename,
                 "format": parsed["formatDetected"],
                 "txAdded": len(parsed["transactions"]),
@@ -1170,14 +1238,21 @@ async def api_pf_rebalance(request: Request):
         vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
-    body = await request.json()
-    contrib = float(parse_pt_number(body.get("contribution")) or 0.0)
+    body = await _read_json_body(request)
+    contrib = max(0.0, float(parse_pt_number(body.get("contribution")) or 0.0))
     targets = body.get("byClass")
     if isinstance(targets, dict):
         cleaned = {k: max(0.0, float(parse_pt_number(targets.get(k)) or 0.0)) for k in ("acao", "fii", "renda_fixa", "etf", "bdr", "cripto")}
     else:
         cleaned = None
-    dash = await compute_portfolio_dashboard(rt, vault, get_user_vault_status(rt, user["id"]), refresh_quotes=False)
+    saved_projections = read_user_state(rt, user["id"]).get("projections")
+    dash = await compute_portfolio_dashboard(
+        rt,
+        vault,
+        get_user_vault_status(rt, user["id"]),
+        refresh_quotes=False,
+        saved_projections=saved_projections if isinstance(saved_projections, dict) else {},
+    )
     return compute_rebalancing(dash, contribution_amount=contrib, targets_by_class=cleaned)
 
 
@@ -1189,7 +1264,16 @@ async def api_pf_ai_analyze(request: Request):
         vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
-    dash = await compute_portfolio_dashboard(rt, vault, get_user_vault_status(rt, user["id"]), refresh_quotes=False)
+    except VaultDecryptionError:
+        return _decryption_error_response()
+    saved_projections = read_user_state(rt, user["id"]).get("projections")
+    dash = await compute_portfolio_dashboard(
+        rt,
+        vault,
+        get_user_vault_status(rt, user["id"]),
+        refresh_quotes=False,
+        saved_projections=saved_projections if isinstance(saved_projections, dict) else {},
+    )
     web_prompt = build_portfolio_ai_prompt(dash)
     cfg = read_user_config(rt, user["id"])
     q_root = user_quota_root(rt, user["id"])
@@ -1203,7 +1287,7 @@ async def api_pf_ai_analyze(request: Request):
             "thinkingLevel": None,
             "markdown": "### Carteira vazia\n\nAdicione ativos em **+ Novo Lançamento** ou importe sua planilha da B3 antes de rodar o diagnóstico da carteira.",
             "webPrompt": web_prompt,
-            "analyzedAt": datetime.now().strftime("%d/%m/%Y %H:%M"),
+            "analyzedAt": fmt_brt_datetime(),
             "quota": get_ai_quota_status(q_root, cfg),
         }
 
@@ -1220,29 +1304,10 @@ async def api_pf_ai_analyze(request: Request):
         ]
     )
 
-    llm_used = False
-    llm_res = None
-    llm_error = None
-    if provider != "local":
-        est_in = int(math.ceil(len(web_prompt) / 3.5))
-        q_check = test_ai_quota_allowance(q_root, cfg, estimated_input_tokens=est_in) if provider == "gemini" else {"allowed": True}
-        if not q_check["allowed"]:
-            llm_error = q_check["reason"]
-        else:
-            try:
-                llm_res = await invoke_external_llm(cfg, web_prompt, max_output_tokens=1100)
-                if llm_res and str(llm_res.get("text") or "").strip():
-                    llm_used = True
-                    if provider == "gemini":
-                        u = llm_res.get("usage") or {}
-                        record_ai_quota_usage(
-                            q_root,
-                            llm_res["modelUsed"],
-                            int(u.get("promptTokens") or est_in),
-                            int(u.get("totalTokens") or est_in + 400),
-                        )
-            except Exception as exc:
-                llm_error = str(exc)
+    llm_res, llm_error = await run_llm_with_quota(
+        cfg, web_prompt, root_dir=q_root, max_output_tokens=1100, fallback_output_tokens=400
+    )
+    llm_used = llm_res is not None
 
     return {
         "llmUsed": llm_used,
@@ -1254,7 +1319,7 @@ async def api_pf_ai_analyze(request: Request):
         "llmError": llm_error,
         "markdown": llm_res["text"] if llm_used else local_md,
         "webPrompt": web_prompt,
-        "analyzedAt": datetime.now().strftime("%d/%m/%Y %H:%M"),
+        "analyzedAt": fmt_brt_datetime(),
         "quota": get_ai_quota_status(q_root, cfg),
     }
 
@@ -1267,7 +1332,16 @@ async def api_pf_export_csv(request: Request):
         vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
-    dash = await compute_portfolio_dashboard(rt, vault, get_user_vault_status(rt, user["id"]), refresh_quotes=False)
+    except VaultDecryptionError:
+        return _decryption_error_response()
+    saved_projections = read_user_state(rt, user["id"]).get("projections")
+    dash = await compute_portfolio_dashboard(
+        rt,
+        vault,
+        get_user_vault_status(rt, user["id"]),
+        refresh_quotes=False,
+        saved_projections=saved_projections if isinstance(saved_projections, dict) else {},
+    )
     content = export_portfolio_csv(dash["holdings"])
     return Response(
         content=content,

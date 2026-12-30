@@ -13,7 +13,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
-from backend.storage import ensure_directory
+from backend.storage import _atomic_write_bytes, _atomic_write_text, ensure_directory
 
 PBKDF2_ITERATIONS = 390_000
 _UNLOCKED_KEYS: dict[str, bytes] = {}
@@ -21,6 +21,10 @@ _UNLOCKED_KEYS: dict[str, bytes] = {}
 
 class VaultLockedError(RuntimeError):
     """Raised when attempting to access a password-protected vault while locked."""
+
+
+class VaultDecryptionError(RuntimeError):
+    """Raised when encrypted vault data cannot be decrypted with the expected key."""
 
 
 class _DATA_BLOB(ctypes.Structure):
@@ -147,8 +151,7 @@ def _get_or_create_dpapi_key(key_path: Path) -> bytes:
         protected = key_path.read_bytes()
         return _dpapi_unprotect(protected)
     key = Fernet.generate_key()
-    ensure_directory(key_path.parent)
-    key_path.write_bytes(_dpapi_protect(key))
+    _atomic_write_bytes(key_path, _dpapi_protect(key), chmod_posix=0o600)
     return key
 
 
@@ -226,8 +229,7 @@ def write_vault(root_dir: str | Path, data: dict[str, Any]) -> None:
         "salt": salt_b64,
         "token": token,
     }
-    ensure_directory(vault_path.parent)
-    vault_path.write_text(json.dumps(envelope, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_text(vault_path, json.dumps(envelope, ensure_ascii=False, indent=2))
 
 
 def unlock_vault(root_dir: str | Path, password: str) -> bool:
@@ -264,11 +266,13 @@ def set_vault_password(root_dir: str | Path, current_password: str, new_password
             raise ValueError("Senha mestra atual incorreta.")
 
     data = read_vault(root_dir)
-    new_pw = str(new_password or "").strip()
+    new_pw = str(new_password or "")
 
     if new_pw:
         if len(new_pw) < 6:
             raise ValueError("A nova senha mestra deve ter pelo menos 6 caracteres.")
+        if len(new_pw) > 128:
+            raise ValueError("A nova senha mestra deve ter no máximo 128 caracteres.")
         salt = os.urandom(16)
         new_key = _derive_fernet_key(new_pw, salt)
         payload_bytes = json.dumps(_normalize_vault_data(data), ensure_ascii=False).encode("utf-8")
@@ -279,8 +283,7 @@ def set_vault_password(root_dir: str | Path, current_password: str, new_password
             "salt": base64.b64encode(salt).decode("ascii"),
             "token": token,
         }
-        ensure_directory(vault_path.parent)
-        vault_path.write_text(json.dumps(envelope, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_write_text(vault_path, json.dumps(envelope, ensure_ascii=False, indent=2))
         _UNLOCKED_KEYS[rk] = new_key
         # Remove unused DPAPI key file if switching to password mode
         if key_path.exists():
@@ -300,7 +303,6 @@ def set_vault_password(root_dir: str | Path, current_password: str, new_password
             "salt": "",
             "token": token,
         }
-        ensure_directory(vault_path.parent)
-        vault_path.write_text(json.dumps(envelope, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_write_text(vault_path, json.dumps(envelope, ensure_ascii=False, indent=2))
 
     return get_vault_status(root_dir)
