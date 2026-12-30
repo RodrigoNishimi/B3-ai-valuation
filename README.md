@@ -1,8 +1,21 @@
 # B3 AI Valuation
 
+[![Acessar Aplicação](https://img.shields.io/badge/Demo_Online-b3--ai--valuation.vercel.app-2563eb?style=flat-square&logo=vercel)](https://b3-ai-valuation.vercel.app/)
+[![Licença MIT](https://img.shields.io/badge/Licença-MIT-22c55e?style=flat-square)](LICENSE)
+
 Plataforma web gratuita para **Valuation de ações da B3** e **Consolidação de Carteira multi-ativos**, combinando APIs públicas gratuitas, Inteligência Artificial e contas por usuário com criptografia.
 
-**Aplicação online:** [https://b3-ai-valuation.vercel.app/](https://b3-ai-valuation.vercel.app/)
+---
+
+## Preview
+
+**Ranking & Valuation** — múltiplos, logos e preço-teto Bazin, Graham, Peter Lynch e DCF:
+
+![Preview Ranking & Valuation](docs/images/preview-ranking.png)
+
+**Minha Carteira** *(dados fictícios de demonstração)* — KPIs, evolução patrimonial, distribuição por classe, segmento e tipo de FII:
+
+![Preview Minha Carteira](docs/images/preview-carteira.png)
 
 ---
 
@@ -56,3 +69,7 @@ py -3.12 -m venv .venv
 ## Aviso Legal
 
 Projeto informativo e educacional. Os cálculos e análises por IA **não constituem recomendação de investimento**.
+
+## Licença
+
+Distribuído sob a licença **MIT**. Veja [LICENSE](LICENSE) para mais detalhes.
