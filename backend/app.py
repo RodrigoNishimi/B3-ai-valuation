@@ -62,6 +62,7 @@ from backend.auth import (
 from backend.b3_importer import parse_b3_file
 from backend.database import (
     get_storage_backend_label,
+    is_db_cache_enabled,
     read_db_market_cache,
     write_db_market_cache,
 )
@@ -93,6 +94,7 @@ from backend.storage import (
     mask_api_key,
     read_json_file,
     resolve_runtime_root,
+    write_json_file,
     write_server_log,
 )
 from backend.valuation import export_ranking_csv, parse_pt_number
@@ -196,9 +198,13 @@ def _load_stocks_cache() -> dict[str, Any] | None:
             cached = read_json_file(cp)
             if isinstance(cached, dict) and cached.get("stocks"):
                 return cached
-    if os.getenv("DATABASE_URL", "").strip():
-        db_cached = read_db_market_cache(_runtime_root(), "stocks_cache", max_age_hours=24.0)
+    if is_db_cache_enabled():
+        db_cached = read_db_market_cache(_runtime_root(), "stocks_cache", max_age_hours=24.0, expected_type=dict)
         if isinstance(db_cached, dict) and db_cached.get("stocks"):
+            try:
+                write_json_file(cp, db_cached)
+            except Exception:
+                pass
             return db_cached
     return None
 
@@ -207,7 +213,7 @@ async def _sync_and_store_stocks_cache() -> dict[str, Any]:
     rt = _runtime_root()
     ensure_directory(rt / "data")
     cache = await sync_all_market_data(rt)
-    if os.getenv("DATABASE_URL", "").strip() and isinstance(cache, dict) and cache.get("stocks"):
+    if is_db_cache_enabled() and isinstance(cache, dict) and cache.get("stocks"):
         write_db_market_cache(rt, "stocks_cache", cache)
     return cache
 
@@ -632,7 +638,7 @@ async def api_ai_analyze(request: Request) -> dict[str, Any]:
         cfg = {**get_default_config(), "aiProvider": "local", "apiKey": ""}
         return await invoke_ai_analysis(body, cfg, root_dir=rt)
     cfg = read_user_config(rt, user["id"])
-    res = await invoke_ai_analysis(body, cfg, root_dir=user_quota_root(rt, user["id"]))
+    res = await invoke_ai_analysis(body, cfg, root_dir=user_quota_root(rt, user["id"]), intel_root_dir=rt)
     if res.get("llmError"):
         write_server_log(rt, f"AI aviso ({user['id'][:8]} / {res.get('mode')}): {res['llmError']}")
     return res

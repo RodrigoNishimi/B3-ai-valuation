@@ -11,6 +11,12 @@ from typing import Any
 
 import httpx
 
+from backend.database import (
+    delete_expired_db_caches,
+    is_db_cache_enabled,
+    read_db_market_cache,
+    write_db_market_cache,
+)
 from backend.public_intel import (
     format_public_intel_for_prompt,
     get_batch_ranking_intel,
@@ -369,6 +375,15 @@ async def invoke_external_llm(
     return None
 
 
+def _ai_db_scope(root_dir: str | Path) -> str:
+    p = Path(root_dir)
+    if p.parent.name == "users" and p.name:
+        cleaned = re.sub(r"[^a-zA-Z0-9_-]", "", p.name)[:40]
+        if cleaned:
+            return cleaned
+    return "default"
+
+
 def get_ai_cache_key(raw_key: str) -> str:
     return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:24]
 
@@ -377,15 +392,31 @@ def read_ai_cache(root_dir: str | Path, cache_key: str, ttl_minutes: int = 360) 
     if not root_dir:
         return None
     path = Path(root_dir) / "data" / "ai_cache" / f"{cache_key}.json"
-    if not path.exists():
-        return None
-    try:
-        age_min = (time.time() - path.stat().st_mtime) / 60.0
-        if age_min > ttl_minutes:
-            return None
-        return read_json_file(path)
-    except Exception:
-        return None
+    if path.exists():
+        try:
+            age_min = (time.time() - path.stat().st_mtime) / 60.0
+            if age_min <= ttl_minutes:
+                cached = read_json_file(path)
+                if isinstance(cached, dict):
+                    return cached
+        except Exception:
+            pass
+    if is_db_cache_enabled():
+        db_key = f"ai_cache:{_ai_db_scope(root_dir)}:{cache_key}"
+        db_cached = read_db_market_cache(
+            root_dir,
+            db_key,
+            max_age_hours=max(float(ttl_minutes) / 60.0, 1.0 / 60.0),
+            expected_type=dict,
+        )
+        if isinstance(db_cached, dict):
+            try:
+                ensure_directory(path.parent)
+                write_json_file(path, db_cached)
+            except Exception:
+                pass
+            return db_cached
+    return None
 
 
 def write_ai_cache(root_dir: str | Path, cache_key: str, data: dict[str, Any]) -> None:
@@ -396,6 +427,10 @@ def write_ai_cache(root_dir: str | Path, cache_key: str, data: dict[str, Any]) -
         write_json_file(cache_dir / f"{cache_key}.json", data)
     except Exception:
         pass
+    if is_db_cache_enabled():
+        db_key = f"ai_cache:{_ai_db_scope(root_dir)}:{cache_key}"
+        write_db_market_cache(root_dir, db_key, data)
+        delete_expired_db_caches(root_dir, "ai_cache:", max_age_hours=24.0)
 
 
 def get_ai_quota_limits(config: dict[str, Any] | None) -> dict[str, int]:
@@ -411,7 +446,19 @@ def _read_ai_quota_raw(root_dir: str | Path) -> dict[str, Any]:
     default_obj: dict[str, Any] = {"date": today, "dailyCount": 0, "recentCalls": []}
     if not root_dir:
         return default_obj
-    raw = read_json_file(Path(root_dir) / "data" / "ai_quota.json", default=default_obj)
+    q_path = Path(root_dir) / "data" / "ai_quota.json"
+    raw: Any = None
+    if is_db_cache_enabled():
+        db_key = f"ai_quota:{_ai_db_scope(root_dir)}"
+        db_raw = read_db_market_cache(root_dir, db_key, max_age_hours=26.0, expected_type=dict)
+        if isinstance(db_raw, dict):
+            raw = db_raw
+            try:
+                write_json_file(q_path, db_raw)
+            except Exception:
+                pass
+    if raw is None:
+        raw = read_json_file(q_path, default=default_obj)
     if not isinstance(raw, dict) or str(raw.get("date")) != today:
         return default_obj
     now_unix = int(time.time())
@@ -499,12 +546,17 @@ def record_ai_quota_usage(
     )
     updated = {"date": raw["date"], "dailyCount": int(raw["dailyCount"]) + 1, "recentCalls": calls}
     write_json_file(Path(root_dir) / "data" / "ai_quota.json", updated)
+    if is_db_cache_enabled():
+        write_db_market_cache(root_dir, f"ai_quota:{_ai_db_scope(root_dir)}", updated)
 
 
 def reset_ai_quota(root_dir: str | Path) -> dict[str, Any]:
     today = datetime.now().strftime("%Y-%m-%d")
     empty: dict[str, Any] = {"date": today, "dailyCount": 0, "recentCalls": []}
-    write_json_file(Path(root_dir) / "data" / "ai_quota.json", empty)
+    if root_dir:
+        write_json_file(Path(root_dir) / "data" / "ai_quota.json", empty)
+        if is_db_cache_enabled():
+            write_db_market_cache(root_dir, f"ai_quota:{_ai_db_scope(root_dir)}", empty)
     return empty
 
 
@@ -584,7 +636,9 @@ async def invoke_ai_analysis(
     payload: dict[str, Any],
     config: dict[str, Any],
     root_dir: str | Path = "",
+    intel_root_dir: str | Path | None = None,
 ) -> dict[str, Any]:
+    shared_intel_root = intel_root_dir if intel_root_dir is not None else root_dir
     mode = str(payload.get("mode") or "stock")
     selic = float(payload.get("selic") or 13.75)
     force_refresh = payload.get("forceRefresh") is True
@@ -691,8 +745,8 @@ async def invoke_ai_analysis(
         web_intel_used = False
         web_intel_stats = None
         intel_block = ""
-        if provider_name != "local" and use_web_intel and root_dir:
-            intel_list = await get_batch_ranking_intel(root_dir, items, news_limit=3, cvm_limit=3)
+        if provider_name != "local" and use_web_intel and shared_intel_root:
+            intel_list = await get_batch_ranking_intel(shared_intel_root, items, news_limit=3, cvm_limit=3)
             intel_lines: list[str] = []
             cvm_total = 0
             news_total = 0
@@ -852,9 +906,9 @@ async def invoke_ai_analysis(
     web_intel_used = False
     web_intel_stats = None
     intel_block = ""
-    if provider_name != "local" and use_web_intel and root_dir:
+    if provider_name != "local" and use_web_intel and shared_intel_root:
         st_intel = await get_stock_public_intel(
-            root_dir=root_dir,
+            root_dir=shared_intel_root,
             ticker=str(stock.get("ticker") or ""),
             company_name=str(stock.get("companyName") or ""),
             include_proventos=True,

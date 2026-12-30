@@ -16,6 +16,7 @@ from typing import Any
 import httpx
 from bs4 import BeautifulSoup
 
+from backend.database import read_tiered_cache, write_tiered_cache
 from backend.market_data import BRT, create_async_client, get_stock_deep_dive
 from backend.storage import ensure_directory, read_json_file, write_json_file
 from backend.valuation import format_pt_compact_money, format_pt_num, parse_pt_number
@@ -82,7 +83,9 @@ def _parse_cvm_zip_bytes(zip_bytes: bytes) -> list[dict[str, Any]]:
                 if m:
                     disp_date = f"{m.group(3)}/{m.group(2)}/{m.group(1)}"
                 type_txt = cols[5].strip()
-                subj_txt = cols[7].strip() or cols[6].strip() or type_txt
+                subj_txt = (cols[7].strip() or cols[6].strip() or type_txt)[:180]
+                if type_txt == subj_txt:
+                    type_txt = ""
                 link_url = cols[12].strip()
                 by_comp.setdefault(comp_name, []).append(
                     {
@@ -95,16 +98,27 @@ def _parse_cvm_zip_bytes(zip_bytes: bytes) -> list[dict[str, Any]]:
                     }
                 )
 
+    cutoff_iso = (datetime.now() - timedelta(days=270)).strftime("%Y-%m-%d")
     out: list[dict[str, Any]] = []
     for comp_name, filings in by_comp.items():
         norm = normalize_company_match_name(comp_name)
         filings.sort(key=lambda f: f["isoDate"], reverse=True)
+        seen_keys: set[tuple[str, str, str]] = set()
+        deduped: list[dict[str, str]] = []
+        for f in filings:
+            dk = (f["isoDate"], f["category"], f["subject"])
+            if dk in seen_keys:
+                continue
+            seen_keys.add(dk)
+            deduped.append(f)
+        recent = [f for f in deduped if f["isoDate"] >= cutoff_iso]
+        kept = recent[:8] if recent else deduped[:2]
         out.append(
             {
                 "raw": comp_name,
                 "full": norm["full"],
                 "core": norm["core"],
-                "filings": filings[:12],
+                "filings": kept,
             }
         )
     return out
@@ -116,24 +130,28 @@ async def get_cvm_recent_filings_index(
 ) -> list[dict[str, Any]]:
     global _CVM_INDEX_MEM, _CVM_INDEX_MEM_AT
 
-    if not force_refresh and _CVM_INDEX_MEM and (time.time() - _CVM_INDEX_MEM_AT) < 12 * 3600:
+    if not force_refresh and _CVM_INDEX_MEM and (time.time() - _CVM_INDEX_MEM_AT) < 24 * 3600:
         return _CVM_INDEX_MEM
 
     async with _CVM_LOCK:
-        if not force_refresh and _CVM_INDEX_MEM and (time.time() - _CVM_INDEX_MEM_AT) < 12 * 3600:
+        if not force_refresh and _CVM_INDEX_MEM and (time.time() - _CVM_INDEX_MEM_AT) < 24 * 3600:
             return _CVM_INDEX_MEM
 
         yr = datetime.now().year
         cache_path = Path(root_dir) / "data" / f"cvm_ipe_{yr}.json" if root_dir else None
 
-        if not force_refresh and cache_path and cache_path.exists():
-            age_hours = (time.time() - cache_path.stat().st_mtime) / 3600.0
-            if age_hours < 12.0:
-                disk = read_json_file(cache_path)
-                if isinstance(disk, list) and len(disk) > 0:
-                    _CVM_INDEX_MEM = disk
-                    _CVM_INDEX_MEM_AT = time.time()
-                    return _CVM_INDEX_MEM
+        if not force_refresh and root_dir:
+            cached = read_tiered_cache(
+                root_dir,
+                cache_path,
+                f"cvm_ipe_{yr}",
+                max_age_hours=24.0,
+                expected_type=list,
+            )
+            if isinstance(cached, list) and len(cached) > 0:
+                _CVM_INDEX_MEM = cached
+                _CVM_INDEX_MEM_AT = time.time()
+                return _CVM_INDEX_MEM
 
         zip_bytes: bytes | None = None
         async with create_async_client(timeout=25.0) as client:
@@ -155,8 +173,8 @@ async def get_cvm_recent_filings_index(
         except Exception:
             return []
 
-        if cache_path and index_list:
-            write_json_file(cache_path, index_list)
+        if root_dir and index_list:
+            write_tiered_cache(root_dir, cache_path, f"cvm_ipe_{yr}", index_list)
         _CVM_INDEX_MEM = index_list
         _CVM_INDEX_MEM_AT = time.time()
         return index_list

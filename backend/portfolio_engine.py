@@ -15,8 +15,19 @@ import httpx
 from bs4 import BeautifulSoup
 
 from backend.b3_importer import KNOWN_ETFS, _norm_header
+from backend.database import (
+    load_tiered_dict_cache,
+    read_tiered_cache,
+    write_tiered_cache,
+)
 from backend.market_data import BRT, create_async_client, get_bcb_selic
 from backend.storage import ensure_directory, read_json_file, write_json_file
+
+
+def _load_shared_stocks_cache(root_dir: str | Path) -> dict[str, Any]:
+    cache_path = Path(root_dir) / "data" / "stocks_cache.json"
+    cached = read_tiered_cache(root_dir, cache_path, "stocks_cache", max_age_hours=24.0, expected_type=dict)
+    return cached if isinstance(cached, dict) else {}
 from backend.valuation import (
     compute_default_stock_valuations,
     format_pt_num,
@@ -137,8 +148,7 @@ async def get_fii_classification_map(
         return {}
 
     cache_path = Path(root_dir) / "data" / "fii_meta_cache.json"
-    raw_cache = read_json_file(cache_path)
-    cache: dict[str, Any] = raw_cache if isinstance(raw_cache, dict) else {}
+    cache: dict[str, Any] = load_tiered_dict_cache(root_dir, cache_path, "fii_meta_cache", max_age_hours=720.0)
     now = time.time()
     ttl_sec = 30.0 * 86400.0  # 30 days
 
@@ -207,7 +217,7 @@ async def get_fii_classification_map(
                 cache[tk] = info
                 dirty = True
         if dirty:
-            write_json_file(cache_path, cache)
+            write_tiered_cache(root_dir, cache_path, "fii_meta_cache", cache)
 
     out: dict[str, dict[str, str]] = {}
     for tk in clean_tks:
@@ -275,12 +285,10 @@ async def get_bcb_macro_rates() -> dict[str, Any]:
 
 async def get_fii_catalog(root_dir: str | Path, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
     cache_path = Path(root_dir) / "data" / "fii_cache.json"
-    if not force_refresh and cache_path.exists():
-        age_hours = (time.time() - cache_path.stat().st_mtime) / 3600.0
-        if age_hours < 12.0:
-            cached = read_json_file(cache_path)
-            if isinstance(cached, dict) and len(cached) > 50:
-                return cached
+    if not force_refresh:
+        cached = read_tiered_cache(root_dir, cache_path, "fii_cache", max_age_hours=12.0, expected_type=dict)
+        if isinstance(cached, dict) and len(cached) > 50:
+            return cached
 
     catalog: dict[str, dict[str, Any]] = {}
     try:
@@ -314,7 +322,7 @@ async def get_fii_catalog(root_dir: str | Path, force_refresh: bool = False) -> 
                 "vacancia": round(vac, 2) if vac is not None else None,
             }
         if catalog:
-            write_json_file(cache_path, catalog)
+            write_tiered_cache(root_dir, cache_path, "fii_cache", catalog)
     except Exception:
         if cache_path.exists():
             fallback = read_json_file(cache_path)
@@ -325,18 +333,16 @@ async def get_fii_catalog(root_dir: str | Path, force_refresh: bool = False) -> 
 
 async def get_brapi_multi_catalog(root_dir: str | Path, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
     cache_path = Path(root_dir) / "data" / "portfolio_quotes_cache.json"
-    if not force_refresh and cache_path.exists():
-        age_hours = (time.time() - cache_path.stat().st_mtime) / 3600.0
-        if age_hours < 12.0:
-            cached = read_json_file(cache_path)
-            if isinstance(cached, dict) and len(cached) > 50:
-                # Auto-heal legacy cache poisoned by the old "INVEST" ETF keyword bug
-                poisoned = (
-                    (cached.get("MXRF11") or {}).get("assetClass") == "etf"
-                    or (cached.get("BTLG11") or {}).get("assetClass") == "etf"
-                )
-                if not poisoned:
-                    return cached
+    if not force_refresh:
+        cached = read_tiered_cache(root_dir, cache_path, "portfolio_quotes_cache", max_age_hours=12.0, expected_type=dict)
+        if isinstance(cached, dict) and len(cached) > 50:
+            # Auto-heal legacy cache poisoned by the old "INVEST" ETF keyword bug
+            poisoned = (
+                (cached.get("MXRF11") or {}).get("assetClass") == "etf"
+                or (cached.get("BTLG11") or {}).get("assetClass") == "etf"
+            )
+            if not poisoned:
+                return cached
 
     catalog: dict[str, dict[str, Any]] = {}
     try:
@@ -379,7 +385,7 @@ async def get_brapi_multi_catalog(root_dir: str | Path, force_refresh: bool = Fa
                     "change": parse_pt_number(st.get("change")),
                 }
         if catalog:
-            write_json_file(cache_path, catalog)
+            write_tiered_cache(root_dir, cache_path, "portfolio_quotes_cache", catalog)
     except Exception:
         if cache_path.exists():
             fallback = read_json_file(cache_path)
@@ -431,12 +437,10 @@ async def get_tesouro_direto_catalog(
     force_refresh: bool = False,
 ) -> dict[str, dict[str, Any]]:
     cache_path = Path(root_dir) / "data" / "tesouro_cache.json"
-    if not force_refresh and cache_path.exists():
-        age_hours = (time.time() - cache_path.stat().st_mtime) / 3600.0
-        if age_hours < 6.0:
-            cached = read_json_file(cache_path)
-            if isinstance(cached, dict) and len(cached) > 10:
-                return cached
+    if not force_refresh:
+        cached = read_tiered_cache(root_dir, cache_path, "tesouro_cache", max_age_hours=6.0, expected_type=dict)
+        if isinstance(cached, dict) and len(cached) > 10:
+            return cached
 
     catalog: dict[str, dict[str, Any]] = {}
     try:
@@ -488,7 +492,7 @@ async def get_tesouro_direto_catalog(
                     if line_count >= 650:
                         break
         if catalog:
-            write_json_file(cache_path, catalog)
+            write_tiered_cache(root_dir, cache_path, "tesouro_cache", catalog)
     except Exception:
         if cache_path.exists():
             fallback = read_json_file(cache_path)
@@ -534,8 +538,7 @@ async def get_tesouro_direto_history(
         return {}
 
     cache_path = Path(root_dir) / "data" / "tesouro_history_cache.json"
-    raw_cache = read_json_file(cache_path)
-    cache: dict[str, Any] = raw_cache if isinstance(raw_cache, dict) else {}
+    cache: dict[str, Any] = load_tiered_dict_cache(root_dir, cache_path, "tesouro_history_cache", max_age_hours=72.0)
     now = time.time()
     ttl_sec = 12.0 * 3600.0
     effective_earliest = earliest_date or (date.today() - timedelta(days=365 * 6))
@@ -628,7 +631,7 @@ async def get_tesouro_direto_history(
                     "earliestDate": earliest_iso,
                     "series": fetched.get(tk, {}),
                 }
-            write_json_file(cache_path, cache)
+            write_tiered_cache(root_dir, cache_path, "tesouro_history_cache", cache)
 
     out: dict[str, dict[str, float]] = {}
     for tk in aliases_by_tk:
@@ -807,7 +810,7 @@ async def search_assets(
             return list(FIXED_INCOME_TEMPLATES[:limit])
         return []
 
-    stocks_cache = read_json_file(Path(root_dir) / "data" / "stocks_cache.json") or {}
+    stocks_cache = _load_shared_stocks_cache(root_dir)
     fii_cat, brapi_cat, td_cat = await asyncio.gather(
         get_fii_catalog(root_dir),
         get_brapi_multi_catalog(root_dir),
@@ -958,7 +961,7 @@ async def fetch_live_quotes_for_tickers(
     force_refresh: bool = False,
     crypto_tickers: set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    stocks_cache = read_json_file(Path(root_dir) / "data" / "stocks_cache.json") or {}
+    stocks_cache = _load_shared_stocks_cache(root_dir)
     stocks_by_tk = {s["ticker"]: s for s in (stocks_cache.get("stocks") or [])}
     fii_cat, brapi_cat = await asyncio.gather(
         get_fii_catalog(root_dir, force_refresh=force_refresh),
@@ -1276,8 +1279,7 @@ async def get_portfolio_price_history(
 
     crypto_set = {c.strip().upper() for c in (crypto_tickers or set()) if c and c.strip()}
     cache_path = Path(root_dir) / "data" / "portfolio_history_cache.json"
-    raw_cache = read_json_file(cache_path)
-    cache: dict[str, Any] = raw_cache if isinstance(raw_cache, dict) else {}
+    cache: dict[str, Any] = load_tiered_dict_cache(root_dir, cache_path, "portfolio_history_cache", max_age_hours=72.0)
     now = time.time()
     ttl_sec = 12.0 * 3600.0
     use_10y = bool(earliest_date and (date.today() - earliest_date).days > 1750)
@@ -1373,7 +1375,7 @@ async def get_portfolio_price_history(
                 cache[tk] = {"fetchedAt": now, "range": rng, "series": series}
                 dirty = True
         if dirty:
-            write_json_file(cache_path, cache)
+            write_tiered_cache(root_dir, cache_path, "portfolio_history_cache", cache)
 
     out: dict[str, dict[str, float]] = {}
     for tk in clean_tks:
@@ -1452,8 +1454,7 @@ async def get_benchmarks_history(
     force_refresh: bool = False,
 ) -> dict[str, dict[str, Any]]:
     cache_path = Path(root_dir) / "data" / "benchmarks_cache.json"
-    raw_cache = read_json_file(cache_path)
-    cache: dict[str, Any] = raw_cache if isinstance(raw_cache, dict) else {}
+    cache: dict[str, Any] = load_tiered_dict_cache(root_dir, cache_path, "benchmarks_cache", max_age_hours=72.0)
     cached_items: dict[str, dict[str, Any]] = cache.get("items") if isinstance(cache.get("items"), dict) else {}
     now = time.time()
     ttl_sec = 12.0 * 3600.0
@@ -1607,8 +1608,10 @@ async def get_benchmarks_history(
             merged_items[k] = {"source": m["source"], "monthlyReturns": {}}
 
     if fetched_map:
-        write_json_file(
+        write_tiered_cache(
+            root_dir,
             cache_path,
+            "benchmarks_cache",
             {"fetchedAt": now, "startYm": needed_start_ym, "items": merged_items},
         )
 
@@ -2230,8 +2233,7 @@ async def get_upcoming_dividends_catalog(
     min_com_prov = ref_date - timedelta(days=120)
 
     cache_path = Path(root_dir) / "data" / "upcoming_dividends_cache.json"
-    raw_cache = read_json_file(cache_path)
-    cache: dict[str, Any] = raw_cache if isinstance(raw_cache, dict) else {}
+    cache: dict[str, Any] = load_tiered_dict_cache(root_dir, cache_path, "upcoming_dividends_cache", max_age_hours=24.0)
     now = time.time()
     ttl_sec = 6.0 * 3600.0  # 6 hours
 
@@ -2347,7 +2349,7 @@ async def get_upcoming_dividends_catalog(
                 cache[tk] = {"fetchedAt": now, "events": evs}
                 dirty = True
         if dirty:
-            write_json_file(cache_path, cache)
+            write_tiered_cache(root_dir, cache_path, "upcoming_dividends_cache", cache)
 
     out: dict[str, list[dict[str, Any]]] = {}
     for tk in eligible:
@@ -3581,7 +3583,7 @@ async def compute_portfolio_dashboard(
             if series:
                 price_history[tk] = series
 
-    stocks_cache = read_json_file(Path(root_dir) / "data" / "stocks_cache.json") or {}
+    stocks_cache = _load_shared_stocks_cache(root_dir)
     stocks_by_tk = {s["ticker"]: s for s in (stocks_cache.get("stocks") or [])}
     user_state = read_json_file(Path(root_dir) / "data" / "user_state.json") or {}
     saved_projections = user_state.get("projections") if isinstance(user_state.get("projections"), dict) else {}
