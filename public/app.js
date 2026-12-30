@@ -1308,14 +1308,76 @@ function setRealPortfolioTickers(tickers) {
 }
 
 // ===== Data Loading =====
+const MANUAL_SYNC_COOLDOWN_MS = 120 * 1000;
+const MANUAL_SYNC_STORAGE_KEY = 'b3_last_manual_sync_at';
+let syncCooldownTimer = null;
+
+function formatCooldownPt(seconds) {
+  const sec = Math.max(0, Math.ceil(Number(seconds) || 0));
+  if (sec >= 60) {
+    const mins = Math.floor(sec / 60);
+    const rem = sec % 60;
+    return rem === 0 ? `${mins} min` : `${mins}m ${rem}s`;
+  }
+  return `${sec}s`;
+}
+
+function getSyncCooldownRemainingSec() {
+  try {
+    const raw = localStorage.getItem(MANUAL_SYNC_STORAGE_KEY);
+    const unlockAt = raw ? Number(raw) : 0;
+    if (!Number.isFinite(unlockAt) || unlockAt <= 0) return 0;
+    const remMs = unlockAt - Date.now();
+    return remMs > 0 ? Math.ceil(remMs / 1000) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function updateSyncCooldownUi() {
+  const btn = document.getElementById('btnSync');
+  if (!btn) return;
+  if (btn.classList.contains('is-syncing')) return;
+  const rem = getSyncCooldownRemainingSec();
+  if (rem > 0) {
+    btn.classList.add('is-cooldown');
+    btn.setAttribute('aria-disabled', 'true');
+    btn.title = `Atualização manual disponível em ${formatCooldownPt(rem)}`;
+    if (!syncCooldownTimer) {
+      syncCooldownTimer = setInterval(updateSyncCooldownUi, 1000);
+    }
+  } else {
+    btn.classList.remove('is-cooldown');
+    btn.removeAttribute('aria-disabled');
+    btn.title = 'Sincronizar APIs e cotações da carteira (Fundamentus, Brapi, Yahoo, Tesouro, BCB)';
+    if (syncCooldownTimer) {
+      clearInterval(syncCooldownTimer);
+      syncCooldownTimer = null;
+    }
+  }
+}
+
+function setManualSyncCooldown(remainingSec = 120) {
+  const sec = Math.max(1, Math.ceil(Number(remainingSec) || (MANUAL_SYNC_COOLDOWN_MS / 1000)));
+  try {
+    localStorage.setItem(MANUAL_SYNC_STORAGE_KEY, String(Date.now() + sec * 1000));
+  } catch {
+    // ignore storage errors
+  }
+  updateSyncCooldownUi();
+}
+
 function setSyncBtnState(busy) {
   const btn = document.getElementById('btnSync');
   if (!btn) return;
   btn.classList.toggle('is-syncing', Boolean(busy));
   btn.setAttribute('aria-busy', busy ? 'true' : 'false');
-  btn.title = busy
-    ? 'Sincronizando APIs e cotações da carteira...'
-    : 'Sincronizar APIs e cotações da carteira (Fundamentus, Brapi, Yahoo, Tesouro, BCB)';
+  if (busy) {
+    btn.classList.remove('is-cooldown');
+    btn.title = 'Sincronizando APIs e cotações da carteira...';
+  } else {
+    updateSyncCooldownUi();
+  }
 }
 
 function formatShortDateTime(input) {
@@ -1332,15 +1394,39 @@ function formatShortDateTime(input) {
 
 async function syncMarketData(silent = false) {
   const btn = document.getElementById('btnSync');
+  if (!btn || btn.classList.contains('is-syncing')) return;
+  const rem = getSyncCooldownRemainingSec();
+  if (rem > 0) {
+    if (!silent) showToast(`Aguarde ${formatCooldownPt(rem)} para atualizar manualmente novamente.`);
+    updateSyncCooldownUi();
+    return;
+  }
   btn.disabled = true;
   setSyncBtnState(true);
   try {
     const resp = await fetch('/api/sync', { method: 'POST' });
-    const data = await resp.json();
+    let data = {};
+    try {
+      data = await resp.json();
+    } catch {
+      data = {};
+    }
+    if (resp.status === 429) {
+      const waitSec = Number(data.retryAfterSeconds) || 120;
+      setManualSyncCooldown(waitSec);
+      if (!silent) {
+        showToast(data.error || `Aguarde ${formatCooldownPt(waitSec)} antes de sincronizar novamente.`);
+      }
+      return;
+    }
+    if (!resp.ok) {
+      throw new Error(data.error || `HTTP ${resp.status}`);
+    }
     hydrateMarketPayload(data);
     if (window.ValuationPortfolio && typeof window.ValuationPortfolio.refreshQuotes === 'function') {
       await window.ValuationPortfolio.refreshQuotes();
     }
+    setManualSyncCooldown(Number(data.cooldownSeconds) || (MANUAL_SYNC_COOLDOWN_MS / 1000));
     if (!silent) showToast(`Sincronizadas ${data.count} ações e cotações da carteira!`);
   } catch (err) {
     if (!silent) showToast('Erro ao sincronizar APIs: ' + err.message);
@@ -1696,6 +1782,7 @@ function bindEvents() {
 
   // Topbar & AI actions
   document.getElementById('btnSync').addEventListener('click', () => syncMarketData(false));
+  updateSyncCooldownUi();
   document.getElementById('dBtnRefreshIntel').addEventListener('click', () => {
     if (state.currentTicker) loadStockPublicIntel(state.currentTicker, true);
   });

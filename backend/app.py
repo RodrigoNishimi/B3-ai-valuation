@@ -191,6 +191,59 @@ def _cache_path() -> Path:
 
 
 STOCKS_CACHE_TTL_HOURS = 1.0
+MANUAL_SYNC_COOLDOWN_SECONDS = 120
+_MANUAL_SYNC_LAST_TS: dict[str, float] = {}
+
+
+def _format_cooldown_pt(seconds: int) -> str:
+    sec = max(0, int(seconds))
+    if sec >= 60:
+        mins, rem = divmod(sec, 60)
+        return f"{mins} min" if rem == 0 else f"{mins}m {rem}s"
+    return f"{sec}s"
+
+
+def _get_sync_cooldown_remaining(
+    rt: Path,
+    key: str,
+    cooldown_sec: int = MANUAL_SYNC_COOLDOWN_SECONDS,
+) -> int:
+    now = time.time()
+    last_ts = float(_MANUAL_SYNC_LAST_TS.get(key) or 0.0)
+    meta_path = rt / "data" / f"{key}.json"
+    if is_db_cache_enabled():
+        db_meta = read_db_market_cache(
+            rt,
+            key,
+            max_age_hours=max(float(cooldown_sec) / 3600.0, 1.0 / 60.0),
+            expected_type=dict,
+        )
+        if isinstance(db_meta, dict):
+            last_ts = max(last_ts, float(db_meta.get("lastSyncTs") or 0.0))
+    if meta_path.exists():
+        try:
+            disk_meta = read_json_file(meta_path)
+            if isinstance(disk_meta, dict):
+                last_ts = max(last_ts, float(disk_meta.get("lastSyncTs") or 0.0))
+        except Exception:
+            pass
+    if last_ts <= 0.0:
+        return 0
+    _MANUAL_SYNC_LAST_TS[key] = last_ts
+    return max(0, int(math.ceil(cooldown_sec - (now - last_ts))))
+
+
+def _record_sync_timestamp(rt: Path, key: str, ts: float | None = None) -> None:
+    now = float(time.time() if ts is None else ts)
+    _MANUAL_SYNC_LAST_TS[key] = now
+    payload = {"lastSyncTs": now}
+    try:
+        ensure_directory(rt / "data")
+        write_json_file(rt / "data" / f"{key}.json", payload)
+    except Exception:
+        pass
+    if is_db_cache_enabled():
+        write_db_market_cache(rt, key, payload)
 
 
 def _load_stocks_cache(max_age_hours: float = STOCKS_CACHE_TTL_HOURS) -> dict[str, Any] | None:
@@ -296,8 +349,22 @@ async def api_stocks() -> dict[str, Any]:
 
 
 @app.post("/api/sync")
-async def api_sync() -> dict[str, Any]:
-    return await _sync_and_store_stocks_cache()
+async def api_sync():
+    rt = _runtime_root()
+    remaining = _get_sync_cooldown_remaining(rt, "manual_sync_meta")
+    if remaining > 0:
+        return JSONResponse(
+            status_code=429,
+            headers={"Retry-After": str(remaining)},
+            content={
+                "error": f"Aguarde {_format_cooldown_pt(remaining)} antes de sincronizar novamente.",
+                "retryAfterSeconds": remaining,
+                "cooldownSeconds": MANUAL_SYNC_COOLDOWN_SECONDS,
+            },
+        )
+    cache = await _sync_and_store_stocks_cache()
+    _record_sync_timestamp(rt, "manual_sync_meta")
+    return {**cache, "cooldownSeconds": MANUAL_SYNC_COOLDOWN_SECONDS}
 
 
 @app.get("/api/validate")
@@ -735,12 +802,19 @@ async def api_pf_dashboard(request: Request, refresh_quotes: str = "0"):
         vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
-    return await compute_portfolio_dashboard(
+    want_refresh = refresh_quotes == "1"
+    effective_refresh = False
+    if want_refresh:
+        effective_refresh = _get_sync_cooldown_remaining(rt, "portfolio_quotes_sync_meta") == 0
+    dash = await compute_portfolio_dashboard(
         rt,
         vault,
         get_user_vault_status(rt, user["id"]),
-        refresh_quotes=(refresh_quotes == "1"),
+        refresh_quotes=effective_refresh,
     )
+    if effective_refresh:
+        _record_sync_timestamp(rt, "portfolio_quotes_sync_meta")
+    return dash
 
 
 @app.get("/api/portfolio/tickers")

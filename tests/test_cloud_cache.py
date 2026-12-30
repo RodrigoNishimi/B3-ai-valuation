@@ -329,3 +329,64 @@ def test_one_hour_ttl_expiration_and_stale_fallback(cloud_db: Path) -> None:
     # Stale fallback preserves fundamentals/search while refresh happens
     assert portfolio_engine._load_shared_stocks_cache(cloud_db, max_age_hours=1.0, allow_stale_fallback=True) == stocks_payload
 
+
+def test_manual_sync_cooldown_enforced_across_tmp_and_db(
+    cloud_db: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi.testclient import TestClient
+    from backend import app as app_mod
+
+    monkeypatch.setattr(app_mod, "_runtime_root", lambda: cloud_db)
+    app_mod._MANUAL_SYNC_LAST_TS.clear()
+
+    calls = 0
+
+    async def _fake_sync() -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {
+            "stocks": [{"ticker": "PETR4", "price": 41.2}],
+            "count": 1,
+            "selic": 13.75,
+            "updatedAt": datetime.now(timezone.utc).isoformat(),
+        }
+
+    monkeypatch.setattr(app_mod, "_sync_and_store_stocks_cache", _fake_sync)
+
+    client = TestClient(app_mod.app)
+
+    # First manual sync succeeds
+    r1 = client.post("/api/sync")
+    assert r1.status_code == 200
+    assert r1.json()["cooldownSeconds"] == 120
+    assert calls == 1
+
+    # Immediate repeat is rejected with HTTP 429 and does not invoke sync
+    r2 = client.post("/api/sync")
+    assert r2.status_code == 429
+    assert int(r2.headers["Retry-After"]) > 0
+    assert r2.json()["retryAfterSeconds"] > 0
+    assert "Aguarde" in r2.json()["error"]
+    assert calls == 1
+
+    # Simulate cold container: clear in-memory dict + delete local /tmp meta file
+    app_mod._MANUAL_SYNC_LAST_TS.clear()
+    meta_file = cloud_db / "data" / "manual_sync_meta.json"
+    if meta_file.exists():
+        meta_file.unlink()
+    r3 = client.post("/api/sync")
+    assert r3.status_code == 429
+    assert calls == 1
+
+    # Backdate last sync beyond cooldown window (130s ago) -> allowed again
+    old_ts = time.time() - 130.0
+    app_mod._MANUAL_SYNC_LAST_TS.clear()
+    write_db_market_cache(cloud_db, "manual_sync_meta", {"lastSyncTs": old_ts})
+    r4 = client.post("/api/sync")
+    assert r4.status_code == 200
+    assert calls == 2
+
+    app_mod._MANUAL_SYNC_LAST_TS.clear()
+
+

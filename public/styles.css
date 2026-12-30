@@ -261,6 +261,11 @@ body {
   animation: pfSpin 0.9s linear infinite;
 }
 
+.btn-icon-only.is-cooldown {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .btn-ai {
   background: linear-gradient(135deg, rgba(139, 92, 246, 0.25), rgba(59, 130, 246, 0.25));
   color: #ddd6fe;
