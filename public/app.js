@@ -734,7 +734,14 @@ function recalculateDetailView() {
   const projGrowth = parsePt(document.getElementById('dProjGrowth').value) ?? 0;
   const shares = parsePt(document.getElementById('dKpiShares').textContent) || base.numeroPapeis || 0;
 
-  const projRes = calcProjectedTarget(projLucro, projGrowth, projPayout, projDy, shares, price);
+  const projRes = calcProjectedTarget({
+    lucroProj: projLucro,
+    projGrowth,
+    payout: projPayout,
+    dyTarget: projDy,
+    shares,
+    price
+  });
   document.getElementById('dKpiTarget').textContent = fmtMoney(projRes.target);
   document.getElementById('dKpiDpa').textContent = fmtMoney(projRes.dpa);
   document.getElementById('dKpiYield').textContent = fmtPct(projRes.yieldPct);
