@@ -2248,6 +2248,7 @@ a.intel-item-title:hover {
   overflow: visible;
 }
 
+body.privacy-on .pf-money,
 .privacy-on .pf-money {
   filter: blur(6px);
   user-select: none;

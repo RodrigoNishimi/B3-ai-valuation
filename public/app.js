@@ -1,4 +1,6 @@
 /* ValuationIA • B3 — Frontend SPA */
+(function () {
+'use strict';
 
 const state = {
   stocks: [],
@@ -44,7 +46,7 @@ const state = {
 };
 
 const {
-  escapeHtml, sanitizeHttpUrl, mdToHtml, copyTextToClipboard,
+  escapeHtml, sanitizeHttpUrl, sanitizeImageUrl, sanitizeCssToken, mdToHtml, copyTextToClipboard,
   parsePt, fmtMoney, fmtPct, fmtNum, fmtInt,
   calcBazin, calcGraham, calcPeterLynch, calcDcfPrice, calcProjectedTarget,
   computeQuantAi, enrichStock, filterAndSortStocks,
@@ -215,8 +217,8 @@ function renderRankingTable() {
         <td class="rank-num">#${displayRank}</td>
         <td class="td-ticker">
           <div class="ticker-cell">
-            ${sanitizeHttpUrl(s.logo)
-              ? `<img class="ticker-logo" src="${escapeHtml(sanitizeHttpUrl(s.logo))}" alt="${escapeHtml(s.ticker)}" /><span class="ticker-fallback" style="display:none;">${escapeHtml(initials)}</span>`
+            ${sanitizeImageUrl(s.logo)
+              ? `<img class="ticker-logo" src="${escapeHtml(sanitizeImageUrl(s.logo))}" alt="${escapeHtml(s.ticker)}" referrerpolicy="no-referrer" /><span class="ticker-fallback" style="display:none;">${escapeHtml(initials)}</span>`
               : `<span class="ticker-fallback" style="display:inline-flex;">${escapeHtml(initials)}</span>`}
             <div>
               <span class="ticker-sym">${escapeHtml(s.ticker)}</span>
@@ -225,7 +227,7 @@ function renderRankingTable() {
           </div>
         </td>
         <td>${fmtMoney(s.price)}</td>
-        <td><span class="seg-pill seg-${escapeHtml(s.segmentoColor || 'slate')}" title="${escapeHtml(s.segment || s.segmentoLabel)}">${escapeHtml(s.segmentoLabel)}</span></td>
+        <td><span class="seg-pill seg-${escapeHtml(sanitizeCssToken(s.segmentoColor, 'slate'))}" title="${escapeHtml(s.segment || s.segmentoLabel)}">${escapeHtml(s.segmentoLabel)}</span></td>
         <td>${fmtPct(s.dy)}</td>
         <td>${fmtNum(s.pl)}</td>
         <td>${marginStr}</td>
@@ -581,9 +583,9 @@ async function openStockDetail(ticker) {
   document.getElementById('dCompanyName').textContent = base.companyName;
   const segEl = document.getElementById('dSegmentBadge');
   segEl.textContent = base.segmentoLabel;
-  segEl.className = `seg-pill seg-${base.segmentoColor || 'slate'}`;
+  segEl.className = `seg-pill seg-${sanitizeCssToken(base.segmentoColor, 'slate')}`;
   const dLogo = document.getElementById('dLogo');
-  const safeLogo = sanitizeHttpUrl(base.logo);
+  const safeLogo = sanitizeImageUrl(base.logo);
   if (safeLogo) {
     dLogo.style.display = '';
     dLogo.src = safeLogo;
@@ -1080,8 +1082,8 @@ function buildAiErrorRecoveryHtml(errMsg, mode) {
     <div class="ai-warn-box">
       <div><strong>Aviso da API externa:</strong> ${escapeHtml(errMsg)}</div>
       <div class="ai-warn-actions">
-        <button type="button" class="mini-pill-btn" data-ai-retry="${mode}">Tentar novamente (${escapeHtml(mdlLabel)})</button>
-        ${state.config.aiProvider === 'gemini' ? `<button type="button" class="mini-pill-btn" data-ai-fast="${mode}">Usar Gemini 3.1 Flash Lite agora (~2s)</button>` : ''}
+        <button type="button" class="mini-pill-btn" data-ai-retry="${escapeHtml(mode)}">Tentar novamente (${escapeHtml(mdlLabel)})</button>
+        ${state.config.aiProvider === 'gemini' ? `<button type="button" class="mini-pill-btn" data-ai-fast="${escapeHtml(mode)}">Usar Gemini 3.1 Flash Lite agora (~2s)</button>` : ''}
       </div>
     </div>
   `;
@@ -1129,7 +1131,7 @@ async function runSingleStockAi(forceRefresh = false, overrideModel = null) {
     if (overrideModel) reqBody.overrideModel = overrideModel;
     const resp = await fetch('/api/ai-analyze', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ValuationIA' },
       body: JSON.stringify(reqBody)
     });
     const res = await resp.json();
@@ -1205,7 +1207,7 @@ async function runRankingAi(forceRefresh = false, overrideModel = null) {
     if (overrideModel) reqBody.overrideModel = overrideModel;
     const resp = await fetch('/api/ai-analyze', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ValuationIA' },
       body: JSON.stringify(reqBody)
     });
     const res = await resp.json();
@@ -1238,7 +1240,7 @@ async function saveUserState() {
   try {
     await fetch('/api/user-state', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ValuationIA' },
       body: JSON.stringify(state.userState)
     });
   } catch {}
@@ -1369,12 +1371,22 @@ async function syncMarketData(silent = false) {
   btn.disabled = true;
   setSyncBtnState(true);
   try {
-    const resp = await fetch('/api/sync', { method: 'POST' });
+    const resp = await fetch('/api/sync', {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'ValuationIA' }
+    });
     let data = {};
     try {
       data = await resp.json();
     } catch {
       data = {};
+    }
+    if (resp.status === 401) {
+      if (!silent) showToast('Faça login para atualizar os dados manualmente.');
+      if (window.ValuationAuth && typeof window.ValuationAuth.goToAuth === 'function') {
+        window.ValuationAuth.goToAuth('login');
+      }
+      return;
     }
     if (resp.status === 429) {
       const waitSec = Number(data.retryAfterSeconds) || 120;
@@ -1419,7 +1431,51 @@ function hydrateMarketPayload(data) {
   applyFiltersAndRender();
 }
 
+function resetUserScopedStateAndDom() {
+  state.userState = { favorites: [], portfolio: [], projections: {}, presets: {} };
+  state.config = {
+    aiProvider: 'local',
+    model: 'gemini-helium',
+    thinkingLevel: 'XHIGH',
+    hasApiKey: false,
+    allowFallback: false,
+    useWebIntel: true,
+    rpmLimit: 5,
+    tpmLimit: 250000,
+    rpdLimit: 20,
+    aiCacheMinutes: 360,
+    quota: null
+  };
+  state.realPortfolioTickers = new Set();
+  state.selectedPromptTickers.clear();
+  state.quickFilters.favorites = false;
+  state.quickFilters.portfolio = false;
+  const setVal = (id, v) => { const n = document.getElementById(id); if (n) n.value = v; };
+  const setTxt = (id, v) => { const n = document.getElementById(id); if (n) n.textContent = v; };
+  const setHtml = (id, v) => { const n = document.getElementById(id); if (n) n.innerHTML = v; };
+  setVal('cfgApiKey', '');
+  setTxt('cfgKeyStatus', '');
+  setTxt('cfgAiTestResult', '');
+  const tr = document.getElementById('cfgAiTestResult');
+  if (tr) tr.classList.add('hidden');
+  setTxt('cfgQuotaSummary', 'Hoje: 0/20 RPD • Último min: 0/5 RPM • 0 / 250.000 TPM');
+  setVal('webPromptTextarea', '');
+  setVal('webPromptUserNotes', '');
+  setHtml('aiRankingBody', '');
+  const arb = document.getElementById('aiRankingBody');
+  if (arb) delete arb.dataset.hasResult;
+  setHtml('dAiContent', '');
+  ['settingsModal', 'aiHubModal'].forEach(id => {
+    const m = document.getElementById(id);
+    if (m) m.classList.add('hidden');
+  });
+}
+
 async function refreshUserScopedData() {
+  const authed = Boolean(window.ValuationAuth && window.ValuationAuth.isAuthenticated());
+  if (!authed) {
+    resetUserScopedStateAndDom();
+  }
   const [userRes, cfgRes, pfTksRes] = await Promise.all([
     fetch('/api/user-state'),
     fetch('/api/config'),
@@ -1879,7 +1935,10 @@ function bindEvents() {
 
   document.getElementById('btnResetQuota').addEventListener('click', async () => {
     try {
-      const resp = await fetch('/api/ai-quota/reset', { method: 'POST' });
+      const resp = await fetch('/api/ai-quota/reset', {
+        method: 'POST',
+        headers: { 'X-Requested-With': 'ValuationIA' }
+      });
       const q = await resp.json().catch(() => ({}));
       if (resp.ok) {
         state.config.quota = q;
@@ -1915,7 +1974,7 @@ function bindEvents() {
       };
       const resp = await fetch('/api/test-ai', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ValuationIA' },
         body: JSON.stringify(payload)
       });
       const res = await resp.json();
@@ -1965,7 +2024,7 @@ function bindEvents() {
     try {
       const resp = await fetch('/api/config', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ValuationIA' },
         body: JSON.stringify(payload)
       });
       const res = await resp.json().catch(() => ({}));
@@ -2014,8 +2073,9 @@ window.ValuationApp = {
   onAuthChanged,
   mdToHtml,
   escapeHtml,
-  state
+  hasStock: (ticker) => state.stocks.some(s => s.ticker === String(ticker || '').trim().toUpperCase())
 };
 
 bindEvents();
 initApp();
+})();

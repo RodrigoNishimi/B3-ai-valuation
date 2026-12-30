@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime, timedelta, timezone
+from urllib.parse import urlparse
 
 BRT = timezone(timedelta(hours=-3))
 
 _TICKER_RE = re.compile(r"^[A-Z0-9]{3,12}$")
+_CRYPTO_TICKER_RE = re.compile(r"^[A-Z0-9]{2,12}$")
+_FIXED_INCOME_TICKER_RE = re.compile(r"^[A-Z0-9 .,+/%()_-]{2,80}$")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SAFE_URL_CTRL_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 
 
@@ -41,11 +45,42 @@ def sanitize_ticker(raw: str | None) -> str:
     return tk
 
 
-def sanitize_http_url(raw: str | None) -> str:
+def is_safe_url_ticker(raw: str | None) -> bool:
+    tk = str(raw or "").strip().upper()
+    return bool(tk and _CRYPTO_TICKER_RE.fullmatch(tk))
+
+
+def sanitize_portfolio_ticker(raw: str | None, asset_class: str = "acao") -> str:
+    s = str(raw or "").strip()
+    if not s or _CTRL_RE.search(s) or ".." in s:
+        raise ValueError("Ticker ou nome do ativo inválido.")
+    ac = str(asset_class or "acao").strip().lower()
+    if ac == "renda_fixa":
+        tk = re.sub(r"\s+", " ", s).upper()
+        if not _FIXED_INCOME_TICKER_RE.fullmatch(tk):
+            raise ValueError("Ticker ou nome do ativo inválido.")
+        return tk
+    if ac == "cripto":
+        tk = s.upper()
+        if not _CRYPTO_TICKER_RE.fullmatch(tk):
+            raise ValueError("Ticker ou nome do ativo inválido.")
+        return tk
+    return sanitize_ticker(s)
+
+
+def sanitize_http_url(raw: str | None, *, https_only: bool = False) -> str:
     s = str(raw or "").strip()
     if not s or _SAFE_URL_CTRL_RE.search(s):
         return ""
-    lower = s.lower()
-    if lower.startswith("https://") or lower.startswith("http://"):
-        return s
-    return ""
+    try:
+        parsed = urlparse(s)
+    except Exception:
+        return ""
+    allowed_schemes = ("https",) if https_only else ("http", "https")
+    if parsed.scheme.lower() not in allowed_schemes:
+        return ""
+    if not parsed.hostname:
+        return ""
+    if parsed.username or parsed.password:
+        return ""
+    return s

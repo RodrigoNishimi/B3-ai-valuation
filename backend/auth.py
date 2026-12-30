@@ -16,6 +16,8 @@ from urllib.parse import urlencode
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from fastapi import Request, Response
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -50,10 +52,26 @@ GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
 PASSWORD_HASH_ITERATIONS = 600_000
+MIN_PASSWORD_LENGTH = 8
 MAX_PASSWORD_LENGTH = 128
-_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+MAX_VAULT_PAYLOAD_BYTES = 2 * 1024 * 1024  # 2 MB
+VAULT_UNLOCK_IDLE_TTL_SECONDS = 1800  # 30 min
+_EMAIL_RE = re.compile(r"^[^@\s\x00-\x1f\x7f]+@[^@\s\x00-\x1f\x7f]+\.[^@\s\x00-\x1f\x7f]{2,}$")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SAFE_HOST_RE = re.compile(r"^[a-zA-Z0-9._:-]+$")
-_USER_UNLOCKED_KEYS: dict[tuple[str, str], bytes] = {}
+_COMMON_PASSWORDS = {
+    "12345678",
+    "123456789",
+    "1234567890",
+    "password",
+    "password1",
+    "qwerty123",
+    "senha123",
+    "admin123",
+    "abcdef12",
+    "11111111",
+}
+_USER_UNLOCKED_KEYS: dict[tuple[str, str], tuple[bytes, float]] = {}
 _DUMMY_PW_SALT = b"b3-dummy-salt-00"
 _utcnow = now_utc
 
@@ -71,10 +89,70 @@ def _empty_user_state() -> dict[str, Any]:
     return {"favorites": [], "portfolio": [], "projections": {}, "presets": {}}
 
 
-def _derive_server_user_key(root_dir: str | Path, user_id: str, salt: bytes, purpose: str = "vault") -> bytes:
+def _derive_hkdf_bytes(
+    root_dir: str | Path,
+    info: bytes,
+    salt: bytes | None = None,
+    length: int = 32,
+) -> bytes:
+    secret = get_app_secret(root_dir)
+    hkdf = HKDF(
+        algorithm=hashes.SHA256(),
+        length=length,
+        salt=salt,
+        info=info,
+    )
+    return hkdf.derive(secret)
+
+
+def _derive_server_user_key_v1(root_dir: str | Path, user_id: str, salt: bytes, purpose: str = "vault") -> bytes:
+    """Legacy SHA-256 derivation kept solely for backward-compatible decryption of existing v1 rows."""
     secret = get_app_secret(root_dir)
     digest = hashlib.sha256(secret + b":" + purpose.encode("ascii") + b":" + user_id.encode("utf-8") + b":" + salt).digest()
     return base64.urlsafe_b64encode(digest)
+
+
+def _derive_server_user_key_v2(root_dir: str | Path, user_id: str, salt: bytes, purpose: str = "vault") -> bytes:
+    info = f"b3-{purpose}-v2:{user_id}".encode("utf-8")
+    digest = _derive_hkdf_bytes(root_dir, info=info, salt=salt, length=32)
+    return base64.urlsafe_b64encode(digest)
+
+
+def _derive_server_user_key(root_dir: str | Path, user_id: str, salt: bytes, purpose: str = "vault") -> bytes:
+    return _derive_server_user_key_v2(root_dir, user_id, salt, purpose=purpose)
+
+
+def _get_unlocked_key(root_dir: str | Path, user_id: str) -> bytes | None:
+    mk = _memory_key(root_dir, user_id)
+    entry = _USER_UNLOCKED_KEYS.get(mk)
+    if entry is None:
+        return None
+    key, last_ts = entry
+    now = time.time()
+    if (now - last_ts) > VAULT_UNLOCK_IDLE_TTL_SECONDS:
+        _USER_UNLOCKED_KEYS.pop(mk, None)
+        return None
+    _USER_UNLOCKED_KEYS[mk] = (key, now)
+    return key
+
+
+def _set_unlocked_key(root_dir: str | Path, user_id: str, key: bytes) -> None:
+    _USER_UNLOCKED_KEYS[_memory_key(root_dir, user_id)] = (key, time.time())
+
+
+def _validate_new_password(password: str, label: str = "A senha") -> str:
+    raw_pw = str(password or "")
+    if _CTRL_RE.search(raw_pw):
+        raise ValueError(f"{label} contém caracteres inválidos.")
+    if not raw_pw.strip():
+        raise ValueError(f"{label} não pode ser vazia ou apenas espaços.")
+    if len(raw_pw) < MIN_PASSWORD_LENGTH:
+        raise ValueError(f"{label} deve ter pelo menos {MIN_PASSWORD_LENGTH} caracteres.")
+    if len(raw_pw) > MAX_PASSWORD_LENGTH:
+        raise ValueError(f"{label} deve ter no máximo {MAX_PASSWORD_LENGTH} caracteres.")
+    if raw_pw.strip().lower() in _COMMON_PASSWORDS:
+        raise ValueError(f"{label} é muito comum. Escolha uma senha mais forte.")
+    return raw_pw
 
 
 def _serialize_user(user: User) -> dict[str, Any]:
@@ -134,7 +212,8 @@ def create_session_token(
     }
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     body = _b64url_encode(raw)
-    sig = hmac.new(get_app_secret(root_dir), body.encode("ascii"), hashlib.sha256).digest()
+    sess_key = _derive_hkdf_bytes(root_dir, info=b"b3-session-hmac-v2")
+    sig = hmac.new(sess_key, body.encode("ascii"), hashlib.sha256).digest()
     return f"{body}.{_b64url_encode(sig)}"
 
 
@@ -143,7 +222,8 @@ def verify_session_token(root_dir: str | Path, token: str) -> dict[str, Any] | N
         return None
     try:
         body, sig_b64 = token.split(".", 1)
-        expected_sig = hmac.new(get_app_secret(root_dir), body.encode("ascii"), hashlib.sha256).digest()
+        sess_key = _derive_hkdf_bytes(root_dir, info=b"b3-session-hmac-v2")
+        expected_sig = hmac.new(sess_key, body.encode("ascii"), hashlib.sha256).digest()
         provided_sig = _b64url_decode(sig_b64)
         if not hmac.compare_digest(expected_sig, provided_sig):
             return None
@@ -209,11 +289,16 @@ def build_public_base_url(request: Request) -> str:
     env_base = os.getenv("APP_BASE_URL", "").strip().rstrip("/")
     if env_base:
         return env_base
-    xf_proto = str(request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-    raw_scheme = xf_proto or str(request.url.scheme or "http").lower()
+    trust_proxy = os.getenv("VERCEL") == "1" or os.getenv("TRUST_PROXY_HEADERS") == "1"
+    if trust_proxy:
+        xf_proto = str(request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        raw_scheme = xf_proto or str(request.url.scheme or "http").lower()
+        xf_host = str(request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+        raw_host = xf_host or str(request.headers.get("host") or request.url.netloc).strip()
+    else:
+        raw_scheme = str(request.url.scheme or "http").lower()
+        raw_host = str(request.headers.get("host") or request.url.netloc).strip()
     scheme = raw_scheme if raw_scheme in ("http", "https") else "https"
-    xf_host = str(request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
-    raw_host = xf_host or str(request.headers.get("host") or request.url.netloc).strip()
     host = raw_host if _SAFE_HOST_RE.fullmatch(raw_host) else str(request.url.netloc).strip()
     return f"{scheme}://{host}"
 
@@ -226,7 +311,8 @@ def create_oauth_state(root_dir: str | Path, import_local: bool = False) -> str:
     }
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     body = _b64url_encode(raw)
-    sig = hmac.new(get_app_secret(root_dir), b"oauth:" + body.encode("ascii"), hashlib.sha256).digest()
+    oauth_key = _derive_hkdf_bytes(root_dir, info=b"b3-oauth-state-v2")
+    sig = hmac.new(oauth_key, b"oauth:" + body.encode("ascii"), hashlib.sha256).digest()
     return f"{body}.{_b64url_encode(sig)}"
 
 
@@ -235,7 +321,8 @@ def verify_oauth_state(root_dir: str | Path, state_token: str) -> dict[str, Any]
         return None
     try:
         body, sig_b64 = state_token.split(".", 1)
-        expected = hmac.new(get_app_secret(root_dir), b"oauth:" + body.encode("ascii"), hashlib.sha256).digest()
+        oauth_key = _derive_hkdf_bytes(root_dir, info=b"b3-oauth-state-v2")
+        expected = hmac.new(oauth_key, b"oauth:" + body.encode("ascii"), hashlib.sha256).digest()
         provided = _b64url_decode(sig_b64)
         if not hmac.compare_digest(expected, provided):
             return None
@@ -387,6 +474,11 @@ def _load_legacy_import_bundle(
     return initial_portfolio, initial_state, initial_config, legacy_imported, legacy_note
 
 
+def _encrypt_server_vault_payload(root_dir: str | Path, user_id: str, salt: bytes, payload_bytes: bytes) -> str:
+    p_key = _derive_server_user_key_v2(root_dir, user_id, salt, purpose="vault")
+    return "v2:" + Fernet(p_key).encrypt(payload_bytes).decode("utf-8")
+
+
 def _create_initial_user_records(
     session: Any,
     root_dir: str | Path,
@@ -396,10 +488,8 @@ def _create_initial_user_records(
     initial_config: dict[str, Any],
 ) -> None:
     p_salt = os.urandom(16)
-    p_key = _derive_server_user_key(root_dir, user_id, p_salt, purpose="vault")
-    p_token = Fernet(p_key).encrypt(
-        json.dumps(_normalize_vault_data(initial_portfolio), ensure_ascii=False).encode("utf-8")
-    ).decode("utf-8")
+    p_bytes = json.dumps(_normalize_vault_data(initial_portfolio), ensure_ascii=False).encode("utf-8")
+    p_token = _encrypt_server_vault_payload(root_dir, user_id, p_salt, p_bytes)
     session.add(
         UserPortfolio(
             user_id=user_id,
@@ -439,14 +529,11 @@ def register_user(
     clean_email = str(email or "").strip().lower()
     raw_pw = str(password or "")
 
-    if len(clean_name) < 2:
-        raise ValueError("Informe seu nome (mínimo 2 caracteres).")
-    if not _EMAIL_RE.match(clean_email):
+    if len(clean_name) < 2 or _CTRL_RE.search(clean_name):
+        raise ValueError("Informe seu nome (mínimo 2 caracteres válidos).")
+    if not clean_email or len(clean_email) > 254 or _CTRL_RE.search(clean_email) or not _EMAIL_RE.match(clean_email):
         raise ValueError("Informe um e-mail válido.")
-    if len(raw_pw) < 6:
-        raise ValueError("A senha deve ter pelo menos 6 caracteres.")
-    if len(raw_pw) > MAX_PASSWORD_LENGTH:
-        raise ValueError(f"A senha deve ter no máximo {MAX_PASSWORD_LENGTH} caracteres.")
+    _validate_new_password(raw_pw, "A senha")
 
     user_id = str(uuid.uuid4())
     initial_portfolio, initial_state, initial_config, legacy_imported, legacy_note = _load_legacy_import_bundle(
@@ -481,7 +568,9 @@ def register_user(
 def authenticate_user(root_dir: str | Path, email: str, password: str) -> dict[str, Any] | None:
     clean_email = str(email or "").strip().lower()
     raw_pw = str(password or "")
-    if not clean_email or not raw_pw or len(raw_pw) > MAX_PASSWORD_LENGTH:
+    if not clean_email or len(clean_email) > 254 or _CTRL_RE.search(clean_email):
+        return None
+    if not raw_pw or len(raw_pw) > MAX_PASSWORD_LENGTH or _CTRL_RE.search(raw_pw):
         return None
     with get_session(root_dir) as session:
         user = session.scalar(select(User).where(User.email == clean_email))
@@ -508,10 +597,19 @@ def get_current_user_from_request(request: Request, root_dir: str | Path) -> dic
         return _serialize_user(user)
 
 
+def revoke_user_sessions(root_dir: str | Path, user_id: str) -> None:
+    lock_user_vault(root_dir, user_id)
+    with get_session(root_dir) as session:
+        user = session.get(User, user_id)
+        if user is not None:
+            user.token_version = int(user.token_version or 1) + 1
+            session.commit()
+
+
 def update_user_profile(root_dir: str | Path, user_id: str, name: str) -> dict[str, Any]:
     clean_name = str(name or "").strip()
-    if len(clean_name) < 2:
-        raise ValueError("Informe seu nome (mínimo 2 caracteres).")
+    if len(clean_name) < 2 or _CTRL_RE.search(clean_name):
+        raise ValueError("Informe seu nome (mínimo 2 caracteres válidos).")
     with get_session(root_dir) as session:
         user = session.get(User, user_id)
         if user is None:
@@ -522,11 +620,7 @@ def update_user_profile(root_dir: str | Path, user_id: str, name: str) -> dict[s
 
 
 def change_user_password(root_dir: str | Path, user_id: str, current_password: str, new_password: str) -> dict[str, Any]:
-    new_pw = str(new_password or "")
-    if len(new_pw) < 6:
-        raise ValueError("A nova senha deve ter pelo menos 6 caracteres.")
-    if len(new_pw) > MAX_PASSWORD_LENGTH:
-        raise ValueError(f"A nova senha deve ter no máximo {MAX_PASSWORD_LENGTH} caracteres.")
+    new_pw = _validate_new_password(new_password, "A nova senha")
     with get_session(root_dir) as session:
         user = session.get(User, user_id)
         if user is None:
@@ -542,6 +636,19 @@ def change_user_password(root_dir: str | Path, user_id: str, current_password: s
         return _serialize_user(user)
 
 
+def _apply_safe_google_link(root_dir: str | Path, user: User, clean_sub: str, clean_pic: str) -> None:
+    """Safely link a verified Google identity and neutralize unverified local passwords (Pre-ATO mitigation)."""
+    if user.google_sub and user.google_sub != clean_sub:
+        raise ValueError("Este e-mail já está vinculado a outra conta Google.")
+    user.google_sub = clean_sub
+    if clean_pic:
+        user.avatar_url = clean_pic
+    user.password_hash = OAUTH_ONLY_PW_MARKER
+    user.auth_provider = "google"
+    user.token_version = int(user.token_version or 1) + 1
+    lock_user_vault(root_dir, user.id)
+
+
 def login_or_register_google_user(
     root_dir: str | Path,
     sub: str,
@@ -553,9 +660,9 @@ def login_or_register_google_user(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     clean_sub = str(sub or "").strip()
     clean_email = str(email or "").strip().lower()
-    clean_name = str(name or "").strip()[:120] or clean_email.split("@")[0]
-    clean_pic = sanitize_http_url(str(picture or ""))[:512]
-    if not clean_sub or not _EMAIL_RE.match(clean_email):
+    clean_name = _CTRL_RE.sub("", str(name or "").strip())[:120] or clean_email.split("@")[0]
+    clean_pic = sanitize_http_url(str(picture or ""), https_only=True)[:512]
+    if not clean_sub or not clean_email or len(clean_email) > 254 or not _EMAIL_RE.match(clean_email):
         raise ValueError("Dados da conta Google inválidos.")
 
     # Check if user already exists (by google_sub first, then verified email)
@@ -571,13 +678,7 @@ def login_or_register_google_user(
 
         by_email = session.scalar(select(User).where(User.email == clean_email))
         if by_email is not None:
-            by_email.google_sub = clean_sub
-            if clean_pic:
-                by_email.avatar_url = clean_pic
-            has_pw = bool(by_email.password_hash and by_email.password_hash != OAUTH_ONLY_PW_MARKER)
-            by_email.auth_provider = "both" if has_pw else "google"
-            # Revoke pre-link sessions on account linking
-            by_email.token_version = int(by_email.token_version or 1) + 1
+            _apply_safe_google_link(root_dir, by_email, clean_sub, clean_pic)
             session.commit()
             return _serialize_user(by_email), {"created": False, "linked": True, "legacyImported": False, "legacyNote": ""}
 
@@ -607,9 +708,14 @@ def login_or_register_google_user(
             return _serialize_user(user), {"created": True, "linked": False, "legacyImported": legacy_imported, "legacyNote": legacy_note}
     except IntegrityError:
         with get_session(root_dir) as session:
+            by_sub = session.scalar(select(User).where(User.google_sub == clean_sub))
+            if by_sub is not None:
+                return _serialize_user(by_sub), {"created": False, "linked": False, "legacyImported": False, "legacyNote": ""}
             existing = session.scalar(select(User).where(User.email == clean_email))
             if existing is not None:
-                return _serialize_user(existing), {"created": False, "linked": False, "legacyImported": False, "legacyNote": ""}
+                _apply_safe_google_link(root_dir, existing, clean_sub, clean_pic)
+                session.commit()
+                return _serialize_user(existing), {"created": False, "linked": True, "legacyImported": False, "legacyNote": ""}
         raise
 
 
@@ -618,11 +724,11 @@ def get_user_vault_status(root_dir: str | Path, user_id: str) -> dict[str, Any]:
     with get_session(root_dir) as session:
         row = session.get(UserPortfolio, user_id)
         mode = str(row.vault_mode or "server") if row else "server"
-    locked = mode == "password" and _memory_key(root_dir, user_id) not in _USER_UNLOCKED_KEYS
+    locked = mode == "password" and _get_unlocked_key(root_dir, user_id) is None
     return {
         "encrypted": True,
         "algorithm": "AES-128-CBC + HMAC-SHA256 (Fernet)",
-        "keyProtection": "Senha Mestra Secundária (PBKDF2)" if mode == "password" else "Chave Criptográfica por Usuário (AES/Fernet)",
+        "keyProtection": "Senha Mestra Secundária (PBKDF2)" if mode == "password" else "Chave Criptográfica por Usuário (HKDF + AES/Fernet)",
         "mode": mode,
         "locked": locked,
         "hasVaultFile": row is not None,
@@ -637,15 +743,21 @@ def read_user_portfolio(root_dir: str | Path, user_id: str) -> dict[str, Any]:
             return default_vault_data()
         mode = str(row.vault_mode or "server")
         salt_b64 = str(row.vault_salt or "")
-        token = str(row.encrypted_payload).encode("utf-8")
+        stored_payload = str(row.encrypted_payload)
 
     if mode == "password":
-        key = _USER_UNLOCKED_KEYS.get(_memory_key(root_dir, user_id))
+        key = _get_unlocked_key(root_dir, user_id)
         if key is None:
             raise VaultLockedError("Cofre bloqueado. Digite sua senha mestra secundária.")
+        token = stored_payload.encode("utf-8")
     else:
         salt = base64.b64decode(salt_b64) if salt_b64 else b""
-        key = _derive_server_user_key(root_dir, user_id, salt, purpose="vault")
+        if stored_payload.startswith("v2:"):
+            key = _derive_server_user_key_v2(root_dir, user_id, salt, purpose="vault")
+            token = stored_payload[3:].encode("utf-8")
+        else:
+            key = _derive_server_user_key_v1(root_dir, user_id, salt, purpose="vault")
+            token = stored_payload.encode("utf-8")
 
     try:
         raw = Fernet(key).decrypt(token)
@@ -662,15 +774,18 @@ def read_user_portfolio(root_dir: str | Path, user_id: str) -> dict[str, Any]:
 def write_user_portfolio(root_dir: str | Path, user_id: str, data: dict[str, Any]) -> None:
     normalized = _normalize_vault_data(data)
     payload_bytes = json.dumps(normalized, ensure_ascii=False).encode("utf-8")
+    if len(payload_bytes) > MAX_VAULT_PAYLOAD_BYTES:
+        raise ValueError("Carteira excede o limite máximo de armazenamento (2 MB).")
 
     with get_session(root_dir) as session:
         row = session.get(UserPortfolio, user_id)
         mode = str(row.vault_mode or "server") if row else "server"
         if mode == "password":
-            key = _USER_UNLOCKED_KEYS.get(_memory_key(root_dir, user_id))
+            key = _get_unlocked_key(root_dir, user_id)
             if key is None:
                 raise VaultLockedError("Cofre bloqueado. Digite sua senha mestra secundária.")
             salt_b64 = str(row.vault_salt or "")
+            token = Fernet(key).encrypt(payload_bytes).decode("utf-8")
         else:
             if row and row.vault_salt:
                 salt_b64 = row.vault_salt
@@ -678,9 +793,7 @@ def write_user_portfolio(root_dir: str | Path, user_id: str, data: dict[str, Any
             else:
                 salt = os.urandom(16)
                 salt_b64 = base64.b64encode(salt).decode("ascii")
-            key = _derive_server_user_key(root_dir, user_id, salt, purpose="vault")
-
-        token = Fernet(key).encrypt(payload_bytes).decode("utf-8")
+            token = _encrypt_server_vault_payload(root_dir, user_id, salt, payload_bytes)
         if row is None:
             row = UserPortfolio(
                 user_id=user_id,
@@ -711,7 +824,7 @@ def unlock_user_vault(root_dir: str | Path, user_id: str, password: str) -> bool
         salt = base64.b64decode(salt_b64)
         key = _derive_fernet_key(password, salt)
         Fernet(key).decrypt(token)
-        _USER_UNLOCKED_KEYS[_memory_key(root_dir, user_id)] = key
+        _set_unlocked_key(root_dir, user_id, key)
         return True
     except (InvalidToken, ValueError):
         return False
@@ -739,23 +852,19 @@ def set_user_vault_password(root_dir: str | Path, user_id: str, current_password
     if new_pw:
         if os.getenv("VERCEL") == "1":
             raise ValueError("Senha secundária do cofre local não está disponível na nuvem.")
-        if len(new_pw) < 6:
-            raise ValueError("A nova senha mestra deve ter pelo menos 6 caracteres.")
-        if len(new_pw) > MAX_PASSWORD_LENGTH:
-            raise ValueError(f"A nova senha mestra deve ter no máximo {MAX_PASSWORD_LENGTH} caracteres.")
+        _validate_new_password(new_pw, "A nova senha mestra")
         salt = os.urandom(16)
         new_key = _derive_fernet_key(new_pw, salt)
         new_mode = "password"
         salt_b64 = base64.b64encode(salt).decode("ascii")
-        _USER_UNLOCKED_KEYS[_memory_key(root_dir, user_id)] = new_key
+        _set_unlocked_key(root_dir, user_id, new_key)
+        token = Fernet(new_key).encrypt(payload_bytes).decode("utf-8")
     else:
         lock_user_vault(root_dir, user_id)
         salt = os.urandom(16)
-        new_key = _derive_server_user_key(root_dir, user_id, salt, purpose="vault")
         new_mode = "server"
         salt_b64 = base64.b64encode(salt).decode("ascii")
-
-    token = Fernet(new_key).encrypt(payload_bytes).decode("utf-8")
+        token = _encrypt_server_vault_payload(root_dir, user_id, salt, payload_bytes)
     with get_session(root_dir) as session:
         row = session.get(UserPortfolio, user_id)
         if row is None:
@@ -805,14 +914,22 @@ def write_user_state(root_dir: str | Path, user_id: str, state_data: dict[str, A
 
 
 # ===== Per-User Config (AI provider, encrypted API key, quota limits) =====
+_INTERNAL_CONFIG_KEYS = ("apiKey", "apiKeyEnc", "apiKeySalt", "apiKeyEncVer")
+
+
 def _prepare_config_for_storage(root_dir: str | Path, user_id: str, cfg: dict[str, Any]) -> dict[str, Any]:
-    cleaned = {k: v for k, v in cfg.items() if k not in ("apiKey", "apiKeyEnc")}
+    cleaned = {k: v for k, v in cfg.items() if k not in _INTERNAL_CONFIG_KEYS}
     api_key = str(cfg.get("apiKey") or "").strip()
     if api_key:
-        ckey = _derive_server_user_key(root_dir, user_id, b"apikey", purpose="config")
+        salt = os.urandom(16)
+        ckey = _derive_server_user_key_v2(root_dir, user_id, salt, purpose="apikey")
         cleaned["apiKeyEnc"] = Fernet(ckey).encrypt(api_key.encode("utf-8")).decode("utf-8")
+        cleaned["apiKeySalt"] = base64.b64encode(salt).decode("ascii")
+        cleaned["apiKeyEncVer"] = 2
     else:
         cleaned["apiKeyEnc"] = ""
+        cleaned["apiKeySalt"] = ""
+        cleaned["apiKeyEncVer"] = 2
     return cleaned
 
 
@@ -831,13 +948,19 @@ def read_user_config(root_dir: str | Path, user_id: str) -> dict[str, Any]:
         return defaults
     merged = {**defaults}
     for k, v in saved.items():
-        if k not in ("apiKey", "apiKeyEnc") and v is not None:
+        if k not in _INTERNAL_CONFIG_KEYS and v is not None:
             merged[k] = v
 
     enc_key = str(saved.get("apiKeyEnc") or "").strip()
     if enc_key:
         try:
-            ckey = _derive_server_user_key(root_dir, user_id, b"apikey", purpose="config")
+            enc_ver = saved.get("apiKeyEncVer")
+            salt_b64 = str(saved.get("apiKeySalt") or "").strip()
+            if enc_ver == 2 and salt_b64:
+                salt = base64.b64decode(salt_b64)
+                ckey = _derive_server_user_key_v2(root_dir, user_id, salt, purpose="apikey")
+            else:
+                ckey = _derive_server_user_key_v1(root_dir, user_id, b"apikey", purpose="config")
             merged["apiKey"] = Fernet(ckey).decrypt(enc_key.encode("utf-8")).decode("utf-8")
         except Exception:
             merged["apiKey"] = ""

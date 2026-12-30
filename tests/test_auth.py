@@ -214,13 +214,14 @@ def test_auth_lifecycle_and_strict_multi_user_isolation(tmp_path: Path, monkeypa
 def test_vercel_api_index_rewrite_middleware(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     dispose_all_engines()
     monkeypatch.setenv("B3_RUNTIME_DIR", str(tmp_path))
-    monkeypatch.setenv("APP_SECRET_KEY", "test-vercel-rewrite-secret-12345")
+    monkeypatch.setenv("APP_SECRET_KEY", "test-vercel-rewrite-secret-key-123456")
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.setenv("VERCEL", "1")
 
     import api.index as vercel_entry
 
     client = TestClient(vercel_entry.app)
+    hdrs = {"Origin": "http://testserver"}
 
     h = client.get("/api/index.py?__vpath=health")
     assert h.status_code == 200
@@ -232,6 +233,7 @@ def test_vercel_api_index_rewrite_middleware(tmp_path: Path, monkeypatch: pytest
 
     reg = client.post(
         "/api/index.py?__vpath=auth/register",
+        headers=hdrs,
         json={"name": "Vercel User", "email": "vercel@exemplo.com", "password": "Password123"},
     )
     assert reg.status_code == 200
@@ -239,12 +241,14 @@ def test_vercel_api_index_rewrite_middleware(tmp_path: Path, monkeypatch: pytest
 
     login = client.post(
         "/api/index.py?__vpath=auth/login",
+        headers=hdrs,
         json={"email": "vercel@exemplo.com", "password": "Password123"},
     )
     assert login.status_code == 200
 
     add = client.post(
         "/api/index.py?__vpath=portfolio/transactions",
+        headers=hdrs,
         json={
             "assetClass": "acao",
             "operation": "compra",
@@ -259,6 +263,7 @@ def test_vercel_api_index_rewrite_middleware(tmp_path: Path, monkeypatch: pytest
 
     upd = client.put(
         f"/api/index.py?__vpath=portfolio/transactions/{tx_id}",
+        headers=hdrs,
         json={"quantity": 12, "unitPrice": 41.0},
     )
     assert upd.status_code == 200
@@ -268,7 +273,7 @@ def test_vercel_api_index_rewrite_middleware(tmp_path: Path, monkeypatch: pytest
     assert tks.status_code == 200
     assert tks.json()["stockTickers"] == ["PETR4"]
 
-    rem = client.delete(f"/api/index.py?__vpath=portfolio/transactions/{tx_id}")
+    rem = client.delete(f"/api/index.py?__vpath=portfolio/transactions/{tx_id}", headers=hdrs)
     assert rem.status_code == 200
 
     # Also test fallback header restoration when __vpath is absent
@@ -326,7 +331,7 @@ def test_google_oauth_flow_account_linking_and_vercel_rewrite(tmp_path: Path, mo
 
     dispose_all_engines()
     monkeypatch.setenv("B3_RUNTIME_DIR", str(tmp_path))
-    monkeypatch.setenv("APP_SECRET_KEY", "test-google-oauth-secret-12345")
+    monkeypatch.setenv("APP_SECRET_KEY", "test-google-oauth-secret-key-123456")
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.delenv("VERCEL", raising=False)
     monkeypatch.delenv("GOOGLE_CLIENT_ID", raising=False)
@@ -433,8 +438,10 @@ def test_google_oauth_flow_account_linking_and_vercel_rewrite(tmp_path: Path, mo
 
     me_c = client_local.get("/api/auth/me").json()
     assert me_c["user"]["hasGoogle"] is True
-    assert me_c["user"]["hasPassword"] is True
-    assert me_c["user"]["authProvider"] == "both"
+    # Pre-ATO mitigation: unverified local password is invalidated upon Google OAuth auto-linking
+    assert me_c["user"]["hasPassword"] is False
+    assert me_c["user"]["authProvider"] == "google"
     assert client_local.get("/api/portfolio/tickers").json()["stockTickers"] == ["VALE3"]
+    assert client_local.post("/api/auth/login", json={"email": "carlos@gmail.com", "password": "CarlosPassword1"}).status_code == 401
 
     dispose_all_engines()

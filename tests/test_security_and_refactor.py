@@ -115,9 +115,20 @@ def test_google_link_revokes_previous_session_token(isolated_env: Path) -> None:
         picture="https://lh3.googleusercontent.com/avatar.png",
     )
     assert meta["linked"] is True
-    assert linked["authProvider"] == "both"
-    assert linked["hasPassword"] is True
+    assert linked["authProvider"] == "google"
+    assert linked["hasPassword"] is False
     assert int(linked["tokenVersion"]) == old_tv + 1
+    # Unverified pre-registered password must no longer authenticate
+    assert auth.authenticate_user(isolated_env, "carol@gmail.com", "strongpass123") is None
+    # Another Google sub claiming the same linked email must be rejected
+    with pytest.raises(ValueError):
+        auth.login_or_register_google_user(
+            isolated_env,
+            sub="google-sub-attacker",
+            email="carol@gmail.com",
+            name="Attacker",
+            picture="",
+        )
 
 
 def test_b3_importer_cri_fii_desdobro_zero_price_and_bad_xlsx() -> None:
@@ -239,3 +250,245 @@ def test_multiuser_saved_projections_isolation(isolated_env: Path, monkeypatch: 
     assert p_def != p_cust
     assert dash_custom["holdings"][0]["valuation"]["projectiveSaved"] is True
     assert dash_default["holdings"][0]["valuation"]["projectiveSaved"] is False
+
+
+def test_logout_revokes_server_session_and_login_rate_limit(isolated_env: Path) -> None:
+    client = TestClient(app_mod.app)
+    r_reg = client.post(
+        "/api/auth/register",
+        json={"name": "Eve Sec", "email": "eve@example.com", "password": "StrongPassword123"},
+    )
+    assert r_reg.status_code == 200
+    saved_cookie = client.cookies.get(auth.SESSION_COOKIE_NAME)
+    assert saved_cookie
+
+    assert client.post("/api/auth/logout").status_code == 200
+    replay = TestClient(app_mod.app)
+    replay.cookies.set(auth.SESSION_COOKIE_NAME, saved_cookie)
+    assert replay.get("/api/auth/me").json()["authenticated"] is False
+
+    # 5 failed logins allowed (401), 6th blocked with 429 + Retry-After
+    for _ in range(5):
+        r_bad = client.post("/api/auth/login", json={"email": "eve@example.com", "password": "WrongPassword123"})
+        assert r_bad.status_code == 401
+    r_lim = client.post("/api/auth/login", json={"email": "eve@example.com", "password": "WrongPassword123"})
+    assert r_lim.status_code == 429
+    assert int(r_lim.headers.get("Retry-After") or "0") > 0
+
+
+def test_csrf_cors_headers_and_content_type_guards(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = TestClient(app_mod.app)
+
+    # Cross-origin Origin rejected
+    r_csrf1 = client.post(
+        "/api/auth/login",
+        headers={"Origin": "https://evil.example"},
+        json={"email": "x@example.com", "password": "StrongPassword123"},
+    )
+    assert r_csrf1.status_code == 403
+
+    # Cross-site Sec-Fetch-Site rejected
+    r_csrf2 = client.post(
+        "/api/auth/login",
+        headers={"Sec-Fetch-Site": "cross-site"},
+        json={"email": "x@example.com", "password": "StrongPassword123"},
+    )
+    assert r_csrf2.status_code == 403
+
+    # text/plain body on JSON route rejected with 415
+    r_ct = client.post(
+        "/api/auth/login",
+        content='{"email":"x@example.com","password":"StrongPassword123"}',
+        headers={"Content-Type": "text/plain"},
+    )
+    assert r_ct.status_code == 415
+
+    # Default CORS does NOT return Access-Control-Allow-Origin: *
+    r_health = client.get("/api/health", headers={"Origin": "https://random-site.example"})
+    assert r_health.status_code == 200
+    assert r_health.headers.get("Access-Control-Allow-Origin") is None
+    assert r_health.headers.get("Permissions-Policy")
+    assert r_health.headers.get("Cross-Origin-Opener-Policy") == "same-origin"
+    assert r_health.headers.get("Cross-Origin-Resource-Policy") == "same-origin"
+    assert "default-src 'none'" in (r_health.headers.get("Content-Security-Policy") or "")
+
+    # HTML response serves strict script-src 'self' CSP
+    r_root = client.get("/")
+    assert r_root.status_code == 200
+    csp = r_root.headers.get("Content-Security-Policy") or ""
+    assert "script-src 'self'" in csp
+    assert "'unsafe-eval'" not in csp
+
+    # /api/auth/me must NOT expose userCount
+    me = client.get("/api/auth/me").json()
+    assert "userCount" not in me
+    assert "storageBackend" not in me
+
+    # /api/portfolio/asset-lookup requires authentication
+    assert client.get("/api/portfolio/asset-lookup?q=PETR").status_code == 401
+
+    # Body > 256 KB rejected with 413 pre-parse
+    huge = b'{"x":"' + (b"a" * (270 * 1024)) + b'"}'
+    r_big = client.post("/api/auth/login", content=huge, headers={"Content-Type": "application/json"})
+    assert r_big.status_code == 413
+
+    # serve_static blocks dotfiles and null-byte traversal
+    assert client.get("/.env").status_code == 404
+    assert client.get("/%00index.html").status_code == 404
+
+    # Under VERCEL=1: /?__vpath=health applies no-store and invalid __vpath returns 400
+    monkeypatch.setenv("VERCEL", "1")
+    r_vh = client.get("/?__vpath=health")
+    assert r_vh.status_code == 200
+    assert r_vh.headers.get("Cache-Control") == "no-store"
+    assert client.get("/?__vpath=../secret").status_code == 400
+    assert client.get("/?__vpath=a//b").status_code == 400
+    assert client.get("/?__vpath=health&__vpath=auth/me").status_code == 400
+
+
+def test_portfolio_ticker_validation_and_caps(isolated_env: Path) -> None:
+    client = TestClient(app_mod.app)
+    r_reg = client.post(
+        "/api/auth/register",
+        json={"name": "Ticker User", "email": "tk@example.com", "password": "StrongPassword123"},
+    )
+    assert r_reg.status_code == 200
+
+    for bad_tk in ("../evil", "PETR4?x=1", "a/b", "BAD#HASH"):
+        r_bad = client.post(
+            "/api/portfolio/transactions",
+            json={"assetClass": "acao", "operation": "compra", "ticker": bad_tk, "date": "2026-01-10", "quantity": 1, "unitPrice": 10},
+        )
+        assert r_bad.status_code == 400
+
+    # Valid renda fixa & crypto tickers pass
+    assert client.post(
+        "/api/portfolio/transactions",
+        json={"assetClass": "renda_fixa", "operation": "compra", "ticker": "TESOURO IPCA+ 2035", "date": "2026-01-10", "quantity": 1, "unitPrice": 1000},
+    ).status_code == 200
+    assert client.post(
+        "/api/portfolio/transactions",
+        json={"assetClass": "cripto", "operation": "compra", "ticker": "BTC", "date": "2026-01-10", "quantity": 0.01, "unitPrice": 500000},
+    ).status_code == 200
+
+    # Invalid dividend ticker rejected
+    assert client.post(
+        "/api/portfolio/dividends",
+        json={"assetClass": "acao", "ticker": "../etc", "payDate": "2026-01-10", "netValue": 10},
+    ).status_code == 400
+
+
+def test_zip_bomb_xlsm_xxe_and_secret_entropy(isolated_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import zipfile
+    import defusedxml.ElementTree as DET
+    from backend.ai_engine import validate_ollama_url, validate_webhook_url
+    from backend.storage import get_app_secret, scrub_secrets
+
+    # .xlsm rejected
+    with pytest.raises(ValueError, match="macros"):
+        parse_b3_file(b"PK\x03\x04", "macro.xlsm")
+
+    # Synthetic zip bomb (> 40 MB decompressed) rejected before openpyxl parses it
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("xl/worksheets/sheet1.xml", b"A" * (21 * 1024 * 1024))
+    with pytest.raises(ValueError):
+        parse_b3_file(buf.getvalue(), "bomb.xlsx")
+
+    # XML Billion Laughs blocked by defusedxml
+    xxe_payload = (
+        '<?xml version="1.0"?>'
+        '<!DOCTYPE lolz [<!ENTITY lol "lol"><!ENTITY lol2 "&lol;&lol;">]>'
+        '<rss>&lol2;</rss>'
+    )
+    with pytest.raises(Exception):
+        DET.fromstring(xxe_payload)
+
+    # Weak / placeholder APP_SECRET_KEY rejected
+    monkeypatch.setenv("APP_SECRET_KEY", "short-key")
+    with pytest.raises(RuntimeError, match="APP_SECRET_KEY"):
+        get_app_secret(isolated_env)
+    monkeypatch.setenv("APP_SECRET_KEY", "troque-por-uma-chave-aleatoria-longa-e-secreta")
+    with pytest.raises(RuntimeError, match="APP_SECRET_KEY"):
+        get_app_secret(isolated_env)
+    monkeypatch.setenv("APP_SECRET_KEY", "test-secret-key-with-sufficient-entropy-123456")
+
+    # SSRF guards on Ollama & Webhook URLs
+    with pytest.raises(ValueError):
+        validate_ollama_url("http://169.254.169.254/latest/meta-data")
+    with pytest.raises(ValueError):
+        validate_webhook_url("http://example.com/hook")
+    with pytest.raises(ValueError):
+        validate_webhook_url("https://127.0.0.1/hook")
+    with pytest.raises(ValueError):
+        validate_webhook_url("https://169.254.169.254/latest/meta-data")
+
+    # Secret scrubbing
+    raw = "Error with key AIzaSyAbCdEfGhIjKlMnOpQrStUv and db postgresql://user:pass@neon.tech/db"
+    scrubbed = scrub_secrets(raw)
+    assert "AIzaSyAbCdEfGhIjKlMnOpQrStUv" not in scrubbed
+    assert "postgresql://user:pass" not in scrubbed
+
+
+def test_crypto_v1_backward_compatibility_and_like_escape(isolated_env: Path) -> None:
+    import base64
+    import json
+    from cryptography.fernet import Fernet
+    from backend.database import MarketCache, UserConfig, delete_expired_db_caches, write_db_market_cache
+
+    user, _ = auth.register_user(isolated_env, "Legacy Crypto", "legacy@example.com", "StrongPassword123")
+    uid = user["id"]
+
+    # Inject legacy v1 SHA-256 encrypted portfolio row (no "v2:" prefix)
+    v1_salt = b"0123456789abcdef"
+    v1_key = auth._derive_server_user_key_v1(isolated_env, uid, v1_salt, purpose="vault")
+    legacy_pf = {"transactions": [{"id": "old-1", "date": "2026-01-01", "operation": "compra", "assetClass": "acao", "ticker": "BBSE3", "quantity": 5, "unitPrice": 35.0}], "dividends": [], "targets": {"byClass": {}}}
+    legacy_tok = Fernet(v1_key).encrypt(json.dumps(legacy_pf).encode("utf-8")).decode("utf-8")
+
+    # Inject legacy v1 SHA-256 encrypted API key (static salt b"apikey", no apiKeyEncVer)
+    v1_cfg_key = auth._derive_server_user_key_v1(isolated_env, uid, b"apikey", purpose="config")
+    legacy_cfg = {"aiProvider": "gemini", "apiKeyEnc": Fernet(v1_cfg_key).encrypt(b"AIzaSyLEGACY_KEY_9999").decode("utf-8")}
+
+    with get_session(isolated_env) as session:
+        pf_row = session.get(UserPortfolio, uid)
+        assert pf_row is not None
+        pf_row.vault_salt = base64.b64encode(v1_salt).decode("ascii")
+        pf_row.encrypted_payload = legacy_tok
+        cfg_row = session.get(UserConfig, uid)
+        assert cfg_row is not None
+        cfg_row.config_json = json.dumps(legacy_cfg)
+        session.commit()
+
+    # Reads succeed transparently!
+    loaded_pf = auth.read_user_portfolio(isolated_env, uid)
+    assert loaded_pf["transactions"][0]["ticker"] == "BBSE3"
+    loaded_cfg = auth.read_user_config(isolated_env, uid)
+    assert loaded_cfg["apiKey"] == "AIzaSyLEGACY_KEY_9999"
+
+    # Next write transparently upgrades both to HKDF v2
+    auth.write_user_portfolio(isolated_env, uid, loaded_pf)
+    auth.write_user_config(isolated_env, uid, loaded_cfg)
+    with get_session(isolated_env) as session:
+        pf_row = session.get(UserPortfolio, uid)
+        assert pf_row is not None and pf_row.encrypted_payload.startswith("v2:")
+        cfg_row = session.get(UserConfig, uid)
+        assert cfg_row is not None
+        stored_cfg = json.loads(cfg_row.config_json)
+        assert stored_cfg["apiKeyEncVer"] == 2 and stored_cfg["apiKeySalt"]
+
+    # SQL LIKE wildcard escaping: '_' in prefix must NOT match 'X'
+    write_db_market_cache(isolated_env, "ai_cache:stale", {"a": 1})
+    write_db_market_cache(isolated_env, "aiXcache:stale", {"b": 2})
+    old_ts = datetime.now(timezone.utc) - __import__("datetime").timedelta(hours=48)
+    with get_session(isolated_env) as session:
+        for k in ("ai_cache:stale", "aiXcache:stale"):
+            row = session.get(MarketCache, k)
+            assert row is not None
+            row.updated_at = old_ts
+        session.commit()
+    deleted = delete_expired_db_caches(isolated_env, "ai_cache:", max_age_hours=24.0)
+    assert deleted == 1
+    with get_session(isolated_env) as session:
+        assert session.get(MarketCache, "ai_cache:stale") is None
+        assert session.get(MarketCache, "aiXcache:stale") is not None

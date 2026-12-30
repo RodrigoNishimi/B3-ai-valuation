@@ -19,7 +19,7 @@ def main() -> None:
     url = f"http://localhost:{args.port}/"
     write_server_log(ROOT_DIR, f"Servidor Python (FastAPI) iniciado em {url}")
     print(f"ValuationIA (Python/FastAPI) rodando em {url} (Pressione Ctrl+C para encerrar)")
-    uvicorn.run("backend.app:app", host=args.host, port=args.port, log_level="warning")
+    uvicorn.run("backend.app:app", host=args.host, port=args.port, log_level="warning", server_header=False)
 
 
 if __name__ == "__main__":

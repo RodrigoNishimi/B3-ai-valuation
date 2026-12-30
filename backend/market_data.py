@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -24,12 +25,67 @@ DEFAULT_HEADERS = {
 }
 
 
+def _is_private_or_local_host(hostname: str) -> bool:
+    h = str(hostname or "").strip().lower().rstrip(".")
+    if not h or h == "localhost" or h.endswith((".local", ".internal", ".localhost")):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        return bool(
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+            or ip.is_unspecified
+        )
+    except ValueError:
+        return False
+
+
+async def _ssrf_guard_request(request: httpx.Request) -> None:
+    if request.url.scheme.lower() != "https":
+        raise httpx.UnsupportedProtocol("Destino HTTP bloqueado pela política de segurança.")
+    if _is_private_or_local_host(request.url.host or ""):
+        raise httpx.UnsupportedProtocol("Destino interno/local bloqueado pela política de segurança.")
+
+
 def create_async_client(timeout: float = 15.0) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         headers=DEFAULT_HEADERS,
         timeout=httpx.Timeout(timeout),
         follow_redirects=True,
+        max_redirects=5,
+        event_hooks={"request": [_ssrf_guard_request]},
     )
+
+
+async def fetch_bytes_limited(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    max_bytes: int,
+    headers: dict[str, str] | None = None,
+    params: dict[str, Any] | None = None,
+    timeout: float | None = None,
+) -> tuple[int, bytes]:
+    kwargs: dict[str, Any] = {}
+    if headers is not None:
+        kwargs["headers"] = headers
+    if params is not None:
+        kwargs["params"] = params
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    buf = bytearray()
+    async with client.stream("GET", url, **kwargs) as resp:
+        status = int(resp.status_code)
+        if status >= 400:
+            return status, b""
+        async for chunk in resp.aiter_bytes(65536):
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                raise ValueError(f"Resposta externa excedeu o limite de {max_bytes} bytes.")
+        return status, bytes(buf)
 
 
 def _now_iso_local() -> str:

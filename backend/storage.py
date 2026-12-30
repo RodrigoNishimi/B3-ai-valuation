@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import secrets
 import sys
 import tempfile
@@ -13,6 +14,32 @@ from typing import Any
 from backend.time_utils import now_brt
 
 _logger = logging.getLogger("b3.server")
+
+_KNOWN_PLACEHOLDER_SECRETS = {
+    "troque-por-uma-chave-aleatoria-longa-e-secreta",
+    "changeme",
+    "secret",
+    "password",
+    "test",
+}
+_SECRET_SCRUB_PATTERNS = (
+    re.compile(r"AIza[A-Za-z0-9_-]{10,}"),
+    re.compile(r"sk-[A-Za-z0-9_-]{10,}"),
+    re.compile(r"gsk_[A-Za-z0-9_-]{10,}"),
+    re.compile(r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(r"postgres(?:ql)?://[^\s\"'<>]+"),
+)
+
+
+def scrub_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
+    out = str(text or "")
+    for sec in extra_secrets:
+        s = str(sec or "").strip()
+        if len(s) >= 6:
+            out = out.replace(s, "[REDACTED]")
+    for pat in _SECRET_SCRUB_PATTERNS:
+        out = pat.sub("[REDACTED]", out)
+    return out
 
 
 def ensure_directory(path: str | Path) -> Path:
@@ -32,12 +59,19 @@ def _atomic_write_text(path: Path, text: str) -> Path:
 def _atomic_write_bytes(path: Path, data: bytes, chmod_posix: int | None = None) -> Path:
     ensure_directory(path.parent)
     tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
-    tmp_path.write_bytes(data)
     if chmod_posix is not None and sys.platform != "win32":
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, chmod_posix)
         try:
-            os.chmod(tmp_path, chmod_posix)
-        except OSError:
-            pass
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    else:
+        tmp_path.write_bytes(data)
     os.replace(tmp_path, path)
     return path
 
@@ -96,7 +130,7 @@ def mask_api_key(api_key: str) -> str:
     k = str(api_key or "").strip()
     if not k:
         return ""
-    if len(k) > 8:
+    if len(k) >= 12:
         return f"{k[:4]}...{k[-4:]}"
     return "****"
 
@@ -117,8 +151,8 @@ def _protect_secret_bytes(raw: bytes) -> bytes:
         from backend.vault import _dpapi_protect
 
         return _dpapi_protect(raw)
-    except Exception:
-        return raw
+    except Exception as exc:
+        raise RuntimeError(f"Falha ao proteger app_secret.key via DPAPI: {exc}") from exc
 
 
 def _unprotect_secret_bytes(protected: bytes) -> bytes:
@@ -135,7 +169,16 @@ def _unprotect_secret_bytes(protected: bytes) -> bytes:
 def get_app_secret(root_dir: str | Path) -> bytes:
     env_secret = os.getenv("APP_SECRET_KEY", "").strip()
     if env_secret:
-        return env_secret.encode("utf-8")
+        secret_bytes = env_secret.encode("utf-8")
+        if env_secret.lower() in _KNOWN_PLACEHOLDER_SECRETS or len(secret_bytes) < 16:
+            raise RuntimeError(
+                "APP_SECRET_KEY deve ter pelo menos 16 bytes e não pode usar valor de exemplo."
+            )
+        if len(secret_bytes) < 32:
+            _logger.warning(
+                "APP_SECRET_KEY possui menos de 32 bytes; recomenda-se rotacionar para >= 32 bytes aleatórios."
+            )
+        return secret_bytes
 
     db_url = os.getenv("DATABASE_URL", "").strip().lower()
     if os.getenv("VERCEL") == "1" or db_url.startswith(("postgres://", "postgresql://")):
@@ -157,8 +200,9 @@ def get_app_secret(root_dir: str | Path) -> bytes:
 
 def write_server_log(root_dir: str | Path, message: str) -> None:
     stamp = now_brt().strftime("%Y-%m-%d %H:%M:%S")
+    safe_msg = scrub_secrets(message)
     if os.getenv("VERCEL") == "1":
-        _logger.info("[%s] %s", stamp, message)
+        _logger.info("[%s] %s", stamp, safe_msg)
         return
     try:
         data_dir = ensure_directory(Path(root_dir) / "data")
@@ -171,6 +215,6 @@ def write_server_log(root_dir: str | Path, message: str) -> None:
                 raw = raw[nl + 1 :]
             _atomic_write_bytes(log_path, raw)
         with log_path.open("a", encoding="utf-8") as fh:
-            fh.write(f"[{stamp}] {message}\n")
+            fh.write(f"[{stamp}] {safe_msg}\n")
     except Exception:
         pass

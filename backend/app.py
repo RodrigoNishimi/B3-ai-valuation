@@ -2,30 +2,37 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json as _json
 import math
 import mimetypes
 import os
+import re
 import time
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from urllib.parse import parse_qsl, unquote, urlencode
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 
 from backend.ai_engine import (
+    _SAFE_GENERIC_MODEL_RE,
     get_ai_quota_status,
     invoke_ai_analysis,
     reset_ai_quota,
     run_llm_with_quota,
     test_ai_connection,
+    validate_ollama_url,
+    validate_webhook_url,
 )
 from backend.auth import (
     OAUTH_STATE_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+    _is_https_request,
     authenticate_user,
     build_google_authorize_url,
     build_public_base_url,
@@ -36,7 +43,6 @@ from backend.auth import (
     exchange_google_code_for_userinfo,
     get_current_user_from_request,
     get_google_oauth_config,
-    get_user_count,
     get_user_vault_status,
     has_legacy_local_vault,
     lock_user_vault,
@@ -45,6 +51,7 @@ from backend.auth import (
     read_user_portfolio,
     read_user_state,
     register_user,
+    revoke_user_sessions,
     set_oauth_state_cookie,
     set_session_cookie,
     set_user_vault_password,
@@ -58,10 +65,14 @@ from backend.auth import (
 )
 from backend.b3_importer import parse_b3_file
 from backend.database import (
+    check_rate_limit,
+    consume_rate_limit,
     get_storage_backend_label,
     is_db_cache_enabled,
     read_db_market_cache,
     read_tiered_cache,
+    record_rate_limit_hit,
+    reset_rate_limit,
     write_db_market_cache,
 )
 from backend.market_data import (
@@ -92,10 +103,11 @@ from backend.storage import (
     mask_api_key,
     read_json_file,
     resolve_runtime_root,
+    scrub_secrets,
     write_json_file,
     write_server_log,
 )
-from backend.time_utils import fmt_brt_datetime, sanitize_ticker, today_brt_iso
+from backend.time_utils import fmt_brt_datetime, sanitize_portfolio_ticker, sanitize_ticker, today_brt_iso
 from backend.valuation import build_ranking_csv_bytes, parse_pt_number
 from backend.vault import VaultDecryptionError, VaultLockedError
 
@@ -104,12 +116,94 @@ PUBLIC_DIR = ROOT_DIR / "public"
 DATA_DIR = ROOT_DIR / "data"
 CACHE_PATH = DATA_DIR / "stocks_cache.json"
 MAX_B3_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_B3_MULTIPART_BODY_BYTES = 10 * 1024 * 1024 + 256 * 1024
+MAX_JSON_BODY_BYTES = 256 * 1024  # 256 KB
 MAX_USER_STATE_BYTES = 256 * 1024  # 256 KB
+MAX_PORTFOLIO_TXS = 5_000
+MAX_PORTFOLIO_DIVS = 5_000
 _ALLOWED_USER_STATE_KEYS = {"favorites", "portfolio", "projections", "presets"}
+_ALLOWED_ASSET_CLASSES = {"acao", "fii", "etf", "bdr", "renda_fixa", "cripto"}
+_ALLOWED_OPERATIONS = {"compra", "venda", "bonificacao", "desdobramento", "grupamento"}
+_ALLOWED_THINKING_LEVELS = {"AUTO", "MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"}
+_SAFE_VPATH_RE = re.compile(r"^[a-zA-Z0-9_./-]{0,200}$")
+_SAFE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SAFE_KEY_CHARS_RE = re.compile(r"[^a-zA-Z0-9._-]")
+_MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_IS_PROD = os.getenv("VERCEL") == "1" or os.getenv("DISABLE_DOCS") == "1"
 
-app = FastAPI(title="B3 AI Valuation API", version="3.0.0")
+_HTML_CSP_BASE = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "style-src-elem 'self'; "
+    "style-src-attr 'unsafe-inline'; "
+    "img-src 'self' https://icons.brapi.dev https://*.brapi.dev https://*.googleusercontent.com; "
+    "font-src 'self'; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'; "
+    "frame-src 'none'"
+)
+_API_CSP = "default-src 'none'; frame-ancestors 'none'"
+
+_raw_allowed_origins = os.getenv("ALLOWED_ORIGINS", "").strip()
+_CONFIGURED_ALLOWED_ORIGINS: list[str] = []
+if _raw_allowed_origins:
+    for _orig in _raw_allowed_origins.split(","):
+        _clean = _orig.strip().rstrip("/")
+        if not _clean or _clean == "*":
+            continue
+        _p = urlparse(_clean)
+        if _p.scheme in ("http", "https") and _p.netloc:
+            _CONFIGURED_ALLOWED_ORIGINS.append(f"{_p.scheme}://{_p.netloc}".lower())
+
+app = FastAPI(
+    title="B3 AI Valuation API",
+    version="3.0.0",
+    docs_url=None if _IS_PROD else "/docs",
+    redoc_url=None if _IS_PROD else "/redoc",
+    openapi_url=None if _IS_PROD else "/openapi.json",
+)
 
 _VERCEL_ENTRY_PATHS = {"/api/index.py", "/api/index", "/index.py", "/index", "/"}
+
+
+def _is_safe_rewritten_path(raw: str) -> bool:
+    if not raw or not _SAFE_VPATH_RE.fullmatch(raw):
+        return False
+    if "\\" in raw or "//" in raw or "\x00" in raw:
+        return False
+    if any(seg == ".." for seg in raw.split("/")):
+        return False
+    return True
+
+
+def _get_client_ip(request: Request) -> str:
+    if os.getenv("VERCEL") == "1":
+        vff = str(request.headers.get("x-vercel-forwarded-for") or "").strip()
+        if vff:
+            return vff.split(",")[0].strip()[:64]
+        xff = str(request.headers.get("x-forwarded-for") or "").strip()
+        if xff:
+            return xff.split(",")[-1].strip()[:64]
+    elif os.getenv("TRUST_PROXY_HEADERS") == "1":
+        xff = str(request.headers.get("x-forwarded-for") or "").strip()
+        if xff:
+            return xff.split(",")[0].strip()[:64]
+    if request.client and request.client.host:
+        return str(request.client.host)[:64]
+    return "unknown"
+
+
+def _rate_limit_response(message: str, retry_after: int) -> JSONResponse:
+    sec = max(1, int(retry_after))
+    return JSONResponse(
+        status_code=429,
+        headers={"Retry-After": str(sec)},
+        content={"ok": False, "error": message, "retryAfterSeconds": sec},
+    )
 
 
 class VercelPathMiddleware:
@@ -122,21 +216,34 @@ class VercelPathMiddleware:
         if scope.get("type") == "http":
             raw_qs = scope.get("query_string") or b""
             qs_pairs = parse_qsl(raw_qs.decode("latin-1"), keep_blank_values=True)
-            vpath = None
+            vpath_vals: list[str] = []
             filtered_pairs = []
             for k, v in qs_pairs:
                 if k == "__vpath":
-                    vpath = v
+                    vpath_vals.append(v)
                 else:
                     filtered_pairs.append((k, v))
 
+            if len(vpath_vals) > 1:
+                resp = JSONResponse(status_code=400, content={"error": "Parâmetro de rota duplicado."})
+                await resp(scope, receive, send)
+                return
+
+            vpath = vpath_vals[0] if vpath_vals else None
             cur_path = scope.get("path") or ""
             new_path = None
-            if cur_path in _VERCEL_ENTRY_PATHS:
+            is_vercel = os.getenv("VERCEL") == "1"
+            allow_rewrite = cur_path in _VERCEL_ENTRY_PATHS and (is_vercel or cur_path != "/")
+
+            if allow_rewrite:
                 if vpath is not None:
-                    cleaned = unquote(vpath).lstrip("/")
+                    cleaned = vpath.lstrip("/")
+                    if cleaned and not _is_safe_rewritten_path(cleaned):
+                        resp = JSONResponse(status_code=400, content={"error": "Caminho de API inválido."})
+                        await resp(scope, receive, send)
+                        return
                     new_path = f"/api/{cleaned}" if cleaned else "/api"
-                elif os.getenv("VERCEL") == "1" or cur_path != "/":
+                elif is_vercel:
                     headers = {
                         (hk.decode("latin-1").lower() if isinstance(hk, (bytes, bytearray)) else str(hk).lower()): (
                             hv.decode("latin-1") if isinstance(hv, (bytes, bytearray)) else str(hv)
@@ -144,9 +251,13 @@ class VercelPathMiddleware:
                         for hk, hv in (scope.get("headers") or [])
                     }
                     for hdr_name in ("x-vercel-original-path", "x-invoke-path"):
-                        cand = headers.get(hdr_name, "").strip()
+                        cand = headers.get(hdr_name, "").strip().split("?", 1)[0]
                         if cand.startswith("/api/") and not cand.startswith("/api/index"):
-                            new_path = cand.split("?", 1)[0]
+                            if not _is_safe_rewritten_path(cand):
+                                resp = JSONResponse(status_code=400, content={"error": "Caminho de API inválido."})
+                                await resp(scope, receive, send)
+                                return
+                            new_path = cand
                             break
 
             if new_path is not None or vpath is not None:
@@ -159,24 +270,135 @@ class VercelPathMiddleware:
         await self.asgi_app(scope, receive, send)
 
 
-app.add_middleware(VercelPathMiddleware)
+class BodySizeLimitMiddleware:
+    """Enforce request body size limits before JSON/multipart parsing."""
 
-_allowed_origins_env = os.getenv("ALLOWED_ORIGINS", "").strip()
-if _allowed_origins_env:
-    _origins = [o.strip() for o in _allowed_origins_env.split(",") if o.strip()]
+    def __init__(self, asgi_app):
+        self.asgi_app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or scope.get("method") not in _MUTATING_METHODS:
+            await self.asgi_app(scope, receive, send)
+            return
+
+        path = scope.get("path") or ""
+        max_bytes = MAX_B3_MULTIPART_BODY_BYTES if path == "/api/portfolio/import-b3" else MAX_JSON_BODY_BYTES
+        headers = {
+            (hk.decode("latin-1").lower() if isinstance(hk, (bytes, bytearray)) else str(hk).lower()): (
+                hv.decode("latin-1") if isinstance(hv, (bytes, bytearray)) else str(hv)
+            )
+            for hk, hv in (scope.get("headers") or [])
+        }
+        cl_raw = headers.get("content-length")
+        if cl_raw is not None:
+            try:
+                if int(cl_raw) > max_bytes:
+                    resp = JSONResponse(status_code=413, content={"error": "Corpo da requisição excede o limite permitido."})
+                    await resp(scope, receive, send)
+                    return
+            except ValueError:
+                resp = JSONResponse(status_code=400, content={"error": "Cabeçalho Content-Length inválido."})
+                await resp(scope, receive, send)
+                return
+
+        total_seen = 0
+        chunks: list[bytes] = []
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body_part = message.get("body") or b""
+            total_seen += len(body_part)
+            if total_seen > max_bytes:
+                resp = JSONResponse(status_code=413, content={"error": "Corpo da requisição excede o limite permitido."})
+                await resp(scope, receive, send)
+                return
+            chunks.append(body_part)
+            if not message.get("more_body", False):
+                break
+
+        buffered = b"".join(chunks)
+        sent = False
+
+        async def _replay():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": buffered, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        await self.asgi_app(scope, _replay, send)
+
+
+class CsrfProtectionMiddleware:
+    """Defense-in-depth CSRF verification for state-changing /api/* requests."""
+
+    def __init__(self, asgi_app):
+        self.asgi_app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.asgi_app(scope, receive, send)
+            return
+
+        method = str(scope.get("method") or "").upper()
+        path = str(scope.get("path") or "")
+        if method not in _MUTATING_METHODS or not path.startswith("/api/"):
+            await self.asgi_app(scope, receive, send)
+            return
+
+        request = Request(scope, receive=receive)
+        sec_fetch_site = str(request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+            resp = JSONResponse(status_code=403, content={"error": "Requisição bloqueada por proteção CSRF (Sec-Fetch-Site)."})
+            await resp(scope, receive, send)
+            return
+
+        trusted_origins: set[str] = set(_CONFIGURED_ALLOWED_ORIGINS)
+        req_host = str(request.headers.get("host") or "").strip()
+        if req_host:
+            req_scheme = "https" if _is_https_request(request) else str(request.url.scheme or "http").lower()
+            trusted_origins.add(f"{req_scheme}://{req_host}".lower())
+        base_url = build_public_base_url(request).rstrip("/").lower()
+        if base_url:
+            trusted_origins.add(base_url)
+
+        origin = str(request.headers.get("origin") or "").strip().rstrip("/").lower()
+        referer = str(request.headers.get("referer") or "").strip()
+        xrw = str(request.headers.get("x-requested-with") or "").strip()
+
+        if origin:
+            if origin == "null" or origin not in trusted_origins:
+                resp = JSONResponse(status_code=403, content={"error": "Origem não autorizada (proteção CSRF)."})
+                await resp(scope, receive, send)
+                return
+        elif referer:
+            rp = urlparse(referer)
+            ref_origin = f"{rp.scheme}://{rp.netloc}".lower() if rp.scheme and rp.netloc else ""
+            if not ref_origin or ref_origin not in trusted_origins:
+                resp = JSONResponse(status_code=403, content={"error": "Referência não autorizada (proteção CSRF)."})
+                await resp(scope, receive, send)
+                return
+        elif os.getenv("VERCEL") == "1" and request.cookies.get(SESSION_COOKIE_NAME):
+            if not sec_fetch_site and not xrw:
+                resp = JSONResponse(status_code=403, content={"error": "Cabeçalho de origem obrigatório em produção."})
+                await resp(scope, receive, send)
+                return
+
+        await self.asgi_app(scope, receive, send)
+
+
+# Middleware registration order is LIFO (last added = outermost):
+# Request -> VercelPathMiddleware -> no_store_headers -> [CORSMiddleware] -> CsrfProtectionMiddleware -> BodySizeLimitMiddleware -> Router
+app.add_middleware(BodySizeLimitMiddleware)
+app.add_middleware(CsrfProtectionMiddleware)
+if _CONFIGURED_ALLOWED_ORIGINS:
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=_origins,
+        allow_origins=_CONFIGURED_ALLOWED_ORIGINS,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type"],
-    )
-else:
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type", "X-Requested-With"],
     )
 
 
@@ -207,14 +429,26 @@ def _get_sync_lock() -> asyncio.Lock:
     return lock
 
 
-async def _read_json_body(request: Request) -> dict[str, Any]:
+async def _read_json_body(request: Request, *, allow_empty: bool = False) -> dict[str, Any]:
+    ct = str(request.headers.get("content-type") or "").strip().lower()
+    raw = await request.body()
+    if not raw.strip():
+        if allow_empty:
+            return {}
+        raise HTTPException(status_code=400, detail="Corpo JSON obrigatório.")
+    if ct and not ct.startswith("application/json"):
+        raise HTTPException(status_code=415, detail="Content-Type deve ser application/json.")
     try:
-        body = await request.json()
+        body = _json.loads(raw.decode("utf-8"))
     except Exception:
         raise HTTPException(status_code=400, detail="Corpo JSON inválido.")
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="Corpo JSON deve ser um objeto.")
     return body
+
+
+def _safe_meta_filename(key: str) -> str:
+    return _SAFE_KEY_CHARS_RE.sub("_", str(key or "sync_meta"))[:120] or "sync_meta"
 
 
 def _decryption_error_response() -> JSONResponse:
@@ -242,7 +476,7 @@ def _get_sync_cooldown_remaining(
     now = time.time()
     mem_key = (str(rt), key)
     last_ts = float(_MANUAL_SYNC_LAST_TS.get(mem_key) or 0.0)
-    meta_path = rt / "data" / f"{key}.json"
+    meta_path = rt / "data" / f"{_safe_meta_filename(key)}.json"
     if is_db_cache_enabled():
         db_meta = read_db_market_cache(
             rt,
@@ -271,7 +505,7 @@ def _record_sync_timestamp(rt: Path, key: str, ts: float | None = None) -> None:
     payload = {"lastSyncTs": now}
     try:
         ensure_directory(rt / "data")
-        write_json_file(rt / "data" / f"{key}.json", payload)
+        write_json_file(rt / "data" / f"{_safe_meta_filename(key)}.json", payload)
     except Exception:
         pass
     if is_db_cache_enabled():
@@ -343,22 +577,44 @@ def _public_config_payload(cfg: dict[str, Any], quota: dict[str, Any]) -> dict[s
     }
 
 
+@app.exception_handler(VaultLockedError)
+async def _vault_locked_handler(_request: Request, _exc: VaultLockedError) -> JSONResponse:
+    return _locked_response()
+
+
+@app.exception_handler(VaultDecryptionError)
+async def _vault_decryption_handler(_request: Request, _exc: VaultDecryptionError) -> JSONResponse:
+    return _decryption_error_response()
+
+
 @app.middleware("http")
 async def no_store_headers(request: Request, call_next):
     try:
         response = await call_next(request)
     except Exception as exc:
-        write_server_log(_runtime_root(), f"HTTP 500 ({request.url.path}): {exc}")
+        write_server_log(_runtime_root(), f"HTTP 500 ({request.url.path}): {type(exc).__name__}: {scrub_secrets(str(exc))}")
         response = JSONResponse(status_code=500, content={"error": "Erro interno do servidor."})
+    is_https = _is_https_request(request)
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
+        response.headers.setdefault("Content-Security-Policy", _API_CSP)
+    else:
+        csp = _HTML_CSP_BASE + ("; upgrade-insecure-requests" if is_https else "")
+        response.headers.setdefault("Content-Security-Policy", csp)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-    xf_proto = str(request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-    if xf_proto == "https" or str(request.url.scheme).lower() == "https":
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
+    response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+    response.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
+    if is_https:
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
+
+
+# Register VercelPathMiddleware LAST so it is the OUTERMOST middleware and rewrites /api/index.py?__vpath=...
+# before security headers, CORS, CSRF, and body-size middlewares inspect request.url.path.
+app.add_middleware(VercelPathMiddleware)
 
 
 # ===== Public Health & Market Data Endpoints =====
@@ -366,14 +622,16 @@ async def no_store_headers(request: Request, call_next):
 async def api_health() -> dict[str, Any]:
     cache = _load_stocks_cache(max_age_hours=24.0, allow_stale_fallback=True) or read_json_file(_cache_path())
     selic = cache.get("selic") if isinstance(cache, dict) and cache.get("selic") else 13.75
-    return {
+    payload: dict[str, Any] = {
         "ok": True,
         "backend": "python-fastapi",
         "selic": selic,
         "cachedCount": int(cache.get("count") or 0) if isinstance(cache, dict) else 0,
         "updatedAt": cache.get("updatedAt") if isinstance(cache, dict) else None,
-        "storageBackend": get_storage_backend_label(_runtime_root()),
     }
+    if os.getenv("VERCEL") != "1":
+        payload["storageBackend"] = get_storage_backend_label(_runtime_root())
+    return payload
 
 
 @app.get("/api/stocks")
@@ -389,7 +647,8 @@ async def api_stocks() -> dict[str, Any]:
 
 
 @app.post("/api/sync")
-async def api_sync():
+async def api_sync(request: Request):
+    _require_user(request)
     rt = _runtime_root()
     async with _get_sync_lock():
         remaining = _get_sync_cooldown_remaining(rt, "manual_sync_meta")
@@ -419,18 +678,27 @@ async def api_sync():
 @app.get("/api/validate")
 async def api_validate(request: Request, live: str = "0") -> dict[str, Any]:
     rt = _runtime_root()
-    allow_live = live == "1" and get_current_user_from_request(request, rt) is not None
+    user = get_current_user_from_request(request, rt)
+    if os.getenv("VERCEL") == "1" and user is None:
+        raise HTTPException(status_code=401, detail="Faça login para acessar diagnósticos.")
+    allow_live = False
+    if live == "1" and user is not None:
+        vk = f"validate_live:{user['id']}"
+        if _get_sync_cooldown_remaining(rt, vk) == 0:
+            _record_sync_timestamp(rt, vk)
+            allow_live = True
     return await test_market_data_quality(rt, include_live=allow_live)
 
 
 @app.get("/api/stock")
-async def api_stock(ticker: str = "") -> dict[str, Any]:
+async def api_stock(request: Request, ticker: str = "") -> dict[str, Any]:
     if not ticker or not ticker.strip():
         raise HTTPException(status_code=400, detail="Parâmetro 'ticker' obrigatório.")
     try:
         tk = sanitize_ticker(ticker)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    rt = _runtime_root()
     cache = _load_stocks_cache(allow_stale_fallback=True) or read_json_file(_cache_path())
     base = None
     if isinstance(cache, dict):
@@ -438,7 +706,11 @@ async def api_stock(ticker: str = "") -> dict[str, Any]:
             if s.get("ticker") == tk:
                 base = s
                 break
-    deep = await get_stock_deep_dive(_runtime_root(), tk)
+    if base is None:
+        ok, retry = consume_rate_limit(rt, "unknown_ticker", _get_client_ip(request), limit=10, window_seconds=300)
+        if not ok:
+            return _rate_limit_response("Muitas consultas para tickers desconhecidos. Tente novamente em alguns minutos.", retry)  # type: ignore[return-value]
+    deep = await get_stock_deep_dive(rt, tk)
     return {"ticker": tk, "base": base, "deepDive": deep}
 
 
@@ -453,12 +725,26 @@ async def api_intel(request: Request, ticker: str = "", refresh: str = "0") -> d
     rt = _runtime_root()
     company_name = ""
     cache = _load_stocks_cache(allow_stale_fallback=True) or read_json_file(_cache_path())
+    found_known = False
     if isinstance(cache, dict):
         for s in cache.get("stocks") or []:
-            if s.get("ticker") == tk and s.get("companyName"):
-                company_name = str(s["companyName"])
+            if s.get("ticker") == tk:
+                found_known = True
+                if s.get("companyName"):
+                    company_name = str(s["companyName"])
                 break
-    allow_refresh = refresh == "1" and get_current_user_from_request(request, rt) is not None
+    if not found_known:
+        ok, retry = consume_rate_limit(rt, "unknown_ticker", _get_client_ip(request), limit=10, window_seconds=300)
+        if not ok:
+            return _rate_limit_response("Muitas consultas para tickers desconhecidos. Tente novamente em alguns minutos.", retry)  # type: ignore[return-value]
+    allow_refresh = False
+    if refresh == "1":
+        user = get_current_user_from_request(request, rt)
+        if user is not None:
+            ik = f"intel_refresh:{user['id']}"
+            if _get_sync_cooldown_remaining(rt, ik) == 0:
+                _record_sync_timestamp(rt, ik)
+                allow_refresh = True
     return await get_stock_public_intel(
         root_dir=rt,
         ticker=tk,
@@ -488,14 +774,15 @@ async def api_export_csv() -> Response:
 async def api_auth_me(request: Request) -> dict[str, Any]:
     rt = _runtime_root()
     user = get_current_user_from_request(request, rt)
-    return {
+    payload: dict[str, Any] = {
         "authenticated": user is not None,
         "user": user,
         "hasLegacyLocalVault": has_legacy_local_vault(rt, legacy_root_dir=rt),
-        "userCount": get_user_count(rt),
-        "storageBackend": get_storage_backend_label(rt),
         "googleAuthEnabled": get_google_oauth_config()["enabled"],
     }
+    if user is not None:
+        payload["storageBackend"] = get_storage_backend_label(rt)
+    return payload
 
 
 @app.get("/api/auth/google/start")
@@ -522,19 +809,19 @@ async def api_auth_google_callback(
     rt = _runtime_root()
     if error:
         resp = RedirectResponse(url="/?auth_error=google_cancelled", status_code=302)
-        clear_oauth_state_cookie(resp)
+        clear_oauth_state_cookie(resp, request)
         return resp
 
     cookie_state = request.cookies.get(OAUTH_STATE_COOKIE_NAME) or ""
     if not state or not cookie_state or not hmac.compare_digest(cookie_state, state):
         resp = RedirectResponse(url="/?auth_error=google_state", status_code=302)
-        clear_oauth_state_cookie(resp)
+        clear_oauth_state_cookie(resp, request)
         return resp
 
     state_payload = verify_oauth_state(rt, state)
     if state_payload is None or not code:
         resp = RedirectResponse(url="/?auth_error=google_state", status_code=302)
-        clear_oauth_state_cookie(resp)
+        clear_oauth_state_cookie(resp, request)
         return resp
 
     try:
@@ -550,9 +837,9 @@ async def api_auth_google_callback(
             legacy_root_dir=rt,
         )
     except Exception as exc:
-        write_server_log(rt, f"Google OAuth callback error: {exc}")
+        write_server_log(rt, f"Google OAuth callback error: {type(exc).__name__}: {exc}")
         resp = RedirectResponse(url="/?auth_error=google_failed", status_code=302)
-        clear_oauth_state_cookie(resp)
+        clear_oauth_state_cookie(resp, request)
         return resp
 
     target = "/?auth=google_ok&legacy_imported=1" if meta.get("legacyImported") else "/?auth=google_ok"
@@ -565,16 +852,19 @@ async def api_auth_google_callback(
 @app.post("/api/auth/register")
 async def api_auth_register(request: Request) -> JSONResponse:
     rt = _runtime_root()
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse(status_code=400, content={"ok": False, "error": "Corpo JSON inválido."})
+    ip = _get_client_ip(request)
+    allowed_ip, retry_ip = consume_rate_limit(rt, "auth_register_ip", ip, limit=10, window_seconds=3600)
+    if not allowed_ip:
+        return _rate_limit_response("Muitas tentativas de cadastro. Aguarde antes de tentar novamente.", retry_ip)
+
+    body = await _read_json_body(request)
     name = str(body.get("name") or "")
     email = str(body.get("email") or "")
     password = str(body.get("password") or "")
     import_local = bool(body.get("importLocalData"))
     try:
-        user, meta = register_user(
+        user, meta = await asyncio.to_thread(
+            register_user,
             rt,
             name=name,
             email=email,
@@ -603,15 +893,28 @@ async def api_auth_register(request: Request) -> JSONResponse:
 @app.post("/api/auth/login")
 async def api_auth_login(request: Request) -> JSONResponse:
     rt = _runtime_root()
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse(status_code=400, content={"ok": False, "error": "Corpo JSON inválido."})
-    email = str(body.get("email") or "")
+    body = await _read_json_body(request)
+    email = str(body.get("email") or "").strip().lower()
     password = str(body.get("password") or "")
-    user = authenticate_user(rt, email=email, password=password)
+    ip = _get_client_ip(request)
+
+    ok_ip, retry_ip = check_rate_limit(rt, "auth_login_ip", ip, limit=20, window_seconds=900)
+    if not ok_ip:
+        return _rate_limit_response("Muitas tentativas de login a partir deste IP. Aguarde alguns minutos.", retry_ip)
+    if email:
+        ok_email, retry_email = check_rate_limit(rt, "auth_login_email", email, limit=5, window_seconds=900)
+        if not ok_email:
+            return _rate_limit_response("Conta temporariamente bloqueada por tentativas inválidas. Aguarde alguns minutos.", retry_email)
+
+    user = await asyncio.to_thread(authenticate_user, rt, email=email, password=password)
     if user is None:
+        record_rate_limit_hit(rt, "auth_login_ip", ip, window_seconds=900)
+        if email:
+            record_rate_limit_hit(rt, "auth_login_email", email, window_seconds=900)
         return JSONResponse(status_code=401, content={"ok": False, "error": "E-mail ou senha incorretos."})
+
+    if email:
+        reset_rate_limit(rt, "auth_login_email", email)
     resp = JSONResponse(
         content={
             "ok": True,
@@ -628,7 +931,7 @@ async def api_auth_logout(request: Request) -> JSONResponse:
     rt = _runtime_root()
     user = get_current_user_from_request(request, rt)
     if user is not None:
-        lock_user_vault(rt, user["id"])
+        revoke_user_sessions(rt, user["id"])
     resp = JSONResponse(content={"ok": True})
     clear_session_cookie(resp, request)
     return resp
@@ -650,13 +953,19 @@ async def api_auth_profile(request: Request) -> JSONResponse:
 async def api_auth_password(request: Request) -> JSONResponse:
     user = _require_user(request)
     rt = _runtime_root()
+    ok_pw, retry_pw = check_rate_limit(rt, "auth_pw_change", user["id"], limit=5, window_seconds=900)
+    if not ok_pw:
+        return _rate_limit_response("Muitas tentativas de alteração de senha. Aguarde alguns minutos.", retry_pw)
     body = await _read_json_body(request)
     cur_pw = str(body.get("currentPassword") or "")
     new_pw = str(body.get("newPassword") or "")
     try:
-        updated = change_user_password(rt, user["id"], cur_pw, new_pw)
+        updated = await asyncio.to_thread(change_user_password, rt, user["id"], cur_pw, new_pw)
     except ValueError as exc:
+        if "incorreta" in str(exc).lower():
+            record_rate_limit_hit(rt, "auth_pw_change", user["id"], window_seconds=900)
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+    reset_rate_limit(rt, "auth_pw_change", user["id"])
     resp = JSONResponse(content={"ok": True, "user": updated})
     set_session_cookie(resp, request, rt, updated)
     return resp
@@ -677,8 +986,6 @@ async def api_user_state_post(request: Request) -> dict[str, Any]:
     user = _require_user(request)
     body = await _read_json_body(request)
     filtered = {k: body[k] for k in _ALLOWED_USER_STATE_KEYS if k in body}
-    import json as _json
-
     if len(_json.dumps(filtered, ensure_ascii=False).encode("utf-8")) > MAX_USER_STATE_BYTES:
         raise HTTPException(status_code=413, detail="Estado do usuário excede o tamanho máximo permitido (256 KB).")
     write_user_state(_runtime_root(), user["id"], filtered)
@@ -709,31 +1016,45 @@ async def api_config_post(request: Request) -> dict[str, Any]:
             if prov in ("local", "gemini", "groq", "openrouter", "ollama"):
                 current["aiProvider"] = prov
         if "model" in body and body["model"] is not None:
-            current["model"] = str(body["model"]).strip()[:120]
+            mdl = str(body["model"]).strip()[:120]
+            if mdl and not _SAFE_GENERIC_MODEL_RE.fullmatch(mdl):
+                raise ValueError("Nome de modelo inválido.")
+            current["model"] = mdl or "gemini-helium"
         if "thinkingLevel" in body and body["thinkingLevel"] is not None:
-            current["thinkingLevel"] = str(body["thinkingLevel"]).strip().upper()
+            tl = str(body["thinkingLevel"]).strip().upper()
+            if tl not in _ALLOWED_THINKING_LEVELS:
+                raise ValueError("Nível de thinking inválido.")
+            current["thinkingLevel"] = tl
         if "ollamaUrl" in body and body["ollamaUrl"] is not None:
-            current["ollamaUrl"] = str(body["ollamaUrl"]).strip()
+            raw_oll = str(body["ollamaUrl"]).strip()
+            if raw_oll and raw_oll != str(current.get("ollamaUrl") or ""):
+                current["ollamaUrl"] = validate_ollama_url(raw_oll)
         if "autoSyncMinutes" in body and body["autoSyncMinutes"] is not None:
-            current["autoSyncMinutes"] = max(1, int(body["autoSyncMinutes"]))
+            current["autoSyncMinutes"] = min(1440, max(1, int(body["autoSyncMinutes"])))
         if "webhookUrl" in body and body["webhookUrl"] is not None:
-            current["webhookUrl"] = str(body["webhookUrl"]).strip()
+            raw_wh = str(body["webhookUrl"]).strip()
+            current["webhookUrl"] = validate_webhook_url(raw_wh) if raw_wh else ""
         if "allowFallback" in body and body["allowFallback"] is not None:
             current["allowFallback"] = bool(body["allowFallback"])
         if "useWebIntel" in body and body["useWebIntel"] is not None:
             current["useWebIntel"] = bool(body["useWebIntel"])
         if "rpmLimit" in body and body["rpmLimit"] is not None:
-            current["rpmLimit"] = max(1, int(body["rpmLimit"]))
+            current["rpmLimit"] = min(1000, max(1, int(body["rpmLimit"])))
         if "tpmLimit" in body and body["tpmLimit"] is not None:
-            current["tpmLimit"] = max(1000, int(body["tpmLimit"]))
+            current["tpmLimit"] = min(10_000_000, max(1000, int(body["tpmLimit"])))
         if "rpdLimit" in body and body["rpdLimit"] is not None:
-            current["rpdLimit"] = max(1, int(body["rpdLimit"]))
+            current["rpdLimit"] = min(10_000, max(1, int(body["rpdLimit"])))
         if "aiCacheMinutes" in body and body["aiCacheMinutes"] is not None:
-            current["aiCacheMinutes"] = max(1, int(body["aiCacheMinutes"]))
-    except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail="Parâmetros de configuração numéricos inválidos.")
+            current["aiCacheMinutes"] = min(10_080, max(1, int(body["aiCacheMinutes"])))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc) or "Parâmetros de configuração inválidos.")
+    except TypeError:
+        raise HTTPException(status_code=400, detail="Parâmetros de configuração inválidos.")
     if body.get("apiKey") and str(body["apiKey"]).strip():
-        current["apiKey"] = str(body["apiKey"]).strip()
+        raw_key = str(body["apiKey"]).strip()
+        if len(raw_key) > 512:
+            raise HTTPException(status_code=400, detail="Chave de API excede o tamanho máximo (512 caracteres).")
+        current["apiKey"] = raw_key
     elif body.get("clearApiKey") is True:
         current["apiKey"] = ""
     write_user_config(rt, user["id"], current)
@@ -765,40 +1086,55 @@ async def api_ai_analyze(request: Request) -> dict[str, Any]:
     rt = _runtime_root()
     body = await _read_json_body(request)
     user = get_current_user_from_request(request, rt)
-    if user is None:
-        cfg = {**get_default_config(), "aiProvider": "local", "apiKey": ""}
-        return await invoke_ai_analysis(body, cfg, root_dir="", intel_root_dir=rt)
-    cfg = read_user_config(rt, user["id"])
-    res = await invoke_ai_analysis(body, cfg, root_dir=user_quota_root(rt, user["id"]), intel_root_dir=rt)
-    if res.get("llmError"):
-        write_server_log(rt, f"AI aviso ({user['id'][:8]} / {res.get('mode')}): {res['llmError']}")
-    return res
+    try:
+        if user is None:
+            cfg = {**get_default_config(), "aiProvider": "local", "apiKey": ""}
+            return await invoke_ai_analysis(body, cfg, root_dir="", intel_root_dir=rt)
+        cfg = read_user_config(rt, user["id"])
+        res = await invoke_ai_analysis(body, cfg, root_dir=user_quota_root(rt, user["id"]), intel_root_dir=rt)
+        if res.get("llmError"):
+            write_server_log(rt, f"AI aviso ({user['id'][:8]} / {res.get('mode')}): {res['llmError']}")
+        return res
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/api/test-ai")
 async def api_test_ai(request: Request) -> dict[str, Any]:
     user = _require_user(request)
     rt = _runtime_root()
-    try:
-        body = await request.json()
-        if not isinstance(body, dict):
-            body = {}
-    except Exception:
-        body = {}
+    body = await _read_json_body(request, allow_empty=True)
     saved = read_user_config(rt, user["id"])
     try:
+        prov = str(body.get("aiProvider") or saved.get("aiProvider") or "local").strip().lower()
+        if prov not in ("local", "gemini", "groq", "openrouter", "ollama"):
+            raise ValueError("Provedor de IA inválido.")
+        mdl = str(body.get("model") or saved.get("model") or "gemini-helium").strip()[:120]
+        if mdl and not _SAFE_GENERIC_MODEL_RE.fullmatch(mdl):
+            raise ValueError("Nome de modelo inválido.")
+        tl = str(body.get("thinkingLevel") or saved.get("thinkingLevel") or "XHIGH").strip().upper()
+        if tl not in _ALLOWED_THINKING_LEVELS:
+            raise ValueError("Nível de thinking inválido.")
+        oll_url = str(body.get("ollamaUrl") or saved.get("ollamaUrl") or "http://localhost:11434").strip()
+        if prov == "ollama":
+            oll_url = validate_ollama_url(oll_url)
+        raw_api_key = str(body["apiKey"]).strip() if (body.get("apiKey") and str(body["apiKey"]).strip()) else str(saved.get("apiKey") or "")
+        if len(raw_api_key) > 512:
+            raise ValueError("Chave de API excede o tamanho máximo (512 caracteres).")
         merged_cfg = {
-            "aiProvider": str(body.get("aiProvider") or saved.get("aiProvider") or "local"),
-            "model": str(body.get("model") or saved.get("model") or "gemini-helium"),
-            "thinkingLevel": str(body.get("thinkingLevel") or saved.get("thinkingLevel") or "XHIGH").strip().upper(),
-            "apiKey": str(body["apiKey"]).strip() if (body.get("apiKey") and str(body["apiKey"]).strip()) else str(saved.get("apiKey") or ""),
-            "ollamaUrl": str(body.get("ollamaUrl") or saved.get("ollamaUrl") or "http://localhost:11434"),
+            "aiProvider": prov,
+            "model": mdl,
+            "thinkingLevel": tl,
+            "apiKey": raw_api_key,
+            "ollamaUrl": oll_url,
             "allowFallback": bool(body["allowFallback"]) if body.get("allowFallback") is not None else bool(saved.get("allowFallback")),
-            "rpmLimit": max(1, int(body.get("rpmLimit") or saved.get("rpmLimit") or 5)),
-            "tpmLimit": max(1000, int(body.get("tpmLimit") or saved.get("tpmLimit") or 250000)),
-            "rpdLimit": max(1, int(body.get("rpdLimit") or saved.get("rpdLimit") or 20)),
+            "rpmLimit": min(1000, max(1, int(body.get("rpmLimit") or saved.get("rpmLimit") or 5))),
+            "tpmLimit": min(10_000_000, max(1000, int(body.get("tpmLimit") or saved.get("tpmLimit") or 250000))),
+            "rpdLimit": min(10_000, max(1, int(body.get("rpdLimit") or saved.get("rpdLimit") or 20))),
         }
-    except (TypeError, ValueError):
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc) or "Parâmetros de teste de IA inválidos.")
+    except TypeError:
         raise HTTPException(status_code=400, detail="Parâmetros de teste de IA inválidos.")
     return await test_ai_connection(merged_cfg, root_dir=user_quota_root(rt, user["id"]))
 
@@ -814,11 +1150,16 @@ async def api_pf_vault_status(request: Request) -> dict[str, Any]:
 async def api_pf_vault_unlock(request: Request) -> JSONResponse:
     user = _require_user(request)
     rt = _runtime_root()
-    body = await request.json()
+    ok_rl, retry_rl = check_rate_limit(rt, "vault_unlock", user["id"], limit=5, window_seconds=900)
+    if not ok_rl:
+        return _rate_limit_response("Muitas tentativas de desbloqueio do cofre. Aguarde alguns minutos.", retry_rl)
+    body = await _read_json_body(request)
     pw = str(body.get("password") or "")
-    ok = unlock_user_vault(rt, user["id"], pw)
+    ok = await asyncio.to_thread(unlock_user_vault, rt, user["id"], pw)
     if not ok:
+        record_rate_limit_hit(rt, "vault_unlock", user["id"], window_seconds=900)
         return JSONResponse(status_code=401, content={"ok": False, "error": "Senha mestra do cofre incorreta."})
+    reset_rate_limit(rt, "vault_unlock", user["id"])
     return JSONResponse(content={"ok": True, "vaultStatus": get_user_vault_status(rt, user["id"])})
 
 
@@ -834,15 +1175,21 @@ async def api_pf_vault_lock(request: Request) -> dict[str, Any]:
 async def api_pf_vault_password(request: Request) -> JSONResponse:
     user = _require_user(request)
     rt = _runtime_root()
-    body = await request.json()
+    ok_rl, retry_rl = check_rate_limit(rt, "vault_unlock", user["id"], limit=5, window_seconds=900)
+    if not ok_rl:
+        return _rate_limit_response("Muitas tentativas na senha do cofre. Aguarde alguns minutos.", retry_rl)
+    body = await _read_json_body(request)
     cur_pw = str(body.get("currentPassword") or "")
     new_pw = str(body.get("newPassword") or "")
     try:
-        status = set_user_vault_password(rt, user["id"], cur_pw, new_pw)
+        status = await asyncio.to_thread(set_user_vault_password, rt, user["id"], cur_pw, new_pw)
+        reset_rate_limit(rt, "vault_unlock", user["id"])
         return JSONResponse(content={"ok": True, "vaultStatus": status})
     except VaultLockedError:
         return _locked_response()
     except ValueError as exc:
+        if "incorreta" in str(exc).lower():
+            record_rate_limit_hit(rt, "vault_unlock", user["id"], window_seconds=900)
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
@@ -888,8 +1235,9 @@ async def api_pf_tickers(request: Request) -> dict[str, Any]:
 
 
 @app.get("/api/portfolio/asset-lookup")
-async def api_pf_asset_lookup(q: str = "", asset_class: str = "") -> dict[str, Any]:
-    items = await search_assets(_runtime_root(), q, limit=15, asset_class=(asset_class or None))
+async def api_pf_asset_lookup(request: Request, q: str = "", asset_class: str = "") -> dict[str, Any]:
+    _require_user(request)
+    items = await search_assets(_runtime_root(), q[:80], limit=15, asset_class=(asset_class[:20] or None))
     return {"items": items}
 
 
@@ -901,10 +1249,22 @@ async def api_pf_add_tx(request: Request):
         vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
+    if len(vault["transactions"]) >= MAX_PORTFOLIO_TXS:
+        raise HTTPException(status_code=400, detail=f"Limite máximo de {MAX_PORTFOLIO_TXS} lançamentos atingido.")
     body = await _read_json_body(request)
-    ticker = str(body.get("ticker") or "").strip().upper()
-    if not ticker:
-        raise HTTPException(status_code=400, detail="Informe o ticker ou nome do ativo.")
+    asset_class = str(body.get("assetClass") or "acao").strip().lower()
+    if asset_class not in _ALLOWED_ASSET_CLASSES:
+        raise HTTPException(status_code=400, detail="Classe de ativo inválida.")
+    operation = str(body.get("operation") or "compra").strip().lower()
+    if operation not in _ALLOWED_OPERATIONS:
+        raise HTTPException(status_code=400, detail="Operação inválida.")
+    try:
+        ticker = sanitize_portfolio_ticker(body.get("ticker"), asset_class)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    tx_date = str(body.get("date") or today_brt_iso())[:10]
+    if not _SAFE_DATE_RE.fullmatch(tx_date):
+        raise HTTPException(status_code=400, detail="Data inválida (use AAAA-MM-DD).")
     qty = parse_pt_number(body.get("quantity"))
     unit_p = parse_pt_number(body.get("unitPrice"))
     fees_v = parse_pt_number(body.get("fees"))
@@ -917,21 +1277,21 @@ async def api_pf_add_tx(request: Request):
 
     tx: dict[str, Any] = {
         "id": str(uuid.uuid4()),
-        "date": str(body.get("date") or today_brt_iso())[:10],
-        "operation": str(body.get("operation") or "compra").lower(),
-        "assetClass": str(body.get("assetClass") or "acao").lower(),
+        "date": tx_date,
+        "operation": operation,
+        "assetClass": asset_class,
         "ticker": ticker,
-        "name": str(body.get("name") or ticker).strip(),
+        "name": str(body.get("name") or ticker).strip()[:120],
         "quantity": round(qty, 10),
         "unitPrice": round(unit_p, 6),
         "fees": round(fees_v or 0.0, 2),
-        "broker": str(body.get("broker") or "").strip(),
-        "sector": str(body.get("sector") or "").strip(),
-        "notes": str(body.get("notes") or "").strip(),
+        "broker": str(body.get("broker") or "").strip()[:80],
+        "sector": str(body.get("sector") or "").strip()[:80],
+        "notes": str(body.get("notes") or "").strip()[:300],
         "source": "manual",
     }
     if tx["assetClass"] == "renda_fixa":
-        tx["indexer"] = str(body.get("indexer") or "CDI").upper()
+        tx["indexer"] = str(body.get("indexer") or "CDI").upper()[:20]
         tx["rate"] = parse_pt_number(body.get("rate")) if parse_pt_number(body.get("rate")) is not None else 100.0
         tx["maturityDate"] = str(body.get("maturityDate") or "").strip()[:10]
         tx["isTaxExempt"] = bool(body.get("isTaxExempt"))
@@ -939,7 +1299,10 @@ async def api_pf_add_tx(request: Request):
             tx["manualCurrentValue"] = parse_pt_number(body.get("manualCurrentValue"))
 
     vault["transactions"].append(tx)
-    write_user_portfolio(rt, user["id"], vault)
+    try:
+        write_user_portfolio(rt, user["id"], vault)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return {"ok": True, "transaction": tx}
 
 
@@ -960,15 +1323,32 @@ async def api_pf_update_tx(tx_id: str, request: Request):
     if not found:
         raise HTTPException(status_code=404, detail="Lançamento não encontrado.")
 
-    for field in ("date", "operation", "assetClass", "ticker", "name", "broker", "sector", "notes", "indexer", "maturityDate"):
+    target_ac = str(body.get("assetClass") if body.get("assetClass") is not None else found.get("assetClass") or "acao").strip().lower()
+    if target_ac not in _ALLOWED_ASSET_CLASSES:
+        raise HTTPException(status_code=400, detail="Classe de ativo inválida.")
+    if "operation" in body and body["operation"] is not None:
+        target_op = str(body["operation"]).strip().lower()
+        if target_op not in _ALLOWED_OPERATIONS:
+            raise HTTPException(status_code=400, detail="Operação inválida.")
+        found["operation"] = target_op
+    found["assetClass"] = target_ac
+    if "ticker" in body and body["ticker"] is not None:
+        try:
+            found["ticker"] = sanitize_portfolio_ticker(body["ticker"], target_ac)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    if "date" in body and body["date"] is not None:
+        dt_val = str(body["date"]).strip()[:10]
+        if not _SAFE_DATE_RE.fullmatch(dt_val):
+            raise HTTPException(status_code=400, detail="Data inválida (use AAAA-MM-DD).")
+        found["date"] = dt_val
+
+    _field_caps = {"name": 120, "broker": 80, "sector": 80, "notes": 300, "indexer": 20, "maturityDate": 10}
+    for field, cap in _field_caps.items():
         if field in body and body[field] is not None:
-            val = str(body[field]).strip()
-            if field in ("ticker", "indexer"):
+            val = str(body[field]).strip()[:cap]
+            if field == "indexer":
                 val = val.upper()
-            elif field in ("operation", "assetClass"):
-                val = val.lower()
-            elif field in ("date", "maturityDate"):
-                val = val[:10]
             found[field] = val
     for num_field in ("quantity", "unitPrice", "fees", "rate", "manualCurrentValue"):
         if num_field in body:
@@ -990,7 +1370,10 @@ async def api_pf_update_tx(tx_id: str, request: Request):
     if "isTaxExempt" in body:
         found["isTaxExempt"] = bool(body["isTaxExempt"])
 
-    write_user_portfolio(rt, user["id"], vault)
+    try:
+        write_user_portfolio(rt, user["id"], vault)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return {"ok": True, "transaction": found}
 
 
@@ -1018,24 +1401,38 @@ async def api_pf_add_div(request: Request):
         vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
+    if len(vault["dividends"]) >= MAX_PORTFOLIO_DIVS:
+        raise HTTPException(status_code=400, detail=f"Limite máximo de {MAX_PORTFOLIO_DIVS} proventos atingido.")
     body = await _read_json_body(request)
-    ticker = str(body.get("ticker") or "").strip().upper()
+    asset_class = str(body.get("assetClass") or "acao").strip().lower()
+    if asset_class not in _ALLOWED_ASSET_CLASSES:
+        raise HTTPException(status_code=400, detail="Classe de ativo inválida.")
+    try:
+        ticker = sanitize_portfolio_ticker(body.get("ticker"), asset_class)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    pay_date = str(body.get("payDate") or today_brt_iso())[:10]
+    if not _SAFE_DATE_RE.fullmatch(pay_date):
+        raise HTTPException(status_code=400, detail="Data de pagamento inválida (use AAAA-MM-DD).")
     net_val = parse_pt_number(body.get("netValue"))
-    if not ticker or net_val is None or net_val <= 0:
+    if net_val is None or net_val <= 0:
         raise HTTPException(status_code=400, detail="Informe ticker e valor líquido > 0.")
     div = {
         "id": str(uuid.uuid4()),
-        "payDate": str(body.get("payDate") or today_brt_iso())[:10],
+        "payDate": pay_date,
         "ticker": ticker,
-        "assetClass": str(body.get("assetClass") or "acao").lower(),
-        "type": str(body.get("type") or "dividendo").lower(),
+        "assetClass": asset_class,
+        "type": str(body.get("type") or "dividendo").strip().lower()[:30],
         "quantity": parse_pt_number(body.get("quantity")),
         "unitValue": parse_pt_number(body.get("unitValue")),
         "netValue": round(net_val, 2),
         "source": "manual",
     }
     vault["dividends"].append(div)
-    write_user_portfolio(rt, user["id"], vault)
+    try:
+        write_user_portfolio(rt, user["id"], vault)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return {"ok": True, "dividend": div}
 
 
@@ -1070,7 +1467,13 @@ async def api_pf_upcoming_divs(request: Request, refresh: str = "0"):
         for tx in txs
         if str(tx.get("assetClass") or "").lower() in ("acao", "fii", "bdr", "etf") and tx.get("ticker")
     }
-    upcoming_cat = await get_upcoming_dividends_catalog(rt, div_tks, force_refresh=(refresh == "1"))
+    force_ref = False
+    if refresh == "1":
+        uk = f"div_upcoming_sync:{user['id']}"
+        if _get_sync_cooldown_remaining(rt, uk) == 0:
+            _record_sync_timestamp(rt, uk)
+            force_ref = True
+    upcoming_cat = await get_upcoming_dividends_catalog(rt, div_tks, force_refresh=force_ref)
     holdings = compute_holdings_from_ledger(txs, divs, {}, {"selic": 13.75})
     up = compute_upcoming_dividends(holdings, txs, divs, upcoming_cat)
     return {
@@ -1088,6 +1491,11 @@ async def api_pf_sync_divs(request: Request):
         vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
+    sk = f"div_history_sync:{user['id']}"
+    remaining = _get_sync_cooldown_remaining(rt, sk)
+    if remaining > 0:
+        return _rate_limit_response(f"Aguarde {_format_cooldown_pt(remaining)} antes de sincronizar proventos novamente.", remaining)
+    _record_sync_timestamp(rt, sk)
     summary = await sync_portfolio_dividends_from_yahoo(rt, vault)
     if summary["addedCount"] > 0 or summary.get("removedLegacy", 0) > 0:
         write_user_portfolio(rt, user["id"], vault)
@@ -1111,7 +1519,8 @@ async def api_pf_import_b3(
     content = await file.read(MAX_B3_UPLOAD_BYTES + 1)
     if len(content) > MAX_B3_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="Arquivo muito grande (limite máximo: 10 MB).")
-    filename = file.filename or "b3_export.xlsx"
+    raw_fn = Path(file.filename or "b3_export.xlsx").name
+    filename = re.sub(r"[\x00-\x1f\x7f]", "", raw_fn).strip()[:120] or "b3_export.xlsx"
 
     stocks_cache = _load_stocks_cache(allow_stale_fallback=True) or read_json_file(_cache_path()) or {}
     stock_tks = {s["ticker"] for s in (stocks_cache.get("stocks") or [])}
@@ -1167,6 +1576,10 @@ async def api_pf_import_b3(
         )
 
     if not preview and (parsed["transactions"] or parsed["dividends"]):
+        if len(vault["transactions"]) + len(parsed["transactions"]) > MAX_PORTFOLIO_TXS:
+            raise HTTPException(status_code=400, detail=f"Importação excede o limite de {MAX_PORTFOLIO_TXS} lançamentos.")
+        if len(vault["dividends"]) + len(parsed["dividends"]) > MAX_PORTFOLIO_DIVS:
+            raise HTTPException(status_code=400, detail=f"Importação excede o limite de {MAX_PORTFOLIO_DIVS} proventos.")
         vault["transactions"].extend(parsed["transactions"])
         if parsed["dividends"]:
             sync_candidates = [d for d in vault["dividends"] if str(d.get("source") or "") in ("div_sync", "yahoo_sync")]
@@ -1191,7 +1604,10 @@ async def api_pf_import_b3(
             },
         )
         vault["b3Imports"] = vault["b3Imports"][:20]
-        write_user_portfolio(rt, user["id"], vault)
+        try:
+            write_user_portfolio(rt, user["id"], vault)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     return {
         "ok": True,
@@ -1218,7 +1634,7 @@ async def api_pf_targets(request: Request):
         vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
-    body = await request.json()
+    body = await _read_json_body(request)
     by_class = body.get("byClass")
     if not isinstance(by_class, dict):
         raise HTTPException(status_code=400, detail="Formato inválido para metas.")
@@ -1357,9 +1773,19 @@ async def serve_root() -> FileResponse:
 
 @app.get("/{full_path:path}")
 async def serve_static(full_path: str) -> Response:
+    if "\x00" in full_path or "\\" in full_path:
+        return Response(content="404 - Recurso não encontrado", status_code=404, media_type="text/plain; charset=utf-8")
     rel = full_path.strip("/") or "index.html"
-    candidate = (PUBLIC_DIR / rel).resolve()
-    public_resolved = PUBLIC_DIR.resolve()
+    if any(seg in ("", ".", "..") or seg.startswith(".") for seg in rel.split("/")):
+        return Response(content="404 - Recurso não encontrado", status_code=404, media_type="text/plain; charset=utf-8")
+    raw_candidate = PUBLIC_DIR / rel
+    if raw_candidate.is_symlink():
+        return Response(content="404 - Recurso não encontrado", status_code=404, media_type="text/plain; charset=utf-8")
+    try:
+        candidate = raw_candidate.resolve()
+        public_resolved = PUBLIC_DIR.resolve()
+    except (OSError, ValueError):
+        return Response(content="404 - Recurso não encontrado", status_code=404, media_type="text/plain; charset=utf-8")
     if not candidate.is_relative_to(public_resolved) or not candidate.is_file():
         return Response(content="404 - Recurso não encontrado", status_code=404, media_type="text/plain; charset=utf-8")
     mime, _ = mimetypes.guess_type(str(candidate))

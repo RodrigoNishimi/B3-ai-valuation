@@ -201,40 +201,70 @@
       .replace(/'/g, '&#39;');
   }
 
-  function sanitizeHttpUrl(raw) {
+  function _hostMatchesAllowed(hostname, allowedHosts) {
+    const h = String(hostname || '').toLowerCase();
+    return allowedHosts.some((entry) => {
+      const rule = String(entry || '').toLowerCase().trim();
+      if (!rule) return false;
+      if (rule.startsWith('*.')) {
+        const suffix = rule.slice(1); // '.googleusercontent.com'
+        return h.endsWith(suffix) && h.length > suffix.length;
+      }
+      return h === rule;
+    });
+  }
+
+  function sanitizeHttpUrl(raw, opts) {
     const s = String(raw ?? '').trim();
     if (!s) return '';
     try {
       const parsed = new URL(s);
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        return parsed.href;
+      if (parsed.username || parsed.password) return '';
+      const httpsOnly = Boolean(opts && opts.httpsOnly);
+      const allowedProto = httpsOnly ? parsed.protocol === 'https:' : (parsed.protocol === 'https:' || parsed.protocol === 'http:');
+      if (!allowedProto || !parsed.hostname) return '';
+      if (opts && Array.isArray(opts.allowedHosts) && opts.allowedHosts.length > 0) {
+        if (!_hostMatchesAllowed(parsed.hostname, opts.allowedHosts)) return '';
       }
+      return parsed.href;
     } catch {
       return '';
     }
-    return '';
+  }
+
+  function sanitizeImageUrl(raw, allowedHosts) {
+    const hosts = Array.isArray(allowedHosts) && allowedHosts.length > 0
+      ? allowedHosts
+      : ['icons.brapi.dev', '*.brapi.dev', '*.googleusercontent.com'];
+    return sanitizeHttpUrl(raw, { httpsOnly: true, allowedHosts: hosts });
   }
 
   function sanitizeCssColor(raw, fallback = '#38bdf8') {
     const s = String(raw ?? '').trim();
-    if (/^#[0-9a-fA-F]{3,8}$/.test(s)) return s;
+    if (/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(s)) return s;
     if (/^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(\s*,\s*(0|1|0?\.\d+))?\s*\)$/.test(s)) return s;
     if (/^var\(--[a-zA-Z0-9_-]+\)$/.test(s)) return s;
     return fallback;
   }
 
+  function sanitizeCssToken(raw, fallback = '') {
+    const s = String(raw ?? '').trim();
+    return /^[a-zA-Z0-9_-]{1,64}$/.test(s) ? s : fallback;
+  }
+
   function mdToHtml(md) {
-    const safe = escapeHtml(md || '');
+    const rawStr = String(md ?? '').slice(0, 100000).replace(/\u0000/g, '');
+    const safe = escapeHtml(rawStr);
     const fmtInline = (t) => {
       const codeSpans = [];
-      let out = t.replace(/`([^`]+)`/g, (_m, code) => {
+      let out = t.replace(/`([^`\n]+)`/g, (_m, code) => {
         const idx = codeSpans.length;
         codeSpans.push(`<code>${code}</code>`);
         return `\u0000CODE${idx}\u0000`;
       });
       out = out
-        .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-        .replace(/\*([^*]+?)\*/g, '<em>$1</em>');
+        .replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>')
+        .replace(/\*([^*\n]+?)\*/g, '<em>$1</em>');
       return out.replace(/\u0000CODE(\d+)\u0000/g, (_m, i) => codeSpans[Number(i)] || '');
     };
 
@@ -689,7 +719,9 @@
   root.ValuationCore = {
     escapeHtml,
     sanitizeHttpUrl,
+    sanitizeImageUrl,
     sanitizeCssColor,
+    sanitizeCssToken,
     mdToHtml,
     copyTextToClipboard,
     normalizeText,

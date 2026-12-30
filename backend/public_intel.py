@@ -7,18 +7,18 @@ import re
 import time
 import unicodedata
 import urllib.parse
-import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
+import defusedxml.ElementTree as ET
 import httpx
 from bs4 import BeautifulSoup
 
 from backend.database import read_tiered_cache, write_tiered_cache
-from backend.market_data import BRT, create_async_client, get_stock_deep_dive
+from backend.market_data import BRT, create_async_client, fetch_bytes_limited, get_stock_deep_dive
 from backend.storage import ensure_directory, read_json_file, write_json_file
 from backend.time_utils import now_brt, sanitize_http_url, sanitize_ticker
 from backend.valuation import format_pt_compact_money, format_pt_num, parse_pt_number
@@ -67,17 +67,35 @@ def normalize_company_match_name(name: str) -> dict[str, str]:
     return {"full": full, "core": core}
 
 
+_MAX_CVM_ZIP_BYTES = 35 * 1024 * 1024  # 35 MB
+_MAX_CVM_CSV_BYTES = 120 * 1024 * 1024  # 120 MB
+_MAX_CVM_ROWS = 500_000
+
+
 def _parse_cvm_zip_bytes(zip_bytes: bytes) -> list[dict[str, Any]]:
     by_comp: dict[str, list[dict[str, str]]] = {}
     with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-        csv_name = next((n for n in zf.namelist() if n.lower().endswith(".csv")), None)
-        if not csv_name:
+        infos = [i for i in zf.infolist() if i.filename.lower().endswith(".csv")]
+        if not infos:
             return []
-        with zf.open(csv_name) as raw_fh:
-            text_fh = io.TextIOWrapper(raw_fh, encoding="latin-1", errors="replace", newline="")
+        csv_info = infos[0]
+        cname = csv_info.filename or ""
+        if "\x00" in cname or "\\" in cname or cname.startswith("/") or ".." in cname.split("/"):
+            return []
+        if csv_info.file_size > _MAX_CVM_CSV_BYTES:
+            return []
+        with zf.open(csv_info) as raw_fh:
+            raw_csv = raw_fh.read(_MAX_CVM_CSV_BYTES + 1)
+            if len(raw_csv) > _MAX_CVM_CSV_BYTES:
+                return []
+            text_fh = io.TextIOWrapper(io.BytesIO(raw_csv), encoding="latin-1", errors="replace", newline="")
             reader = csv.reader(text_fh, delimiter=";")
             next(reader, None)  # header
+            row_count = 0
             for cols in reader:
+                row_count += 1
+                if row_count > _MAX_CVM_ROWS:
+                    break
                 if len(cols) < 13:
                     continue
                 cat = cols[4].strip()
@@ -170,9 +188,9 @@ async def get_cvm_recent_filings_index(
             for try_yr in (yr, yr - 1):
                 url = f"https://dados.cvm.gov.br/dados/CIA_ABERTA/DOC/IPE/DADOS/ipe_cia_aberta_{try_yr}.zip"
                 try:
-                    resp = await client.get(url)
-                    if resp.status_code == 200 and len(resp.content) > 1024:
-                        zip_bytes = resp.content
+                    status, data = await fetch_bytes_limited(client, url, max_bytes=_MAX_CVM_ZIP_BYTES)
+                    if status == 200 and len(data) > 1024:
+                        zip_bytes = data
                         break
                 except Exception:
                     continue
@@ -253,15 +271,18 @@ async def get_fundamentus_proventos(
     limit: int = 8,
     client: httpx.AsyncClient | None = None,
 ) -> list[dict[str, Any]]:
-    tk = ticker.strip().upper()
-    url = f"https://www.fundamentus.com.br/proventos.php?papel={tk}&tipo=2"
+    tk = sanitize_ticker(ticker)
+    url = "https://www.fundamentus.com.br/proventos.php"
     owns_client = client is None
     if owns_client:
         client = create_async_client(timeout=10.0)
     try:
-        resp = await client.get(url, timeout=10.0)
-        resp.raise_for_status()
-        html = resp.content.decode("latin-1", errors="replace")
+        status, raw = await fetch_bytes_limited(
+            client, url, max_bytes=5 * 1024 * 1024, params={"papel": tk, "tipo": "2"}, timeout=10.0
+        )
+        if status != 200 or not raw:
+            return []
+        html = raw.decode("latin-1", errors="replace")
         soup = BeautifulSoup(html, "lxml")
         out: list[dict[str, Any]] = []
         for tr in soup.find_all("tr"):
@@ -320,9 +341,10 @@ async def get_google_news_rss(
 
         q_enc = urllib.parse.quote(q_raw)
         url = f"https://news.google.com/rss/search?q={q_enc}&hl=pt-BR&gl=BR&ceid=BR:pt-419"
-        resp = await client.get(url, timeout=10.0)
-        resp.raise_for_status()
-        xml_txt = resp.content.decode("utf-8", errors="replace")
+        status, raw = await fetch_bytes_limited(client, url, max_bytes=2 * 1024 * 1024, timeout=10.0)
+        if status != 200 or not raw:
+            return []
+        xml_txt = raw.decode("utf-8", errors="replace")
 
         root = ET.fromstring(xml_txt)
         items = root.findall("./channel/item")
@@ -443,7 +465,8 @@ async def get_stock_public_intel(
     sources: list[str] = []
 
     async with create_async_client(timeout=12.0) as client:
-        cvm_task = get_cvm_recent_filings_index(root_dir=root_dir, force_refresh=force_refresh)
+        # Never force-redownload the multi-MB CVM ZIP on individual ticker refresh
+        cvm_task = get_cvm_recent_filings_index(root_dir=root_dir, force_refresh=False)
         news_task = get_google_news_rss(tk, company_name=company_name, limit=news_limit, client=client)
 
         if include_proventos:
@@ -515,18 +538,22 @@ async def get_batch_ranking_intel(
     await get_cvm_recent_filings_index(root_dir=root_dir)
     sem = asyncio.Semaphore(max_concurrency)
 
-    async def _fetch_one(it: dict[str, Any]) -> dict[str, Any]:
+    async def _fetch_one(it: dict[str, Any]) -> dict[str, Any] | None:
         async with sem:
-            return await get_stock_public_intel(
-                root_dir=root_dir,
-                ticker=str(it.get("ticker") or ""),
-                company_name=str(it.get("companyName") or ""),
-                include_proventos=False,
-                news_limit=news_limit,
-                cvm_limit=cvm_limit,
-            )
+            try:
+                return await get_stock_public_intel(
+                    root_dir=root_dir,
+                    ticker=str(it.get("ticker") or ""),
+                    company_name=str(it.get("companyName") or ""),
+                    include_proventos=False,
+                    news_limit=news_limit,
+                    cvm_limit=cvm_limit,
+                )
+            except ValueError:
+                return None
 
-    return list(await asyncio.gather(*[_fetch_one(it) for it in items]))
+    results = await asyncio.gather(*[_fetch_one(it) for it in items])
+    return [r for r in results if isinstance(r, dict)]
 
 
 def format_public_intel_for_prompt(intel: dict[str, Any] | None, compact: bool = False) -> str:

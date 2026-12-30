@@ -345,8 +345,8 @@ def get_quant_ai_assessment(
 
 
 def _csv_safe_text(val: Any) -> str:
-    txt = str(val or "").replace("\r", " ").replace("\n", " ").replace(";", ",").strip()
-    if txt and txt[0] in ("=", "+", "-", "@"):
+    txt = str(val or "").replace("\r", " ").replace("\n", " ").replace("\t", " ").replace(";", ",").strip()
+    if txt and txt[0] in ("=", "+", "-", "@", "|"):
         txt = "'" + txt
     return txt
 

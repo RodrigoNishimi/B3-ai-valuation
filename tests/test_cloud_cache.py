@@ -356,6 +356,17 @@ def test_manual_sync_cooldown_enforced_across_tmp_and_db(
 
     client = TestClient(app_mod.app)
 
+    # Anonymous manual sync is blocked
+    assert client.post("/api/sync").status_code == 401
+
+    # Authenticate user for manual sync cooldown tests
+    monkeypatch.setenv("APP_SECRET_KEY", "test-cloud-cache-secret-key-12345678")
+    r_reg = client.post(
+        "/api/auth/register",
+        json={"name": "Sync Tester", "email": "sync@exemplo.com", "password": "StrongPassword123"},
+    )
+    assert r_reg.status_code == 200
+
     # First manual sync succeeds
     r1 = client.post("/api/sync")
     assert r1.status_code == 200

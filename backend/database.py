@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -71,6 +73,15 @@ class MarketCache(Base):
 
     cache_key: Mapped[str] = mapped_column(String(120), primary_key=True)
     payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+
+class RateLimitBucket(Base):
+    __tablename__ = "rate_limits"
+
+    bucket_key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    window_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
 
 
@@ -255,7 +266,7 @@ def delete_expired_db_caches(root_dir: str | Path, key_prefix: str, max_age_hour
         with get_session(root_dir) as session:
             res = session.execute(
                 delete(MarketCache).where(
-                    MarketCache.cache_key.like(f"{key_prefix}%"),
+                    MarketCache.cache_key.startswith(key_prefix, autoescape=True),
                     MarketCache.updated_at < cutoff,
                 )
             )
@@ -264,6 +275,136 @@ def delete_expired_db_caches(root_dir: str | Path, key_prefix: str, max_age_hour
     except Exception as exc:
         logger.warning("delete_expired_db_caches(%s) failed: %s", key_prefix, exc)
         return 0
+
+
+def _make_rate_limit_key(namespace: str, identifier: str) -> str:
+    ns = str(namespace or "default").strip().lower()[:32]
+    digest = hashlib.sha256(f"{ns}:{str(identifier or '').strip().lower()}".encode("utf-8")).hexdigest()
+    return f"{ns}:{digest[:64]}"
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def check_rate_limit(
+    root_dir: str | Path,
+    namespace: str,
+    identifier: str,
+    limit: int,
+    window_seconds: int,
+) -> tuple[bool, int]:
+    """Read-only check whether the identifier is within the rate limit window."""
+    key = _make_rate_limit_key(namespace, identifier)
+    now = _utcnow()
+    window = max(1, int(window_seconds))
+    max_hits = max(1, int(limit))
+    try:
+        with get_session(root_dir) as session:
+            row = session.get(RateLimitBucket, key)
+            if row is None:
+                return True, 0
+            elapsed = (now - _ensure_utc(row.window_start)).total_seconds()
+            if elapsed >= window:
+                return True, 0
+            if int(row.count or 0) >= max_hits:
+                retry_after = max(1, int(math.ceil(window - elapsed)))
+                return False, retry_after
+            return True, 0
+    except Exception as exc:
+        logger.warning("check_rate_limit(%s) failed: %s", namespace, exc)
+        return True, 0
+
+
+def record_rate_limit_hit(
+    root_dir: str | Path,
+    namespace: str,
+    identifier: str,
+    window_seconds: int,
+) -> int:
+    """Increment the rate-limit bucket (starting a new window if expired)."""
+    key = _make_rate_limit_key(namespace, identifier)
+    now = _utcnow()
+    window = max(1, int(window_seconds))
+    for attempt in range(2):
+        try:
+            with get_session(root_dir) as session:
+                row = session.get(RateLimitBucket, key)
+                if row is None:
+                    session.add(RateLimitBucket(bucket_key=key, count=1, window_start=now, updated_at=now))
+                    session.commit()
+                    return 1
+                elapsed = (now - _ensure_utc(row.window_start)).total_seconds()
+                if elapsed >= window:
+                    row.count = 1
+                    row.window_start = now
+                else:
+                    row.count = int(row.count or 0) + 1
+                row.updated_at = now
+                session.commit()
+                return int(row.count)
+        except IntegrityError:
+            if attempt == 1:
+                logger.warning("record_rate_limit_hit(%s) integrity conflict", namespace)
+        except Exception as exc:
+            logger.warning("record_rate_limit_hit(%s) failed: %s", namespace, exc)
+            break
+    return 0
+
+
+def reset_rate_limit(root_dir: str | Path, namespace: str, identifier: str) -> None:
+    key = _make_rate_limit_key(namespace, identifier)
+    try:
+        with get_session(root_dir) as session:
+            row = session.get(RateLimitBucket, key)
+            if row is not None:
+                session.delete(row)
+                session.commit()
+    except Exception as exc:
+        logger.warning("reset_rate_limit(%s) failed: %s", namespace, exc)
+
+
+def consume_rate_limit(
+    root_dir: str | Path,
+    namespace: str,
+    identifier: str,
+    limit: int,
+    window_seconds: int,
+) -> tuple[bool, int]:
+    """Check and increment atomically in one transaction (for register/unknown lookups)."""
+    key = _make_rate_limit_key(namespace, identifier)
+    now = _utcnow()
+    window = max(1, int(window_seconds))
+    max_hits = max(1, int(limit))
+    for attempt in range(2):
+        try:
+            with get_session(root_dir) as session:
+                row = session.get(RateLimitBucket, key)
+                if row is None:
+                    session.add(RateLimitBucket(bucket_key=key, count=1, window_start=now, updated_at=now))
+                    session.commit()
+                    return True, 0
+                elapsed = (now - _ensure_utc(row.window_start)).total_seconds()
+                if elapsed >= window:
+                    row.count = 1
+                    row.window_start = now
+                    row.updated_at = now
+                    session.commit()
+                    return True, 0
+                if int(row.count or 0) >= max_hits:
+                    retry_after = max(1, int(math.ceil(window - elapsed)))
+                    return False, retry_after
+                row.count = int(row.count or 0) + 1
+                row.updated_at = now
+                session.commit()
+                return True, 0
+        except IntegrityError:
+            if attempt == 1:
+                logger.warning("consume_rate_limit(%s) integrity conflict", namespace)
+        except Exception as exc:
+            logger.warning("consume_rate_limit(%s) failed: %s", namespace, exc)
+            break
+    return True, 0
 
 
 def _hydrate_local_cache(cache_path: Path, data: Any, updated_ts: float | None = None) -> None:

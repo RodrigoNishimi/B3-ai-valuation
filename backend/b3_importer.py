@@ -7,12 +7,22 @@ import re
 import unicodedata
 import uuid
 import warnings
+import zipfile
 from datetime import date, datetime
 from typing import Any
 
 from openpyxl import load_workbook
 
+from backend.time_utils import sanitize_portfolio_ticker
 from backend.valuation import parse_pt_number
+
+MAX_XLSX_MEMBERS = 150
+MAX_XLSX_MEMBER_BYTES = 20 * 1024 * 1024  # 20 MB
+MAX_XLSX_TOTAL_BYTES = 40 * 1024 * 1024  # 40 MB
+MAX_XLSX_RATIO = 100
+MAX_SHEETS = 10
+MAX_ROWS_PER_SHEET = 25_000
+MAX_COLS = 50
 
 KNOWN_ETFS = {
     "BOVA11", "BOVV11", "BOVB11", "BBOV11", "IVVB11", "SPXI11", "SMAL11", "SMAC11",
@@ -189,24 +199,66 @@ def _detect_format_and_header(rows: list[list[Any]]) -> tuple[str, int, list[str
     return "unknown", 0, [_norm_header(c) for c in rows[0]] if rows else []
 
 
+def _validate_xlsx_zip_safety(file_bytes: bytes) -> None:
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(file_bytes), "r")
+    except zipfile.BadZipFile as exc:
+        raise ValueError("Arquivo Excel (.xlsx) inválido, corrompido ou protegido por senha.") from exc
+    with zf:
+        infos = zf.infolist()
+        if len(infos) > MAX_XLSX_MEMBERS:
+            raise ValueError("Arquivo Excel (.xlsx) excede o limite de segurança de componentes internos.")
+        total_uncompressed = 0
+        total_compressed = max(1, len(file_bytes))
+        for info in infos:
+            name = info.filename or ""
+            if "\x00" in name or "\\" in name or name.startswith("/") or ".." in name.split("/"):
+                raise ValueError("Arquivo Excel (.xlsx) contém caminhos internos inválidos.")
+            if info.file_size > MAX_XLSX_MEMBER_BYTES:
+                raise ValueError("Componente interno do Excel (.xlsx) excede o tamanho máximo permitido.")
+            member_bytes = 0
+            with zf.open(info, "r") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    member_bytes += len(chunk)
+                    total_uncompressed += len(chunk)
+                    if member_bytes > MAX_XLSX_MEMBER_BYTES or total_uncompressed > MAX_XLSX_TOTAL_BYTES:
+                        raise ValueError("Arquivo Excel (.xlsx) descomprimido excede o limite de segurança (40 MB).")
+        if total_uncompressed > 2 * 1024 * 1024 and (total_uncompressed / total_compressed) > MAX_XLSX_RATIO:
+            raise ValueError("Arquivo Excel (.xlsx) rejeitado por taxa de compressão anômala.")
+
+
 def _load_best_sheet_rows(file_bytes: bytes, filename: str) -> tuple[list[list[Any]], str, int, list[str]]:
     ext = (filename or "").lower().rsplit(".", 1)[-1] if "." in (filename or "") else ""
     if ext == "xls":
         raise ValueError("Formato .xls antigo não suportado. Exporte a planilha como .xlsx ou .csv.")
-    if ext in ("xlsx", "xlsm"):
-        # IMPORTANT: B3 official exports often omit/corrupt the <dimension> tag (e.g. A1:A1).
-        # Using read_only=False forces openpyxl to parse all actual worksheet cells.
+    if ext == "xlsm":
+        raise ValueError("Arquivos com macros (.xlsm) não são permitidos. Exporte como .xlsx ou .csv.")
+    if ext == "xlsx":
+        _validate_xlsx_zip_safety(file_bytes)
         try:
             with warnings.catch_warnings():
                 warnings.filterwarnings("ignore", category=UserWarning, module="openpyxl")
-                wb = load_workbook(io.BytesIO(file_bytes), read_only=False, data_only=True)
+                wb = load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
         except Exception as exc:
             raise ValueError("Arquivo Excel (.xlsx) inválido, corrompido ou protegido por senha.") from exc
         try:
             active_rows: list[list[Any]] = []
             generic_candidate: tuple[list[list[Any]], str, int, list[str]] | None = None
-            for ws in wb.worksheets:
-                rows = [list(r) for r in ws.iter_rows(values_only=True)]
+            for ws in wb.worksheets[:MAX_SHEETS]:
+                # IMPORTANT: B3 official exports often omit/corrupt <dimension ref="A1:A1"/>.
+                # Calling reset_dimensions() forces streaming over all actual rows in O(1) memory.
+                try:
+                    ws.reset_dimensions()
+                except Exception:
+                    pass
+                rows: list[list[Any]] = []
+                for r in ws.iter_rows(values_only=True):
+                    rows.append(list(r[:MAX_COLS]))
+                    if len(rows) >= MAX_ROWS_PER_SHEET:
+                        break
                 if ws is wb.active:
                     active_rows = rows
                 if not rows:
@@ -242,7 +294,11 @@ def _load_best_sheet_rows(file_bytes: bytes, filename: str) -> tuple[list[list[A
     except csv.Error:
         delim = ";" if sample.count(";") >= sample.count(",") else ","
     reader = csv.reader(io.StringIO(text), delimiter=delim)
-    rows = [row for row in reader]
+    rows = []
+    for row in reader:
+        rows.append(row[:MAX_COLS])
+        if len(rows) >= MAX_ROWS_PER_SHEET:
+            break
     if not rows:
         return [], "empty", 0, []
     fmt, hdr_idx, headers = _detect_format_and_header(rows)
@@ -347,6 +403,11 @@ def parse_b3_file(
                 etf_tickers=etf_tickers,
                 brapi_names=brapi_names,
             )
+            try:
+                tk = sanitize_portfolio_ticker(tk, asset_class)
+            except ValueError:
+                warnings_list.append(f"Linha ignorada (ticker inválido): {tk[:20]} {iso_dt}")
+                continue
             transactions.append(
                 {
                     "id": str(uuid.uuid4()),
@@ -358,9 +419,9 @@ def parse_b3_file(
                     "quantity": round(qty, 8),
                     "unitPrice": round(price, 6),
                     "fees": 0.0,
-                    "broker": broker,
+                    "broker": broker[:80],
                     "sector": "",
-                    "notes": f"Importado B3 Negociação ({filename})",
+                    "notes": f"Importado B3 Negociação ({filename})"[:300],
                     "source": "b3_import",
                     "b3Origin": "b3_negociacao",
                     "importHash": h,
@@ -427,11 +488,16 @@ def parse_b3_file(
                     duplicates_skipped += 1
                     continue
                 div_hashes.add(h)
+                try:
+                    safe_div_tk = sanitize_portfolio_ticker(tk, asset_class)
+                except ValueError:
+                    warnings_list.append(f"Provento ignorado (ticker inválido): {tk[:20]} {iso_dt}")
+                    continue
                 dividends.append(
                     {
                         "id": str(uuid.uuid4()),
                         "payDate": iso_dt,
-                        "ticker": tk,
+                        "ticker": safe_div_tk,
                         "assetClass": asset_class,
                         "type": div_type,
                         "quantity": round(qty, 8) if qty else None,
@@ -501,19 +567,24 @@ def parse_b3_file(
                 if "incorporacao" in mov_norm
                 else f"Importado B3 Mov. ({mov_raw})"
             )
+            try:
+                safe_tx_tk = sanitize_portfolio_ticker(tk, asset_class)
+            except ValueError:
+                warnings_list.append(f"Linha ignorada (ticker inválido): {tk[:20]} {iso_dt}")
+                continue
             tx: dict[str, Any] = {
                 "id": str(uuid.uuid4()),
                 "date": iso_dt,
                 "operation": op,
                 "assetClass": asset_class,
-                "ticker": tk,
-                "name": prod_raw,
+                "ticker": safe_tx_tk,
+                "name": prod_raw[:120],
                 "quantity": round(qty, 8),
                 "unitPrice": round(unit_p, 6),
                 "fees": 0.0,
-                "broker": broker,
+                "broker": broker[:80],
                 "sector": "",
-                "notes": note,
+                "notes": note[:300],
                 "source": "b3_import",
                 "b3Origin": "b3_movimentacao",
                 "importHash": h,

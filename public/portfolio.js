@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const { parsePt, fmtMoney, fmtPct, fmtNum, escapeHtml: coreEsc, sanitizeHttpUrl, sanitizeCssColor, mdToHtml, copyTextToClipboard } = window.ValuationCore;
+  const { parsePt, fmtMoney, fmtPct, fmtNum, escapeHtml: coreEsc, sanitizeHttpUrl, sanitizeImageUrl, sanitizeCssColor, sanitizeCssToken, mdToHtml, copyTextToClipboard } = window.ValuationCore;
   const esc = (s) => (typeof coreEsc === 'function'
     ? coreEsc(s)
     : String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'));
@@ -29,7 +29,8 @@
     rentType: 'all',
     rentBenchmarks: new Set(['cdi', 'ipca']),
     rentExpandedKpis: new Set(),
-    rentChartCtx: null
+    rentChartCtx: null,
+    chartPayloads: { evo: [], div: [] }
   };
 
   function fmtBrDate(iso) {
@@ -57,7 +58,7 @@
 
   function fmtAssetClass(ac) {
     const key = String(ac || '').trim().toLowerCase();
-    if (ASSET_CLASS_DISPLAY[key]) return ASSET_CLASS_DISPLAY[key];
+    if (Object.hasOwn(ASSET_CLASS_DISPLAY, key)) return ASSET_CLASS_DISPLAY[key];
     return key
       .replace(/_/g, ' ')
       .replace(/\b\w/g, (ch) => ch.toUpperCase()) || '—';
@@ -243,7 +244,7 @@
       const safeClr = sanitizeCssColor(it.color, '#64748b');
       const tipJson = JSON.stringify({ l: lbl, v: fmtMoney(it.value), p: fmtPct(it.pct), c: safeClr });
       return `
-        <div class="pf-legend-row" data-tt-kind="donut" data-tt-payload="${esc(tipJson)}" title="${esc(it.name || it.label)} — ${fmtMoney(it.value)}">
+        <div class="pf-legend-row" data-tt-kind="donut" data-tt-payload="${esc(tipJson)}" title="${esc(it.name || it.label)}">
           <span class="pf-legend-left"><span class="pf-dot" style="background:${esc(safeClr)}"></span><span style="overflow:hidden;text-overflow:ellipsis;">${esc(it.label)}</span></span>
           <span class="pf-legend-val">${fmtPct(it.pct)}</span>
         </div>
@@ -335,9 +336,10 @@
       const y = baseLine - frac * ih;
       const v = frac * maxV;
       return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${w - padR}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.12)" stroke-width="1"/>
-        <text x="${padL - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="#8b9bb4" font-size="10">${esc(fmtMoney(v).replace(',00', ''))}</text>`;
+        <text class="pf-money" x="${padL - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="#8b9bb4" font-size="10">${esc(fmtMoney(v).replace(',00', ''))}</text>`;
     }).join('');
 
+    pfState.chartPayloads.div = [];
     const bars = monthly.map((m, i) => {
       const x = padL + i * gap + (gap - barW) / 2;
       let y = baseLine;
@@ -349,7 +351,7 @@
         return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" fill="${s.c}" rx="1.5"></rect>`;
       }).join('');
       const topLbl = (showTopValues && m.total > 0)
-        ? `<text x="${(x + barW / 2).toFixed(1)}" y="${Math.max(11, y - 5).toFixed(1)}" text-anchor="middle" fill="#cbd5e1" font-size="${n > 14 ? '9' : '10'}" font-weight="600">${fmtNum(m.total, 0)}</text>`
+        ? `<text class="pf-money" x="${(x + barW / 2).toFixed(1)}" y="${Math.max(11, y - 5).toFixed(1)}" text-anchor="middle" fill="#cbd5e1" font-size="${n > 14 ? '9' : '10'}" font-weight="600">${fmtNum(m.total, 0)}</text>`
         : '';
       const showLbl = i % labelEvery === 0 || i === n - 1;
       const lx = x + barW / 2;
@@ -358,8 +360,12 @@
           ? `<text x="${lx.toFixed(1)}" y="${(baseLine + 12).toFixed(1)}" text-anchor="end" transform="rotate(-38 ${lx.toFixed(1)} ${(baseLine + 12).toFixed(1)})" fill="#94a3b8" font-size="10">${esc(m.label)}</text>`
           : `<text x="${lx.toFixed(1)}" y="${h - 10}" text-anchor="middle" fill="#94a3b8" font-size="10.5">${esc(m.label)}</text>`)
         : '';
-      const ttPayload = `${m.label}|${m.total}|${m.acao || 0}|${m.fii || 0}|${m.etf || 0}|${m.bdr || 0}|${m.outros || 0}`;
-      return `<g class="pf-bar-hit" data-tt-kind="div" data-tt-payload="${esc(ttPayload)}">
+      const ttIdx = pfState.chartPayloads.div.length;
+      pfState.chartPayloads.div.push({
+        label: m.label, total: Number(m.total) || 0, acao: Number(m.acao) || 0,
+        fii: Number(m.fii) || 0, etf: Number(m.etf) || 0, bdr: Number(m.bdr) || 0, outros: Number(m.outros) || 0
+      });
+      return `<g class="pf-bar-hit" data-tt-kind="div" data-tt-payload="${ttIdx}">
         <rect x="${(padL + i * gap).toFixed(1)}" y="${padT}" width="${gap.toFixed(1)}" height="${ih}" fill="transparent"></rect>
         ${rects}${topLbl}
       </g>${lblHtml}`;
@@ -404,10 +410,11 @@
       const y = baseLine - frac * ih;
       gridLines.push(
         `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${w - padR}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.13)" stroke-width="1"/>` +
-        `<text x="${padL - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="#8b9bb4" font-size="10">${esc(fmtCompactBRL(frac * maxV))}</text>`
+        `<text class="pf-money" x="${padL - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="#8b9bb4" font-size="10">${esc(fmtCompactBRL(frac * maxV))}</text>`
       );
     }
 
+    pfState.chartPayloads.evo = [];
     const bars = series.map((e, i) => {
       const inv = Math.max(0, Number(e.invested) || 0);
       const eq = Math.max(0, Number(e.equity) || 0);
@@ -446,8 +453,9 @@
         ? `<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="end" transform="rotate(-38 ${lx.toFixed(1)} ${ly.toFixed(1)})" fill="#94a3b8" font-size="10">${esc(e.label)}</text>`
         : '';
 
-      const ttPayload = `${e.label}|${inv}|${eq}|${diff}`;
-      return `<g class="pf-bar-hit" data-tt-kind="evo" data-tt-payload="${esc(ttPayload)}">
+      const ttIdx = pfState.chartPayloads.evo.length;
+      pfState.chartPayloads.evo.push({ label: e.label, inv, eq, diff });
+      return `<g class="pf-bar-hit" data-tt-kind="evo" data-tt-payload="${ttIdx}">
         <rect x="${(padL + i * step).toFixed(1)}" y="${padT}" width="${step.toFixed(1)}" height="${ih}" fill="transparent"></rect>
         ${rects}
       </g>${lblHtml}`;
@@ -544,7 +552,7 @@
         const sCls = spread >= 0 ? 'txt-green' : 'txt-red';
         const sSign = spread >= 0 ? '+' : '';
         return `<div class="pf-rent-cmp-row">
-          <span class="pf-rent-cmp-left"><span class="pf-dot" style="background:${esc(b.color)}"></span>${esc(b.label)} (${fmtPct(bv)})</span>
+          <span class="pf-rent-cmp-left"><span class="pf-dot" style="background:${esc(sanitizeCssColor(b.color, '#94a3b8'))}"></span>${esc(b.label)} (${fmtPct(bv)})</span>
           <span class="pf-rent-cmp-right ${sCls}">${sSign}${fmtNum(spread, 2)} p.p.</span>
         </div>`;
       }).join('');
@@ -621,7 +629,7 @@
       const bBtns = RENT_BENCH_ORDER.filter(k => benchmarks[k]).map(k => {
         const b = benchmarks[k];
         const active = pfState.rentBenchmarks.has(k);
-        return `<button type="button" class="pf-rent-leg-btn${active ? ' active' : ''}" data-bench-key="${esc(k)}" style="--leg-color:${esc(b.color)}" title="Fonte: ${esc(b.source || k)} — clique para ${active ? 'ocultar' : 'exibir'}">
+        return `<button type="button" class="pf-rent-leg-btn${active ? ' active' : ''}" data-bench-key="${esc(k)}" style="--leg-color:${esc(sanitizeCssColor(b.color, '#94a3b8'))}" title="Fonte: ${esc(b.source || k)} — clique para ${active ? 'ocultar' : 'exibir'}">
           <span class="pf-rent-leg-marker"></span><span>${esc(b.label)}</span>
         </button>`;
       }).join('');
@@ -718,7 +726,7 @@
         // Draw benchmark lines first, then portfolio line on top with subtle area gradient
         const benchPaths = seriesDefs.slice(1).map(s => {
           const d = s.vals.map((v, i) => `${i === 0 ? 'M' : 'L'}${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).join(' ');
-          return `<path d="${d}" fill="none" stroke="${esc(s.color)}" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round" opacity="0.92"/>`;
+          return `<path d="${d}" fill="none" stroke="${esc(sanitizeCssColor(s.color, '#94a3b8'))}" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round" opacity="0.92"/>`;
         }).join('');
 
         const portVals = seriesDefs[0].vals;
@@ -782,7 +790,7 @@
           const ann = Number(row.annualPct || 0);
           const acc = Number(row.accumulatedPct || 0);
           return `<tr>
-            <td class="pf-rent-year">${row.year}</td>
+            <td class="pf-rent-year">${esc(row.year)}</td>
             ${cells}
             <td class="pf-rent-col-sep pf-rent-summary">${fmtPct(ann)}</td>
             <td class="pf-rent-summary">${fmtPct(acc)}</td>
@@ -918,7 +926,7 @@
       const sign = h.capitalGain >= 0 ? '+' : '';
       const isStock = groupKey === 'acao';
       const isTd = groupKey === 'tesouro_direto';
-      const valBadge = h.valuation ? `<span class="muted-note" title="Consenso Valuation"> • ${h.valuation.consensusCount}/4</span>` : '';
+      const valBadge = h.valuation ? `<span class="muted-note" title="Consenso Valuation"> • ${Number(h.valuation.consensusCount) || 0}/4</span>` : '';
       const subLine = h.sector || '';
       const twr = Number(h.twrPct ?? h.totalReturnPct ?? 0);
       const twrCls = twr > 0.005 ? 'pos' : (twr < -0.005 ? 'neg' : 'flat');
@@ -926,12 +934,12 @@
 
       const initials = String(h.ticker || '').slice(0, 2).toUpperCase();
       const rawLogo = String(h.logo || '').trim() || `https://icons.brapi.dev/icons/${encodeURIComponent(String(h.ticker || '').toUpperCase())}.svg`;
-      const logoUrl = sanitizeHttpUrl(rawLogo);
+      const logoUrl = sanitizeImageUrl(rawLogo);
       const ativoCell = isStock
         ? `<td class="td-ticker" title="${esc(h.name || h.ticker)}">
             <div class="ticker-cell">
               ${logoUrl
-                ? `<img class="ticker-logo pf-stock-logo" src="${esc(logoUrl)}" alt="${esc(h.ticker)}" loading="lazy" /><span class="ticker-fallback pf-stock-logo" style="display:none;">${esc(initials)}</span>`
+                ? `<img class="ticker-logo pf-stock-logo" src="${esc(logoUrl)}" alt="${esc(h.ticker)}" loading="lazy" referrerpolicy="no-referrer" /><span class="ticker-fallback pf-stock-logo" style="display:none;">${esc(initials)}</span>`
                 : `<span class="ticker-fallback pf-stock-logo" style="display:inline-flex;">${esc(initials)}</span>`}
               <div class="pf-ticker-meta">
                 <span class="ticker-sym">${esc(h.ticker)}</span>${valBadge}
@@ -1124,12 +1132,16 @@
     const OP_LABELS = { compra: 'Compra', venda: 'Venda', bonificacao: 'Bonificação', fracao: 'Fração', desdobramento: 'Desdobramento', grupamento: 'Grupamento', aplicacao: 'Aplicação', resgate: 'Resgate' };
     tbody.innerHTML = list.map(t => {
       const tot = (Number(t.quantity) || 0) * (Number(t.unitPrice) || 0) + (Number(t.fees) || 0);
+      const opKey = String(t.operation || '').toLowerCase();
+      const opCls = sanitizeCssToken(opKey);
+      const opLbl = Object.hasOwn(OP_LABELS, opKey) ? OP_LABELS[opKey] : (t.operation || '—');
+      const clsToken = sanitizeCssToken(String(t.assetClass || '').toLowerCase());
       return `
         <tr>
           <td>${esc(t.date)}</td>
-          <td><span class="pf-op-badge ${esc(String(t.operation || '').toLowerCase())}">${esc(OP_LABELS[t.operation] || t.operation)}</span></td>
+          <td><span class="pf-op-badge ${esc(opCls)}">${esc(opLbl)}</span></td>
           <td class="td-ticker"><strong>${esc(t.ticker)}</strong><div class="ticker-name-sub">${esc(t.name && t.name !== t.ticker ? t.name : '')}</div></td>
-          <td><span class="pf-class-badge ${esc(t.assetClass)}">${esc(fmtAssetClass(t.assetClass))}</span></td>
+          <td><span class="pf-class-badge ${esc(clsToken)}">${esc(fmtAssetClass(t.assetClass))}</span></td>
           <td>${fmtQty(t.quantity)}</td>
           <td class="pf-money">${fmtMoney(Number(t.unitPrice))}</td>
           <td class="pf-money">${fmtMoney(Number(t.fees) || 0)}</td>
@@ -1186,8 +1198,8 @@
           <td>${comHtml}</td>
           <td>${payHtml}</td>
           <td class="td-ticker" title="${esc(it.name || it.ticker)}"><strong>${esc(it.ticker)}</strong><div class="ticker-name-sub">${esc(it.name && it.name !== it.ticker ? it.name : '')}</div></td>
-          <td><span class="pf-class-badge ${esc(it.assetClass)}">${esc(fmtAssetClass(it.assetClass))}</span></td>
-          <td>${esc(DIV_LABELS[it.type] || it.type)}</td>
+          <td><span class="pf-class-badge ${esc(sanitizeCssToken(it.assetClass))}">${esc(fmtAssetClass(it.assetClass))}</span></td>
+          <td>${esc(Object.hasOwn(DIV_LABELS, it.type) ? DIV_LABELS[it.type] : (it.type || '—'))}</td>
           <td>${fmtQty(it.quantity)}</td>
           <td class="pf-money" title="${esc(unitTitle)}">${fmtUnitDiv(it.unitValue)}</td>
           <td class="pf-money txt-green"><strong>${fmtMoney(it.netTotal)}</strong>${totSub}</td>
@@ -1210,8 +1222,8 @@
       <tr>
         <td>${esc(d.payDate)}</td>
         <td class="td-ticker"><strong>${esc(d.ticker)}</strong></td>
-        <td><span class="pf-class-badge ${esc(d.assetClass)}">${esc(fmtAssetClass(d.assetClass))}</span></td>
-        <td>${esc(DIV_LABELS[d.type] || d.type)}</td>
+        <td><span class="pf-class-badge ${esc(sanitizeCssToken(d.assetClass))}">${esc(fmtAssetClass(d.assetClass))}</span></td>
+        <td>${esc(Object.hasOwn(DIV_LABELS, d.type) ? DIV_LABELS[d.type] : (d.type || '—'))}</td>
         <td>${d.quantity ? fmtQty(d.quantity) : '—'}</td>
         <td class="pf-money">${d.unitValue ? fmtUnitDiv(d.unitValue) : '—'}</td>
         <td class="pf-money txt-green"><strong>${fmtMoney(Number(d.netValue))}</strong></td>
@@ -1308,7 +1320,7 @@
       const insights = dash.insights || [];
       strip.innerHTML = insights.length > 0
         ? insights.map(ins => `
-          <div class="pf-insight-chip ${esc(ins.level)}">
+          <div class="pf-insight-chip ${esc(sanitizeCssToken(ins.level, 'info'))}">
             <strong>${esc(ins.title)}</strong>
             <span>${esc(ins.text)}</span>
           </div>
@@ -1362,8 +1374,12 @@
   function resetPortfolioUi() {
     pfState.dashboard = null;
     pfState.privacy = false;
+    pfState.lastWebPrompt = '';
+    pfState.rentChartCtx = null;
+    pfState.chartPayloads = { evo: [], div: [] };
     pfState.expandedGroups.clear();
     pfState.pendingB3File = null;
+    document.body.classList.remove('privacy-on');
     const pv = el('portfolioView');
     if (pv) pv.classList.remove('privacy-on');
     const pb = el('pfBtnPrivacy');
@@ -1371,9 +1387,33 @@
       pb.classList.remove('active');
       pb.innerHTML = ICON_EYE;
     }
-    ['pfAssetGroups', 'pfTxTbody', 'pfDivTbody', 'pfUpDivTbody', 'pfInsightsStrip'].forEach(id => {
+    const tt = el('pfChartTooltip');
+    if (tt) { tt.classList.add('hidden'); tt.innerHTML = ''; }
+    [
+      'pfAssetGroups', 'pfTxTbody', 'pfDivTbody', 'pfUpDivTbody', 'pfInsightsStrip',
+      'pfAiBody', 'pfChartEvolution', 'pfChartClass', 'pfChartStockSeg', 'pfChartFiiDist',
+      'pfChartDividends', 'pfRentChart', 'pfSpark12m', 'pfSparkTotal',
+      'pfRentTableTbody', 'pfRebalanceTableWrap', 'pfImportResult'
+    ].forEach(id => {
       const node = el(id);
       if (node) node.innerHTML = '';
+    });
+    [
+      'pfKpiTotal', 'pfKpiInvested', 'pfKpiProfit', 'pfKpiCapGain', 'pfKpiDivTotal',
+      'pfKpiDiv12m', 'pfKpiDivTotal2', 'pfKpiYoc', 'pfKpiTwr12m', 'pfKpiTwrTotal',
+      'pfUpTotalNet', 'pfUpNext30d', 'pfUpGuaranteed', 'pfRentKpiTotal', 'pfRentKpi12m',
+      'pfRentKpiMonth', 'pfRentKpiTotalDetails', 'pfRentKpi12mDetails', 'pfRentKpiMonthDetails',
+      'pfKpiVarInline'
+    ].forEach(id => {
+      const node = el(id);
+      if (node) node.textContent = '—';
+    });
+    if (el('pfB3FileInput')) el('pfB3FileInput').value = '';
+    if (el('pfSelectedFileName')) el('pfSelectedFileName').textContent = 'Nenhum arquivo selecionado';
+    if (el('pfBtnConfirmB3')) el('pfBtnConfirmB3').disabled = true;
+    ['txModal', 'divModal', 'pfAiModal'].forEach(id => {
+      const m = el(id);
+      if (m) m.classList.add('hidden');
     });
     const content = el('portfolioContent');
     if (content) content.classList.add('hidden');
@@ -1458,12 +1498,14 @@
     if (privacyBtn) {
       privacyBtn.addEventListener('click', () => {
         pfState.privacy = !pfState.privacy;
-        el('portfolioView').classList.toggle('privacy-on', pfState.privacy);
+        document.body.classList.toggle('privacy-on', pfState.privacy);
         privacyBtn.classList.toggle('active', pfState.privacy);
         privacyBtn.innerHTML = pfState.privacy ? ICON_EYE_OFF : ICON_EYE;
         const label = pfState.privacy ? 'Mostrar valores monetários' : 'Ocultar valores monetários';
         privacyBtn.setAttribute('aria-label', label);
         privacyBtn.setAttribute('title', label);
+        const tt = el('pfChartTooltip');
+        if (tt) tt.classList.add('hidden');
       });
     }
 
@@ -1563,37 +1605,43 @@
     const tt = el('pfChartTooltip');
     if (pfContent && tt) {
       const formatTooltip = (kind, raw) => {
+        const maskMoney = (v) => (pfState.privacy ? 'R$ •••••' : fmtMoney(v));
         if (kind === 'donut') {
           let obj = {};
           try { obj = JSON.parse(String(raw || '{}')); } catch { return ''; }
           const safeClr = sanitizeCssColor(obj.c, '#64748b');
+          const valStr = pfState.privacy ? 'R$ •••••' : String(obj.v || '');
           return `<div style="display:flex;align-items:center;gap:6px;margin-bottom:3px;"><span class="pf-dot" style="background:${esc(safeClr)}"></span><strong>${esc(obj.l || '')}</strong></div>
-            <div class="pf-tt-row"><span>Valor:</span><strong>${esc(obj.v || '')}</strong></div>
+            <div class="pf-tt-row"><span>Valor:</span><strong>${esc(valStr)}</strong></div>
             <div class="pf-tt-row"><span>Fatia:</span><strong>${esc(obj.p || '')}</strong></div>`;
         }
-        const parts = String(raw || '').split('|');
         if (kind === 'evo') {
-          const [lbl, invS, eqS, diffS] = parts;
-          const inv = Number(invS) || 0, eq = Number(eqS) || 0, diff = Number(diffS) || 0;
+          const idx = Number(raw);
+          const item = (pfState.chartPayloads.evo || [])[idx];
+          if (!item) return '';
+          const inv = Number(item.inv) || 0, eq = Number(item.eq) || 0, diff = Number(item.diff) || 0;
           const pct = inv > 0 ? (diff / inv) * 100 : 0;
           const dCls = diff >= 0 ? 'txt-green' : 'txt-red';
-          return `<div style="margin-bottom:4px;"><strong>${esc(lbl)}</strong></div>
-            <div class="pf-tt-row"><span>Valor aplicado:</span><span>${fmtMoney(inv)}</span></div>
-            <div class="pf-tt-row"><span>${diff >= 0 ? 'Ganho de capital:' : 'Desvalorização:'}</span><strong class="${dCls}">${diff >= 0 ? '+' : ''}${fmtMoney(diff)} (${fmtPct(pct)})</strong></div>
-            <div class="pf-tt-row" style="border-top:1px solid rgba(148,163,184,0.2);margin-top:3px;padding-top:3px;"><span>Patrimônio:</span><strong>${fmtMoney(eq)}</strong></div>`;
+          const diffDisp = pfState.privacy ? 'R$ •••••' : `${diff >= 0 ? '+' : ''}${fmtMoney(diff)}`;
+          return `<div style="margin-bottom:4px;"><strong>${esc(item.label)}</strong></div>
+            <div class="pf-tt-row"><span>Valor aplicado:</span><span>${maskMoney(inv)}</span></div>
+            <div class="pf-tt-row"><span>${diff >= 0 ? 'Ganho de capital:' : 'Desvalorização:'}</span><strong class="${dCls}">${diffDisp} (${fmtPct(pct)})</strong></div>
+            <div class="pf-tt-row" style="border-top:1px solid rgba(148,163,184,0.2);margin-top:3px;padding-top:3px;"><span>Patrimônio:</span><strong>${maskMoney(eq)}</strong></div>`;
         }
         if (kind === 'div') {
-          const [lbl, totS, acS, fiiS, etfS, bdrS, outS] = parts;
+          const idx = Number(raw);
+          const item = (pfState.chartPayloads.div || [])[idx];
+          if (!item) return '';
           const rows = [
-            ['Ações', Number(acS) || 0],
-            ['FIIs', Number(fiiS) || 0],
-            ['ETFs', Number(etfS) || 0],
-            ['BDRs', Number(bdrS) || 0],
-            ['Outros', Number(outS) || 0]
+            ['Ações', Number(item.acao) || 0],
+            ['FIIs', Number(item.fii) || 0],
+            ['ETFs', Number(item.etf) || 0],
+            ['BDRs', Number(item.bdr) || 0],
+            ['Outros', Number(item.outros) || 0]
           ].filter(r => r[1] > 0);
-          return `<div style="margin-bottom:4px;"><strong>Proventos • ${esc(lbl)}</strong></div>
-            ${rows.map(r => `<div class="pf-tt-row"><span>${r[0]}:</span><span>${fmtMoney(r[1])}</span></div>`).join('')}
-            <div class="pf-tt-row" style="border-top:1px solid rgba(148,163,184,0.2);margin-top:3px;padding-top:3px;"><span>Total:</span><strong class="txt-green">${fmtMoney(Number(totS) || 0)}</strong></div>`;
+          return `<div style="margin-bottom:4px;"><strong>Proventos • ${esc(item.label)}</strong></div>
+            ${rows.map(r => `<div class="pf-tt-row"><span>${r[0]}:</span><span>${maskMoney(r[1])}</span></div>`).join('')}
+            <div class="pf-tt-row" style="border-top:1px solid rgba(148,163,184,0.2);margin-top:3px;padding-top:3px;"><span>Total:</span><strong class="txt-green">${maskMoney(Number(item.total) || 0)}</strong></div>`;
         }
         if (kind === 'rent') {
           const ctx = pfState.rentChartCtx;
@@ -1603,7 +1651,7 @@
             const val = Number(s.vals[idx] || 0);
             const vCls = val > 0.005 ? 'txt-green' : (val < -0.005 ? 'txt-red' : '');
             const sign = val > 0.005 ? '+' : '';
-            return `<div class="pf-tt-row"><span style="display:inline-flex;align-items:center;gap:6px;"><span class="pf-dot" style="background:${esc(s.color)}"></span>${esc(s.shortLabel)}:</span><strong class="${vCls}">${sign}${fmtPct(val)}</strong></div>`;
+            return `<div class="pf-tt-row"><span style="display:inline-flex;align-items:center;gap:6px;"><span class="pf-dot" style="background:${esc(sanitizeCssColor(s.color, '#94a3b8'))}"></span>${esc(s.shortLabel)}:</span><strong class="${vCls}">${sign}${fmtPct(val)}</strong></div>`;
           }).join('');
           return `<div style="margin-bottom:4px;"><strong>${esc(ctx.xLabels[idx])}</strong></div>${rows}`;
         }
@@ -1625,7 +1673,7 @@
         line.setAttribute('visibility', 'visible');
         dots.innerHTML = ctx.seriesDefs.map(s => {
           const y = ctx.yAt(Number(s.vals[idx] || 0));
-          return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.8" fill="#0f1626" stroke="${esc(s.color)}" stroke-width="2"/>`;
+          return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.8" fill="#0f1626" stroke="${esc(sanitizeCssColor(s.color, '#94a3b8'))}" stroke-width="2"/>`;
         }).join('');
       };
       let lastTtKey = '';
@@ -1705,7 +1753,7 @@
       const tr = e.target.closest('tr[data-pf-ticker]');
       if (!tr || tr.dataset.pfClass !== 'acao') return;
       const tk = tr.dataset.pfTicker;
-      if (window.ValuationApp.state.stocks.some(s => s.ticker === tk)) {
+      if (window.ValuationApp && typeof window.ValuationApp.hasStock === 'function' && window.ValuationApp.hasStock(tk)) {
         window.ValuationApp.openStockDetail(tk);
       } else {
         toast(`Ativo ${tk} não está na lista principal de valuation.`);
@@ -1809,7 +1857,7 @@
       const method = editId ? 'PUT' : 'POST';
       const resp = await fetch(url, {
         method,
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ValuationIA' },
         body: JSON.stringify(payload)
       });
       if (resp.ok) {
@@ -1835,7 +1883,10 @@
       if (delBtn) {
         if (!window.confirm('Tem certeza que deseja excluir este lançamento?')) return;
         try {
-          const resp = await fetch(`/api/portfolio/transactions/${encodeURIComponent(delBtn.dataset.txDel)}`, { method: 'DELETE' });
+          const resp = await fetch(`/api/portfolio/transactions/${encodeURIComponent(delBtn.dataset.txDel)}`, {
+            method: 'DELETE',
+            headers: { 'X-Requested-With': 'ValuationIA' }
+          });
           if (resp.ok) { toast('Lançamento removido.'); loadPortfolioDashboard(false); }
           else toast('Erro ao remover lançamento.');
         } catch (err) {
@@ -1862,7 +1913,7 @@
       };
       const resp = await fetch('/api/portfolio/dividends', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ValuationIA' },
         body: JSON.stringify(payload)
       });
       if (resp.ok) {
@@ -1878,7 +1929,10 @@
       if (delBtn) {
         if (!window.confirm('Tem certeza que deseja excluir este provento?')) return;
         try {
-          const resp = await fetch(`/api/portfolio/dividends/${encodeURIComponent(delBtn.dataset.divDel)}`, { method: 'DELETE' });
+          const resp = await fetch(`/api/portfolio/dividends/${encodeURIComponent(delBtn.dataset.divDel)}`, {
+            method: 'DELETE',
+            headers: { 'X-Requested-With': 'ValuationIA' }
+          });
           if (resp.ok) { toast('Provento excluído.'); loadPortfolioDashboard(false); }
           else toast('Erro ao excluir provento.');
         } catch (err) {
@@ -1926,7 +1980,10 @@
       const btn = el('pfBtnSyncDivs');
       btn.disabled = true; btn.textContent = 'Sincronizando...';
       try {
-        const resp = await fetch('/api/portfolio/dividends/sync', { method: 'POST' });
+        const resp = await fetch('/api/portfolio/dividends/sync', {
+          method: 'POST',
+          headers: { 'X-Requested-With': 'ValuationIA' }
+        });
         const r = await resp.json().catch(() => ({}));
         if (!resp.ok || r.ok === false) {
           toast('Erro ao sincronizar proventos: ' + (r.detail || r.error || `HTTP ${resp.status}`));
@@ -1952,7 +2009,7 @@
       try {
         const tResp = await fetch('/api/portfolio/targets', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ValuationIA' },
           body: JSON.stringify({ byClass })
         });
         if (!tResp.ok) {
@@ -1961,7 +2018,7 @@
         }
         const resp = await fetch('/api/portfolio/rebalance', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ValuationIA' },
           body: JSON.stringify({ contribution, byClass })
         });
         if (!resp.ok) {
@@ -1970,7 +2027,7 @@
         }
         const reb = await resp.json();
       el('pfRebalanceTableWrap').innerHTML = `
-        <div class="muted-note" style="margin-bottom:8px;">Aporte: <strong>${fmtMoney(reb.contribution)}</strong> • Patrimônio projetado: <strong>${fmtMoney(reb.projectedTotal)}</strong></div>
+        <div class="muted-note" style="margin-bottom:8px;">Aporte: <strong class="pf-money">${fmtMoney(reb.contribution)}</strong> • Patrimônio projetado: <strong class="pf-money">${fmtMoney(reb.projectedTotal)}</strong></div>
         <div class="table-scroll">
           <table class="intel-table">
             <thead><tr><th>Classe</th><th>Atual %</th><th>Meta %</th><th>Desvio</th><th>Sugestão R$</th><th>Ativos</th></tr></thead>
@@ -2032,7 +2089,11 @@
       let resp;
       let res = {};
       try {
-        resp = await fetch('/api/portfolio/import-b3', { method: 'POST', body: fd });
+        resp = await fetch('/api/portfolio/import-b3', {
+          method: 'POST',
+          headers: { 'X-Requested-With': 'ValuationIA' },
+          body: fd
+        });
         res = await resp.json().catch(() => ({}));
       } catch (err) {
         box.innerHTML = `<div class="txt-red"><strong>Erro de conexão ao enviar arquivo:</strong> ${esc(err.message)}</div>`;
@@ -2045,14 +2106,15 @@
         return;
       }
       const fmtTitle = res.formatLabel || res.formatDetected || 'Desconhecido';
-      const liqInfo = res.liquidacaoSkipped > 0 ? ` | Liquidações ignoradas: <strong>${res.liquidacaoSkipped}</strong>` : '';
+      const liqN = Number(res.liquidacaoSkipped) || 0;
+      const liqInfo = liqN > 0 ? ` | Liquidações ignoradas: <strong>${liqN}</strong>` : '';
       const txSample = (res.sampleTransactions || []).slice(0, 5);
       const divSample = (res.sampleDividends || []).slice(0, 5);
       const previewTxHtml = preview && txSample.length
-        ? `<div style="margin-top:8px;font-size:12px;"><strong>Amostra de lançamentos:</strong><ul style="margin:4px 0 0 18px;padding:0;">${txSample.map(t => `<li>${esc(t.date)} • ${esc(t.operation)} • <strong>${esc(t.ticker)}</strong> <span class="pf-class-badge ${esc(t.assetClass)}">${esc(fmtAssetClass(t.assetClass))}</span> • ${fmtQty(t.quantity)} × ${fmtMoney(Number(t.unitPrice))}</li>`).join('')}</ul></div>`
+        ? `<div style="margin-top:8px;font-size:12px;"><strong>Amostra de lançamentos:</strong><ul style="margin:4px 0 0 18px;padding:0;">${txSample.map(t => `<li>${esc(t.date)} • ${esc(t.operation)} • <strong>${esc(t.ticker)}</strong> <span class="pf-class-badge ${esc(sanitizeCssToken(t.assetClass))}">${esc(fmtAssetClass(t.assetClass))}</span> • ${fmtQty(t.quantity)} × ${fmtMoney(Number(t.unitPrice))}</li>`).join('')}</ul></div>`
         : '';
       const previewDivHtml = preview && divSample.length
-        ? `<div style="margin-top:8px;font-size:12px;"><strong>Amostra de proventos:</strong><ul style="margin:4px 0 0 18px;padding:0;">${divSample.map(d => `<li>${esc(d.payDate)} • ${esc(d.type)} • <strong>${esc(d.ticker)}</strong> <span class="pf-class-badge ${esc(d.assetClass)}">${esc(fmtAssetClass(d.assetClass))}</span> • ${fmtMoney(Number(d.netValue))}</li>`).join('')}</ul></div>`
+        ? `<div style="margin-top:8px;font-size:12px;"><strong>Amostra de proventos:</strong><ul style="margin:4px 0 0 18px;padding:0;">${divSample.map(d => `<li>${esc(d.payDate)} • ${esc(d.type)} • <strong>${esc(d.ticker)}</strong> <span class="pf-class-badge ${esc(sanitizeCssToken(d.assetClass))}">${esc(fmtAssetClass(d.assetClass))}</span> • ${fmtMoney(Number(d.netValue))}</li>`).join('')}</ul></div>`
         : '';
       box.innerHTML = `
         <strong>${preview ? 'Pré-visualização' : 'Importação Concluída'}:</strong> <span>${esc(fmtTitle)}</span> <code>(${esc(res.formatDetected)})</code><br/>
@@ -2076,7 +2138,10 @@
       modal.classList.remove('hidden');
       body.innerHTML = '<p>Analisando carteira consolidada (diversificação, proventos e valuations)...</p>';
       try {
-        const resp = await fetch('/api/portfolio/ai-analyze', { method: 'POST' });
+        const resp = await fetch('/api/portfolio/ai-analyze', {
+          method: 'POST',
+          headers: { 'X-Requested-With': 'ValuationIA' }
+        });
         const res = await resp.json().catch(() => ({}));
         if (!resp.ok) {
           body.innerHTML = `<div class="ai-warn-box">Falha na análise: ${esc(res.detail || res.error || `HTTP ${resp.status}`)}</div>`;

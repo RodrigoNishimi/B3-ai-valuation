@@ -28,7 +28,7 @@ from backend.database import (
 )
 from backend.market_data import create_async_client, get_bcb_selic
 from backend.storage import read_json_file, write_json_file
-from backend.time_utils import BRT, now_brt, sanitize_http_url, today_brt
+from backend.time_utils import BRT, is_safe_url_ticker, now_brt, sanitize_http_url, today_brt
 from backend.valuation import (
     compute_default_stock_valuations,
     format_pt_num,
@@ -163,7 +163,9 @@ async def get_fii_classification_map(
     fii_tickers: list[str],
     force_refresh: bool = False,
 ) -> dict[str, dict[str, str]]:
-    clean_tks = sorted({str(t or "").strip().upper() for t in fii_tickers if str(t or "").strip()})
+    clean_tks = sorted(
+        {str(t or "").strip().upper() for t in fii_tickers if is_safe_url_ticker(t)}
+    )[:150]
     if not clean_tks:
         return {}
 
@@ -189,9 +191,12 @@ async def get_fii_classification_map(
 
         async def _fetch_one(client: httpx.AsyncClient, tk: str) -> tuple[str, dict[str, Any] | None]:
             async with sem:
+                if not is_safe_url_ticker(tk):
+                    return tk, None
                 try:
+                    safe_tk = _url_quote(tk.lower(), safe="")
                     resp = await client.get(
-                        f"https://investidor10.com.br/fiis/{tk.lower()}/",
+                        f"https://investidor10.com.br/fiis/{safe_tk}/",
                         headers={
                             "User-Agent": (
                                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -556,7 +561,7 @@ async def get_tesouro_direto_history(
     cache: dict[str, Any] = load_tiered_dict_cache(root_dir, cache_path, "tesouro_history_cache", max_age_hours=72.0)
     now = time.time()
     ttl_sec = 12.0 * 3600.0
-    effective_earliest = earliest_date or (today_brt() - timedelta(days=365 * 6))
+    effective_earliest = max(earliest_date or (today_brt() - timedelta(days=365 * 6)), date(2002, 1, 1))
     earliest_iso = effective_earliest.strftime("%Y-%m-%d")
 
     to_fetch: list[str] = []
@@ -594,6 +599,8 @@ async def get_tesouro_direto_history(
                         if not line:
                             continue
                         line_count += 1
+                        if line_count > 300_000:
+                            break
                         if line_count == 1:
                             continue
                         parts = line.split(";")
@@ -673,8 +680,8 @@ async def get_crypto_quotes_brl(
     now = time.time()
     ttl_sec = 300.0  # 5 min
 
-    req_syms = [s.strip().upper() for s in (symbols or list(CRYPTO_SYMBOLS.keys())) if s and s.strip()]
-    req_syms = list(dict.fromkeys(req_syms))
+    req_syms = [s.strip().upper() for s in (symbols or list(CRYPTO_SYMBOLS.keys())) if is_safe_url_ticker(s)]
+    req_syms = list(dict.fromkeys(req_syms))[:150]
     cached_items: dict[str, dict[str, Any]] = cache.get("items") if isinstance(cache.get("items"), dict) else {}
     cache_fresh = (not force_refresh) and ((now - float(cache.get("fetchedAt") or 0.0)) < ttl_sec)
 
@@ -729,11 +736,14 @@ async def get_crypto_quotes_brl(
         still_missing = [s for s in missing if s not in fetched]
 
         async def _fallback_one(tk: str) -> tuple[str, dict[str, Any] | None]:
+            if not is_safe_url_ticker(tk):
+                return tk, None
+            safe_tk = _url_quote(tk, safe="")
             meta = CRYPTO_SYMBOLS.get(tk) or {}
             name = str(meta.get("name") or tk)
             # Mercado Bitcoin
             try:
-                r = await client.get(f"https://www.mercadobitcoin.net/api/{tk}/ticker/", timeout=6.0)
+                r = await client.get(f"https://www.mercadobitcoin.net/api/{safe_tk}/ticker/", timeout=6.0)
                 if r.status_code == 200:
                     price = parse_pt_number(((r.json() or {}).get("ticker") or {}).get("last"))
                     if price is not None and price > 0:
@@ -751,7 +761,7 @@ async def get_crypto_quotes_brl(
                 pass
             # AwesomeAPI
             try:
-                r = await client.get(f"https://economia.awesomeapi.com.br/json/last/{tk}-BRL", timeout=6.0)
+                r = await client.get(f"https://economia.awesomeapi.com.br/json/last/{safe_tk}-BRL", timeout=6.0)
                 if r.status_code == 200:
                     key = f"{tk}BRL"
                     price = parse_pt_number(((r.json() or {}).get(key) or {}).get("bid"))
@@ -950,9 +960,12 @@ async def search_assets(
 
 
 async def _fetch_yahoo_quote_quick(client: httpx.AsyncClient, tk: str) -> dict[str, Any] | None:
+    if not is_safe_url_ticker(tk):
+        return None
     try:
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{tk}.SA?interval=1d&range=5d"
-        resp = await client.get(url, timeout=8.0)
+        safe_tk = _url_quote(tk.strip().upper(), safe="")
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{safe_tk}.SA"
+        resp = await client.get(url, params={"interval": "1d", "range": "5d"}, timeout=8.0)
         resp.raise_for_status()
         meta = resp.json()["chart"]["result"][0]["meta"]
         price = parse_pt_number(meta.get("regularMarketPrice"))
@@ -987,7 +1000,8 @@ async def fetch_live_quotes_for_tickers(
 
     for raw_tk in set(t.strip().upper() for t in tickers if t and t.strip()):
         if raw_tk in CRYPTO_SYMBOLS or raw_tk in crypto_set:
-            need_crypto.append(raw_tk)
+            if is_safe_url_ticker(raw_tk):
+                need_crypto.append(raw_tk)
             continue
 
         st = stocks_by_tk.get(raw_tk)
@@ -1005,7 +1019,7 @@ async def fetch_live_quotes_for_tickers(
                 "logo": st.get("logo") or "",
                 "source": "stocks_cache",
             }
-            if force_refresh:
+            if force_refresh and is_safe_url_ticker(raw_tk):
                 need_yahoo.append(raw_tk)
         elif fii:
             quotes[raw_tk] = {
@@ -1018,7 +1032,7 @@ async def fetch_live_quotes_for_tickers(
                 "logo": (br.get("logo") if br else "") or "",
                 "source": "fundamentus_fii",
             }
-            if force_refresh or quotes[raw_tk]["price"] <= 0:
+            if (force_refresh or quotes[raw_tk]["price"] <= 0) and is_safe_url_ticker(raw_tk):
                 need_yahoo.append(raw_tk)
         elif br and br.get("price"):
             quotes[raw_tk] = {
@@ -1031,9 +1045,9 @@ async def fetch_live_quotes_for_tickers(
                 "logo": br.get("logo") or "",
                 "source": "brapi",
             }
-            if force_refresh:
+            if force_refresh and is_safe_url_ticker(raw_tk):
                 need_yahoo.append(raw_tk)
-        else:
+        elif is_safe_url_ticker(raw_tk):
             need_yahoo.append(raw_tk)
 
     if need_crypto:
@@ -1328,7 +1342,7 @@ async def get_portfolio_price_history(
     force_refresh: bool = False,
     crypto_tickers: set[str] | None = None,
 ) -> dict[str, dict[str, float]]:
-    clean_tks = sorted({str(t or "").strip().upper() for t in tickers if str(t or "").strip()})
+    clean_tks = sorted({str(t or "").strip().upper() for t in tickers if is_safe_url_ticker(t)})[:150]
     if not clean_tks:
         return {}
 
@@ -1359,10 +1373,13 @@ async def get_portfolio_price_history(
         async def _fetch_one(client: httpx.AsyncClient, tk: str) -> tuple[str, dict[str, float]]:
             async with hist_sem:
                 if tk in CRYPTO_SYMBOLS or tk in crypto_set:
+                    if not is_safe_url_ticker(tk):
+                        return tk, {}
+                    safe_tk = _url_quote(tk, safe="")
                     # 1) Primary: Binance daily klines in BRL
                     try:
-                        url = f"https://api.binance.com/api/v3/klines?symbol={tk}BRL&interval=1d&limit=1000"
-                        resp = await client.get(url, timeout=10.0)
+                        url = "https://api.binance.com/api/v3/klines"
+                        resp = await client.get(url, params={"symbol": f"{tk}BRL", "interval": "1d", "limit": 1000}, timeout=10.0)
                         if resp.status_code == 200:
                             rows = resp.json()
                             if isinstance(rows, list) and rows:
@@ -1381,7 +1398,7 @@ async def get_portfolio_price_history(
                     # 2) Fallback: Yahoo {tk}-USD * BRL=X
                     try:
                         usd_s, fx_s = await asyncio.gather(
-                            _fetch_yahoo_chart(client, f"{tk}-USD", rng, timeout=10.0),
+                            _fetch_yahoo_chart(client, f"{safe_tk}-USD", rng, timeout=10.0),
                             _fetch_yahoo_chart(client, "BRL=X", rng, timeout=10.0),
                         )
                         if usd_s and fx_s:
@@ -1399,7 +1416,7 @@ async def get_portfolio_price_history(
                     return tk, {}
 
                 try:
-                    series = await _fetch_yahoo_chart(client, f"{tk}.SA", rng, timeout=10.0)
+                    series = await _fetch_yahoo_chart(client, f"{_url_quote(tk, safe='')}.SA", rng, timeout=10.0)
                     return tk, series
                 except Exception as exc:
                     logger.warning("Yahoo history failed for %s: %s", tk, exc)
@@ -2233,8 +2250,10 @@ async def get_upcoming_dividends_catalog(
     eligible = {
         str(tk).strip().upper(): str(ac).strip().lower()
         for tk, ac in tickers_by_class.items()
-        if str(tk).strip() and str(ac).strip().lower() in ("acao", "fii", "bdr", "etf")
+        if is_safe_url_ticker(tk) and str(ac).strip().lower() in ("acao", "fii", "bdr", "etf")
     }
+    if len(eligible) > 150:
+        eligible = dict(sorted(eligible.items())[:150])
     if not eligible:
         return {}
 
@@ -2272,12 +2291,15 @@ async def get_upcoming_dividends_catalog(
 
         async def _fetch_one(client: httpx.AsyncClient, tk: str, ac: str) -> tuple[str, list[dict[str, Any]] | None]:
             async with sem:
+                if not is_safe_url_ticker(tk):
+                    return tk, None
+                safe_tk_lower = _url_quote(tk.lower(), safe="")
                 # 1) Primary: Investidor10 HTML table
                 slug = i10_slug_map.get(ac)
                 if slug:
                     try:
                         resp = await client.get(
-                            f"https://investidor10.com.br/{slug}/{tk.lower()}/",
+                            f"https://investidor10.com.br/{slug}/{safe_tk_lower}/",
                             headers=hdrs,
                             timeout=8.0,
                         )
@@ -2318,7 +2340,8 @@ async def get_upcoming_dividends_catalog(
                 if si_slug:
                     try:
                         resp = await client.get(
-                            f"https://statusinvest.com.br/{si_slug}/companytickerprovents?ticker={tk}&chartProventsType=2",
+                            f"https://statusinvest.com.br/{si_slug}/companytickerprovents",
+                            params={"ticker": tk, "chartProventsType": 2},
                             headers=hdrs,
                             timeout=8.0,
                         )
@@ -2553,8 +2576,10 @@ async def _fetch_paid_dividends_history_for_tickers(
     eligible = {
         str(tk).strip().upper(): str(ac).strip().lower()
         for tk, ac in tickers_by_class.items()
-        if str(tk).strip() and str(ac).strip().lower() in ("acao", "fii", "bdr", "etf")
+        if is_safe_url_ticker(tk) and str(ac).strip().lower() in ("acao", "fii", "bdr", "etf")
     }
+    if len(eligible) > 150:
+        eligible = dict(sorted(eligible.items())[:150])
     if not eligible:
         return {}
 
@@ -2571,12 +2596,15 @@ async def _fetch_paid_dividends_history_for_tickers(
 
     async def _fetch_one(client: httpx.AsyncClient, tk: str, ac: str) -> tuple[str, list[dict[str, Any]]]:
         async with sem:
+            if not is_safe_url_ticker(tk):
+                return tk, []
+            safe_tk_lower = _url_quote(tk.lower(), safe="")
             # 1) Primary: Investidor10 HTML table (exact Data-Com + Data Pagto + Tipo + Valor)
             slug = i10_slug_map.get(ac)
             if slug:
                 try:
                     resp = await client.get(
-                        f"https://investidor10.com.br/{slug}/{tk.lower()}/",
+                        f"https://investidor10.com.br/{slug}/{safe_tk_lower}/",
                         headers=hdrs,
                         timeout=8.0,
                     )
@@ -2611,7 +2639,8 @@ async def _fetch_paid_dividends_history_for_tickers(
             if si_slug:
                 try:
                     resp = await client.get(
-                        f"https://statusinvest.com.br/{si_slug}/companytickerprovents?ticker={tk}&chartProventsType=2",
+                        f"https://statusinvest.com.br/{si_slug}/companytickerprovents",
+                        params={"ticker": tk, "chartProventsType": 2},
                         headers=hdrs,
                         timeout=8.0,
                     )
@@ -3921,8 +3950,8 @@ def export_portfolio_csv(holdings: list[dict[str, Any]]) -> bytes:
         return str(v).replace(".", ",")
 
     def _safe_txt(v: Any) -> str:
-        s = str(v or "").replace("\r", " ").replace("\n", " ").strip()
-        if s and s[0] in ("=", "+", "-", "@"):
+        s = str(v or "").replace("\r", " ").replace("\n", " ").replace("\t", " ").strip()
+        if s and s[0] in ("=", "+", "-", "@", "|"):
             s = "'" + s
         return s
 

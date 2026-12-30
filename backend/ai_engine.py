@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import math
 import os
 import re
+import socket
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -22,11 +25,67 @@ from backend.public_intel import (
     get_batch_ranking_intel,
     get_stock_public_intel,
 )
-from backend.storage import ensure_directory, read_json_file, write_json_file
+from backend.storage import ensure_directory, read_json_file, scrub_secrets, write_json_file
 from backend.time_utils import fmt_brt_datetime, today_brt_iso
 from backend.valuation import format_pt_num, get_quant_ai_assessment, parse_pt_number
 
 _SAFE_MODEL_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+_SAFE_GENERIC_MODEL_RE = re.compile(r"^[a-zA-Z0-9._:/-]{1,120}$")
+
+
+def _is_cloud_env() -> bool:
+    db_url = os.getenv("DATABASE_URL", "").strip().lower()
+    return os.getenv("VERCEL") == "1" or db_url.startswith(("postgres://", "postgresql://"))
+
+
+def validate_ollama_url(url: str) -> str:
+    raw = str(url or "").strip().rstrip("/")
+    if not raw:
+        raw = "http://localhost:11434"
+    if _is_cloud_env():
+        raise ValueError("Provedor Ollama local não está disponível no ambiente em nuvem.")
+    parsed = urlparse(raw)
+    if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost"):
+        raise ValueError("URL do Ollama permitida apenas em http://localhost:<porta> ou http://127.0.0.1:<porta>.")
+    if parsed.username or parsed.password or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError("URL do Ollama inválida.")
+    port = parsed.port or 11434
+    if port < 1 or port > 65535:
+        raise ValueError("Porta do Ollama inválida.")
+    return f"http://{parsed.hostname}:{port}"
+
+
+def validate_webhook_url(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError("Webhook URL deve usar HTTPS e hostname válido.")
+    if parsed.username or parsed.password:
+        raise ValueError("Webhook URL não pode conter credenciais embutidas.")
+    host = parsed.hostname
+    if host.lower() == "localhost" or host.lower().endswith((".local", ".internal")):
+        raise ValueError("Webhook URL não pode apontar para hosts locais ou internos.")
+    try:
+        ip_literal = ipaddress.ip_address(host)
+        if not ip_literal.is_global:
+            raise ValueError("Webhook URL não pode apontar para endereços IP privados ou locais.")
+    except ValueError as exc:
+        if "privados" in str(exc):
+            raise
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+        except OSError as dns_exc:
+            raise ValueError("Não foi possível resolver o hostname do webhook.") from dns_exc
+        if not infos:
+            raise ValueError("Hostname do webhook inválido.")
+        for info in infos:
+            ip_str = info[4][0]
+            ip_obj = ipaddress.ip_address(ip_str)
+            if not ip_obj.is_global:
+                raise ValueError("Webhook URL resolveu para endereço IP privado ou reservado.")
+    return raw
 
 
 def get_gemini_request_settings(
@@ -205,7 +264,7 @@ async def invoke_gemini_generate(
                     api_key, settings["model"], prompt, max_output_tokens, temperature,
                     thinking_level, use_thinking_config, retry_on_503 - 1, retry_on_empty, attempt_503 + 1,
                 )
-            raise RuntimeError(ex_msg)
+            raise RuntimeError(scrub_secrets(ex_msg, (api_key,)))
 
         data = resp.json()
         text = extract_gemini_text(data)
@@ -252,7 +311,10 @@ async def invoke_gemini_generate(
         raise
     except Exception as exc:
         raise RuntimeError(
-            format_http_error_pt(exc_msg=str(exc), timeout_sec=timeout_sec, model_name=settings["model"])
+            scrub_secrets(
+                format_http_error_pt(exc_msg=str(exc), timeout_sec=timeout_sec, model_name=settings["model"]),
+                (api_key,),
+            )
         )
 
 
@@ -265,6 +327,8 @@ async def _invoke_openai_compatible_llm(
     system_prompt: str,
     max_output_tokens: int = 700,
 ) -> dict[str, Any]:
+    if not _SAFE_GENERIC_MODEL_RE.fullmatch(str(model or "")):
+        raise RuntimeError("Nome de modelo inválido.")
     body = {
         "model": model,
         "temperature": 0.35,
@@ -274,13 +338,17 @@ async def _invoke_openai_compatible_llm(
             {"role": "user", "content": prompt},
         ],
     }
+    raw_auth = str(headers.get("Authorization") or "").replace("Bearer ", "").strip()
     t0 = time.perf_counter()
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.post(endpoint, headers=headers, json=body)
         if resp.status_code >= 400:
             raise RuntimeError(
-                format_http_error_pt(status_code=resp.status_code, api_msg=resp.text[:250], timeout_sec=30, model_name=model)
+                scrub_secrets(
+                    format_http_error_pt(status_code=resp.status_code, api_msg=resp.text[:250], timeout_sec=30, model_name=model),
+                    (raw_auth,),
+                )
             )
         data = resp.json()
         choices = data.get("choices") or []
@@ -298,7 +366,9 @@ async def _invoke_openai_compatible_llm(
     except RuntimeError:
         raise
     except Exception as exc:
-        raise RuntimeError(format_http_error_pt(exc_msg=str(exc), timeout_sec=30, model_name=model))
+        raise RuntimeError(
+            scrub_secrets(format_http_error_pt(exc_msg=str(exc), timeout_sec=30, model_name=model), (raw_auth,))
+        )
 
 
 async def invoke_external_llm(
@@ -365,17 +435,19 @@ async def invoke_external_llm(
         )
 
     if provider == "ollama":
-        db_url = os.getenv("DATABASE_URL", "").strip().lower()
-        if os.getenv("VERCEL") == "1" or db_url.startswith(("postgres://", "postgresql://")):
-            raise RuntimeError("Provedor Ollama local não está disponível no ambiente em nuvem.")
-        base = str(config.get("ollamaUrl") or "http://localhost:11434").rstrip("/")
-        model = str(config.get("model") or "llama3.1")
+        base = validate_ollama_url(str(config.get("ollamaUrl") or "http://localhost:11434"))
+        model = str(config.get("model") or "llama3.1").strip()
+        if not _SAFE_GENERIC_MODEL_RE.fullmatch(model):
+            raise RuntimeError("Nome de modelo inválido.")
         body = {"model": model, "stream": False, "messages": [{"role": "user", "content": prompt}]}
         t0 = time.perf_counter()
-        async with httpx.AsyncClient(timeout=45.0) as client:
-            resp = await client.post(f"{base}/api/chat", json=body)
-            resp.raise_for_status()
-            data = resp.json()
+        try:
+            async with httpx.AsyncClient(timeout=45.0, follow_redirects=False) as client:
+                resp = await client.post(f"{base}/api/chat", json=body)
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception as exc:
+            raise RuntimeError(scrub_secrets(f"Falha ao conectar ao Ollama local ({type(exc).__name__}).")) from exc
         return {
             "text": str(data["message"]["content"]),
             "modelUsed": model,
@@ -661,6 +733,7 @@ async def test_ai_connection(config: dict[str, Any], root_dir: str | Path = "") 
             "error": None,
         }
     except Exception as exc:
+        api_key = str(config.get("apiKey") or "")
         return {
             "ok": False,
             "provider": provider,
@@ -670,7 +743,7 @@ async def test_ai_connection(config: dict[str, Any], root_dir: str | Path = "") 
             "usage": None,
             "fallbackUsed": False,
             "quota": get_ai_quota_status(root_dir=root_dir, config=config),
-            "error": str(exc),
+            "error": scrub_secrets(str(exc), (api_key,)),
         }
 
 
@@ -691,6 +764,8 @@ async def invoke_ai_analysis(
     override_model = str(payload.get("overrideModel") or "").strip()
     effective_cfg = dict(config)
     if override_model:
+        if not _SAFE_GENERIC_MODEL_RE.fullmatch(override_model):
+            raise ValueError("Modelo alternativo inválido.")
         cfg_model = override_model
         cfg_think = ""
         effective_cfg.update(
@@ -1049,13 +1124,14 @@ async def invoke_ai_analysis(
 
 
 async def send_webhook_alert(webhook_url: str, message: str) -> dict[str, Any]:
-    url = str(webhook_url or "").strip()
-    if not url:
+    raw_url = str(webhook_url or "").strip()
+    if not raw_url:
         return {"sent": False, "reason": "Webhook URL não configurada."}
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(url, json={"content": message, "text": message})
+        safe_url = validate_webhook_url(raw_url)
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+            resp = await client.post(safe_url, json={"content": message, "text": message})
             resp.raise_for_status()
         return {"sent": True}
     except Exception as exc:
-        return {"sent": False, "reason": str(exc)}
+        return {"sent": False, "reason": scrub_secrets(str(exc))}

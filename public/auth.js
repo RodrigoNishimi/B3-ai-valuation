@@ -74,8 +74,8 @@
     if (authed && u) {
       const avEl = el('userAvatar');
       if (avEl) {
-        const safeAvatarUrl = window.ValuationCore
-          ? window.ValuationCore.sanitizeHttpUrl(u.avatarUrl)
+        const safeAvatarUrl = window.ValuationCore && typeof window.ValuationCore.sanitizeImageUrl === 'function'
+          ? window.ValuationCore.sanitizeImageUrl(u.avatarUrl)
           : '';
         if (safeAvatarUrl) {
           const img = document.createElement('img');
@@ -101,6 +101,19 @@
       const hasPw = u.hasPassword !== false;
       if (curPwInp) curPwInp.classList.toggle('hidden', !hasPw);
       if (savePwBtn) savePwBtn.textContent = hasPw ? 'Alterar Senha da Conta' : 'Definir Senha da Conta';
+    } else {
+      const avEl = el('userAvatar');
+      if (avEl) avEl.replaceChildren();
+      if (el('userShortName')) el('userShortName').textContent = '';
+      if (el('userMenuFullName')) el('userMenuFullName').textContent = '';
+      if (el('userMenuEmail')) el('userMenuEmail').textContent = '';
+      if (el('cfgAccName')) el('cfgAccName').value = '';
+      if (el('cfgAccEmail')) el('cfgAccEmail').textContent = '--';
+      if (el('cfgAccCurPw')) el('cfgAccCurPw').value = '';
+      if (el('cfgAccNewPw')) el('cfgAccNewPw').value = '';
+      if (el('cfgAccStatus')) el('cfgAccStatus').textContent = '';
+      const gBadge = el('cfgAccGoogleBadge');
+      if (gBadge) gBadge.classList.add('hidden');
     }
 
     const gate = el('authGateCard');
@@ -119,7 +132,7 @@
   }
 
   function notifyListeners() {
-    const snap = { ...authState };
+    const snap = { ...authState, user: authState.user ? { ...authState.user } : null };
     if (window.ValuationApp && typeof window.ValuationApp.onAuthChanged === 'function') {
       window.ValuationApp.onAuthChanged(snap);
     }
@@ -233,7 +246,7 @@
         try {
           const resp = await fetch('/api/auth/login', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ValuationIA' },
             body: JSON.stringify({
               email: el('authLoginEmail').value.trim(),
               password: el('authLoginPassword').value
@@ -269,6 +282,10 @@
         e.preventDefault();
         const pw = el('authRegPassword').value;
         const pw2 = el('authRegPasswordConfirm').value;
+        if (pw.length < 8) {
+          setStatus('A senha deve ter pelo menos 8 caracteres.');
+          return;
+        }
         if (pw !== pw2) {
           setStatus('As senhas digitadas não coincidem.');
           return;
@@ -280,7 +297,7 @@
         try {
           const resp = await fetch('/api/auth/register', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ValuationIA' },
             body: JSON.stringify({
               name: el('authRegName').value.trim(),
               email: el('authRegEmail').value.trim(),
@@ -318,19 +335,28 @@
         if (menuDd) menuDd.classList.add('hidden');
         const mBtn = el('userMenuBtn');
         if (mBtn) mBtn.setAttribute('aria-expanded', 'false');
+        let logoutOk = false;
         try {
-          await fetch('/api/auth/logout', { method: 'POST' });
-        } catch {}
+          const lResp = await fetch('/api/auth/logout', {
+            method: 'POST',
+            headers: { 'X-Requested-With': 'ValuationIA' }
+          });
+          logoutOk = lResp.ok;
+        } catch {
+          logoutOk = false;
+        }
+        if (!logoutOk) {
+          toast('Aviso: falha ao encerrar sessão no servidor. Feche o navegador ou tente sair novamente.');
+          return;
+        }
         authState.authenticated = false;
         authState.user = null;
         if (el('authLoginForm')) el('authLoginForm').reset();
         if (el('authRegisterForm')) el('authRegisterForm').reset();
-        if (el('cfgAccCurPw')) el('cfgAccCurPw').value = '';
-        if (el('cfgAccNewPw')) el('cfgAccNewPw').value = '';
-        if (el('cfgAccStatus')) el('cfgAccStatus').textContent = '';
         switchAuthTab('login');
-        await refreshSession();
+        applyAuthUi();
         notifyListeners();
+        await refreshSession();
         toast('Você saiu da sua conta.');
       });
     }
@@ -344,7 +370,7 @@
         try {
           const resp = await fetch('/api/auth/profile', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ValuationIA' },
             body: JSON.stringify({ name: newName })
           });
           const res = await resp.json().catch(() => ({}));
@@ -365,35 +391,48 @@
     }
 
     const savePwBtn = el('btnSaveAccPassword');
-    if (savePwBtn) {
-      savePwBtn.addEventListener('click', async () => {
-        const statusEl = el('cfgAccStatus');
-        savePwBtn.disabled = true;
-        try {
-          const resp = await fetch('/api/auth/password', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              currentPassword: el('cfgAccCurPw').value,
-              newPassword: el('cfgAccNewPw').value
-            })
-          });
-          const res = await resp.json().catch(() => ({}));
-          if (resp.ok && res.ok) {
-            el('cfgAccCurPw').value = '';
-            el('cfgAccNewPw').value = '';
-            authState.user = res.user;
-            if (statusEl) { statusEl.textContent = 'Senha alterada!'; statusEl.className = 'txt-green'; }
-            toast('Senha da conta alterada com sucesso!');
-          } else {
-            if (statusEl) { statusEl.textContent = res.error || 'Erro ao alterar senha.'; statusEl.className = 'txt-red'; }
-          }
-        } catch (err) {
-          if (statusEl) { statusEl.textContent = 'Erro de conexão: ' + err.message; statusEl.className = 'txt-red'; }
-        } finally {
-          savePwBtn.disabled = false;
+    const pwForm = el('cfgAccPwForm');
+    const handleSavePassword = async () => {
+      const statusEl = el('cfgAccStatus');
+      const newPw = el('cfgAccNewPw').value;
+      if (newPw.length < 8) {
+        if (statusEl) { statusEl.textContent = 'A nova senha deve ter pelo menos 8 caracteres.'; statusEl.className = 'txt-red'; }
+        return;
+      }
+      if (savePwBtn) savePwBtn.disabled = true;
+      try {
+        const resp = await fetch('/api/auth/password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ValuationIA' },
+          body: JSON.stringify({
+            currentPassword: el('cfgAccCurPw').value,
+            newPassword: newPw
+          })
+        });
+        const res = await resp.json().catch(() => ({}));
+        if (resp.ok && res.ok) {
+          el('cfgAccCurPw').value = '';
+          el('cfgAccNewPw').value = '';
+          authState.user = res.user;
+          applyAuthUi();
+          if (statusEl) { statusEl.textContent = 'Senha alterada!'; statusEl.className = 'txt-green'; }
+          toast('Senha da conta alterada com sucesso!');
+        } else {
+          if (statusEl) { statusEl.textContent = res.error || 'Erro ao alterar senha.'; statusEl.className = 'txt-red'; }
         }
+      } catch (err) {
+        if (statusEl) { statusEl.textContent = 'Erro de conexão: ' + err.message; statusEl.className = 'txt-red'; }
+      } finally {
+        if (savePwBtn) savePwBtn.disabled = false;
+      }
+    };
+    if (pwForm) {
+      pwForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        handleSavePassword();
       });
+    } else if (savePwBtn) {
+      savePwBtn.addEventListener('click', handleSavePassword);
     }
   }
 
@@ -403,7 +442,7 @@
       const ok = qs.get('auth');
       const err = qs.get('auth_error');
       if (!ok && !err) return;
-      if (ok === 'google_ok') {
+      if (ok === 'google_ok' && authState.authenticated) {
         setTimeout(() => toast('Login com Google concluído com sucesso!'), 250);
       } else if (err) {
         const map = {
@@ -412,7 +451,7 @@
           google_state: 'Sessão de autenticação Google expirada ou inválida. Tente novamente.',
           google_failed: 'Não foi possível concluir o login com Google. Tente novamente em instantes.'
         };
-        setStatus(map[err] || 'Falha ao autenticar com Google.');
+        setStatus(Object.hasOwn(map, err) ? map[err] : 'Falha ao autenticar com Google.');
       }
       window.history.replaceState({}, '', window.location.pathname);
     } catch {}
@@ -427,7 +466,7 @@
   window.ValuationAuth = {
     ready: readyPromise,
     isAuthenticated: () => Boolean(authState.authenticated && authState.user),
-    getState: () => ({ ...authState }),
+    getState: () => ({ ...authState, user: authState.user ? { ...authState.user } : null }),
     refreshSession,
     applyAuthUi,
     goToAuth

@@ -295,7 +295,7 @@
       <div class="detail-topbar">
         <button id="btnBackRanking" class="btn btn-secondary">← Voltar ao Ranking</button>
         <div class="detail-identity">
-          <img id="dLogo" class="ticker-logo-lg" alt="" style="display:none;" />
+          <img id="dLogo" class="ticker-logo-lg" alt="" referrerpolicy="no-referrer" style="display:none;" />
           <div>
             <div class="detail-title-row">
               <h1 id="dTicker">--</h1>
@@ -574,16 +574,16 @@
                   <span id="cfgAccGoogleBadge" class="cfg-google-badge hidden">Conta Google vinculada</span>
                 </div>
               </div>
-              <div class="cfg-account-pw">
+              <form id="cfgAccPwForm" class="cfg-account-pw" autocomplete="on">
                 <div class="form-row-2">
-                  <input id="cfgAccCurPw" type="password" class="inp-full" placeholder="Senha atual" />
-                  <input id="cfgAccNewPw" type="password" class="inp-full" placeholder="Nova senha (mín. 6)" />
+                  <input id="cfgAccCurPw" type="password" class="inp-full" placeholder="Senha atual" autocomplete="current-password" maxlength="128" />
+                  <input id="cfgAccNewPw" type="password" class="inp-full" placeholder="Nova senha (mín. 8)" autocomplete="new-password" minlength="8" maxlength="128" />
                 </div>
                 <div class="cfg-account-actions">
-                  <button type="button" id="btnSaveAccPassword" class="btn btn-secondary btn-sm">Alterar Senha da Conta</button>
+                  <button type="submit" id="btnSaveAccPassword" class="btn btn-secondary btn-sm">Alterar Senha da Conta</button>
                   <span id="cfgAccStatus" class="muted-note"></span>
                 </div>
-              </div>
+              </form>
             </div>
           </div>
 
@@ -598,7 +598,7 @@
               <li>Envie o arquivo abaixo — o extrato de <strong>Movimentação</strong> já inclui compras, vendas, Tesouro Direto, proventos e eventos corporativos, com deduplicação automática.</li>
             </ol>
             <div class="pf-dropzone" id="pfDropzone">
-              <input type="file" id="pfB3FileInput" accept=".xlsx,.xlsm,.csv" />
+              <input type="file" id="pfB3FileInput" accept=".xlsx,.csv" />
               <p>Arraste ou selecione o arquivo <code>.xlsx</code> / <code>.csv</code> da B3</p>
               <span id="pfSelectedFileName" class="muted-note">Nenhum arquivo selecionado</span>
             </div>
@@ -662,7 +662,7 @@
           <div class="form-group" id="cfgKeyGroup">
             <label>Chave de API <span id="cfgKeyStatus" class="muted-note"></span></label>
             <div class="ai-test-row">
-              <input id="cfgApiKey" type="password" class="inp-full" placeholder="Cole sua chave gratuita aqui (armazenada com criptografia na sua conta)" />
+              <input id="cfgApiKey" name="ai_provider_api_key" type="password" class="inp-full" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" maxlength="512" placeholder="Cole sua chave gratuita aqui (armazenada com criptografia na sua conta)" />
               <button type="button" id="btnTestAi" class="btn btn-secondary">Testar Conexão IA</button>
             </div>
             <div id="cfgAiTestResult" class="ai-test-status hidden"></div>
@@ -724,7 +724,7 @@
               </div>
               <div class="form-group">
                 <label for="webPromptUserNotes">Observações / Perfil do Investidor (opcional)</label>
-                <input id="webPromptUserNotes" type="text" class="inp-full" placeholder="Ex: Foco em dividendos mensais, já tenho 25% em bancos, horizonte 5+ anos..." />
+                <input id="webPromptUserNotes" type="text" class="inp-full" autocomplete="off" placeholder="Ex: Foco em dividendos mensais, já tenho 25% em bancos, horizonte 5+ anos..." />
               </div>
             </div>
 
@@ -787,11 +787,11 @@
           <form id="authLoginForm" class="auth-form" autocomplete="on">
             <div class="form-group">
               <label for="authLoginEmail">E-mail</label>
-              <input id="authLoginEmail" type="email" class="inp-full" placeholder="voce@exemplo.com" required />
+              <input id="authLoginEmail" type="email" class="inp-full" autocomplete="username" maxlength="254" placeholder="voce@exemplo.com" required />
             </div>
             <div class="form-group">
               <label for="authLoginPassword">Senha</label>
-              <input id="authLoginPassword" type="password" class="inp-full" placeholder="Sua senha" required />
+              <input id="authLoginPassword" type="password" class="inp-full" autocomplete="current-password" maxlength="128" placeholder="Sua senha" required />
             </div>
             <button type="submit" id="btnAuthLogin" class="btn btn-primary auth-submit-btn">Entrar</button>
           </form>
@@ -799,20 +799,20 @@
           <form id="authRegisterForm" class="auth-form hidden" autocomplete="on">
             <div class="form-group">
               <label for="authRegName">Nome</label>
-              <input id="authRegName" type="text" class="inp-full" placeholder="Ex: Rodrigo" minlength="2" required />
+              <input id="authRegName" type="text" class="inp-full" autocomplete="name" placeholder="Ex: Rodrigo" minlength="2" maxlength="120" required />
             </div>
             <div class="form-group">
               <label for="authRegEmail">E-mail</label>
-              <input id="authRegEmail" type="email" class="inp-full" placeholder="voce@exemplo.com" required />
+              <input id="authRegEmail" type="email" class="inp-full" autocomplete="email" maxlength="254" placeholder="voce@exemplo.com" required />
             </div>
             <div class="form-row-2">
               <div class="form-group">
                 <label for="authRegPassword">Senha</label>
-                <input id="authRegPassword" type="password" class="inp-full" placeholder="Mín. 6 caracteres" minlength="6" required />
+                <input id="authRegPassword" type="password" class="inp-full" autocomplete="new-password" placeholder="Mín. 8 caracteres" minlength="8" maxlength="128" required />
               </div>
               <div class="form-group">
                 <label for="authRegPasswordConfirm">Confirmar Senha</label>
-                <input id="authRegPasswordConfirm" type="password" class="inp-full" placeholder="Repita a senha" minlength="6" required />
+                <input id="authRegPasswordConfirm" type="password" class="inp-full" autocomplete="new-password" placeholder="Repita a senha" minlength="8" maxlength="128" required />
               </div>
             </div>
             <button type="submit" id="btnAuthRegister" class="btn btn-primary auth-submit-btn">Criar Conta</button>
@@ -1253,7 +1253,7 @@
                 <hr class="modal-sep" />
                 <div class="form-group">
                   <label for="pfContribAmount">Valor do Próximo Aporte (R$)</label>
-                  <input type="text" id="pfContribAmount" class="inp-full" value="2.000,00" />
+                  <input type="text" id="pfContribAmount" class="inp-full pf-money" autocomplete="off" value="2.000,00" />
                 </div>
                 <button type="button" id="pfBtnCalcRebalance" class="btn btn-primary">Salvar Metas &amp; Calcular</button>
               </div>
@@ -1332,18 +1332,18 @@
             </div>
             <div class="form-group">
               <label for="txQty">Quantidade</label>
-              <input type="text" id="txQty" class="inp-full" value="1" inputmode="decimal" placeholder="Ex: 10 ou 0,00050000" title="Aceita frações muito pequenas (até 10 casas decimais, ex: 0,00005000 BTC)" />
+              <input type="text" id="txQty" class="inp-full" value="1" inputmode="decimal" autocomplete="off" placeholder="Ex: 10 ou 0,00050000" title="Aceita frações muito pequenas (até 10 casas decimais, ex: 0,00005000 BTC)" />
             </div>
             <div class="form-group">
               <label for="txPrice">Preço Unit. / Valor (R$)</label>
-              <input type="text" id="txPrice" class="inp-full" placeholder="0,00" />
+              <input type="text" id="txPrice" class="inp-full" autocomplete="off" placeholder="0,00" />
             </div>
           </div>
 
           <div class="form-row-2">
             <div class="form-group">
               <label for="txFees">Taxas / Corretagem (R$)</label>
-              <input type="text" id="txFees" class="inp-full" value="0,00" />
+              <input type="text" id="txFees" class="inp-full" autocomplete="off" value="0,00" />
             </div>
             <div class="form-group">
               <label for="txSector">Setor (opcional)</label>
@@ -1424,7 +1424,7 @@
           </div>
           <div class="form-group">
             <label for="divNetVal">Total Líquido Recebido (R$)</label>
-            <input type="text" id="divNetVal" class="inp-full" placeholder="0,00" />
+            <input type="text" id="divNetVal" class="inp-full" autocomplete="off" placeholder="0,00" />
           </div>
         </div>
         <div class="modal-ftr">
