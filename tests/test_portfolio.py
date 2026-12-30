@@ -275,6 +275,11 @@ def test_portfolio_fastapi_crud_import_lock_and_export(tmp_path: Path, monkeypat
     )
 
     client = TestClient(app_mod.app)
+    r_reg = client.post(
+        "/api/auth/register",
+        json={"name": "Teste", "email": "pf1@teste.com", "password": "Password123"},
+    )
+    assert r_reg.status_code == 200
 
     # Vault status
     st = client.get("/api/portfolio/vault-status")
@@ -478,6 +483,11 @@ def test_b3_combined_negociacao_then_movimentacao_auto_skips_liquidacao(tmp_path
     monkeypatch.setattr(app_mod, "get_brapi_multi_catalog", AsyncMock(return_value={"ABTC11": {"ticker": "ABTC11", "name": "BTG Bitcoin ETF", "assetClass": "etf"}}))
 
     client = TestClient(app_mod.app)
+    r_reg = client.post(
+        "/api/auth/register",
+        json={"name": "Teste", "email": "b3@teste.com", "password": "Password123"},
+    )
+    assert r_reg.status_code == 200
     neg_bytes = _corrupt_xlsx_dimension_to_a1(
         _make_xlsx_bytes(
             ["Data do Negócio", "Tipo de Movimentação", "Instituição", "Código de Negociação", "Quantidade", "Preço", "Valor"],
@@ -756,6 +766,11 @@ def test_crypto_lookup_and_tiny_btc_quantities(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(app_mod, "ROOT_DIR", tmp_path)
     monkeypatch.setattr(app_mod, "CACHE_PATH", tmp_path / "data" / "stocks_cache.json")
     client = TestClient(app_mod.app)
+    r_reg = client.post(
+        "/api/auth/register",
+        json={"name": "Teste", "email": "crypto@teste.com", "password": "Password123"},
+    )
+    assert r_reg.status_code == 200
 
     r_add = client.post(
         "/api/portfolio/transactions",
@@ -1390,22 +1405,29 @@ def test_active_portfolio_tickers_endpoint_and_lock(tmp_path: Path, monkeypatch:
 
     monkeypatch.setattr(app_mod, "ROOT_DIR", tmp_path)
     monkeypatch.setattr(app_mod, "CACHE_PATH", tmp_path / "data" / "stocks_cache.json")
+    client = TestClient(app_mod.app)
+    r_reg = client.post(
+        "/api/auth/register",
+        json={"name": "Teste", "email": "tickers@teste.com", "password": "Password123"},
+    )
+    assert r_reg.status_code == 200
+    from backend.auth import lock_user_vault, set_user_vault_password, write_user_portfolio
+    uid = r_reg.json()["user"]["id"]
     vault = default_vault_data()
     vault["transactions"] = txs
-    write_vault(tmp_path, vault)
+    write_user_portfolio(tmp_path, uid, vault)
 
-    client = TestClient(app_mod.app)
     r_open = client.get("/api/portfolio/tickers")
     assert r_open.status_code == 200
     assert r_open.json()["locked"] is False
     assert r_open.json()["stockTickers"] == ["PETR4"]
     assert "VALE3" not in r_open.json()["tickers"]
 
-    set_vault_password(tmp_path, "", "SenhaTeste123")
-    lock_vault(tmp_path)
+    set_user_vault_password(tmp_path, uid, "", "SenhaTeste123")
+    lock_user_vault(tmp_path, uid)
     r_locked = client.get("/api/portfolio/tickers")
     assert r_locked.status_code == 200
-    assert r_locked.json() == {"locked": True, "tickers": [], "stockTickers": []}
+    assert r_locked.json() == {"authenticated": True, "locked": True, "tickers": [], "stockTickers": []}
 
 
 def test_stock_holding_logo_fallback() -> None:

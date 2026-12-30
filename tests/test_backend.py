@@ -373,6 +373,11 @@ def test_fastapi_endpoints() -> None:
         tag = home.text[home.text.index(marker) : home.text.index("/>", home.text.index(marker))]
         assert 'value="' not in tag, f"Filter input {fid} should default to empty"
     assert home.text.index('id="shownCount"') > home.text.index('id="rankingPagination"')
+    assert 'id="authGateCard"' in home.text
+    assert 'src="/auth.js"' in home.text
+    auth_js = client.get("/auth.js")
+    assert auth_js.status_code == 200 and "ValuationAuth" in auth_js.text
+    assert client.get("/api/portfolio/dashboard").status_code == 401
 
     core = client.get("/valuation_core.js")
     assert core.status_code == 200 and "buildWebAiRankingPrompt" in core.text

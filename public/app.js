@@ -1270,6 +1270,9 @@ async function runRankingAi(forceRefresh = false, overrideModel = null) {
 
 // ===== Persistence =====
 async function saveUserState() {
+  if (window.ValuationAuth && !window.ValuationAuth.isAuthenticated()) {
+    return;
+  }
   try {
     await fetch('/api/user-state', {
       method: 'POST',
@@ -1280,6 +1283,10 @@ async function saveUserState() {
 }
 
 function toggleFavorite(ticker) {
+  if (window.ValuationAuth && !window.ValuationAuth.isAuthenticated()) {
+    showToast('Faça login para salvar ações favoritas na sua conta.');
+    return;
+  }
   const arr = state.userState.favorites || [];
   const i = arr.indexOf(ticker);
   if (i >= 0) arr.splice(i, 1); else arr.push(ticker);
@@ -1372,28 +1379,53 @@ function hydrateMarketPayload(data) {
   applyFiltersAndRender();
 }
 
+async function refreshUserScopedData() {
+  const [userRes, cfgRes, pfTksRes] = await Promise.all([
+    fetch('/api/user-state'),
+    fetch('/api/config'),
+    fetch('/api/portfolio/tickers').catch(() => null)
+  ]);
+  state.userState = await userRes.json();
+  state.config = await cfgRes.json();
+  state.realPortfolioTickers = new Set();
+  if (pfTksRes && pfTksRes.ok) {
+    const pfData = await pfTksRes.json().catch(() => null);
+    if (pfData && Array.isArray(pfData.tickers)) {
+      state.realPortfolioTickers = new Set(pfData.tickers.map(t => String(t || '').trim().toUpperCase()).filter(Boolean));
+    }
+  }
+}
+
 async function initApp() {
   try {
-    const [stocksRes, userRes, cfgRes, pfTksRes] = await Promise.all([
-      fetch('/api/stocks'),
-      fetch('/api/user-state'),
-      fetch('/api/config'),
-      fetch('/api/portfolio/tickers').catch(() => null)
-    ]);
-    state.userState = await userRes.json();
-    state.config = await cfgRes.json();
-    if (pfTksRes && pfTksRes.ok) {
-      const pfData = await pfTksRes.json().catch(() => null);
-      if (pfData && Array.isArray(pfData.tickers)) {
-        state.realPortfolioTickers = new Set(pfData.tickers.map(t => String(t || '').trim().toUpperCase()).filter(Boolean));
-      }
+    if (window.ValuationAuth && window.ValuationAuth.ready) {
+      await window.ValuationAuth.ready;
     }
+    const [stocksRes] = await Promise.all([
+      fetch('/api/stocks'),
+      refreshUserScopedData()
+    ]);
     const market = await stocksRes.json();
     hydrateMarketPayload(market);
     setupAutoSyncTimer();
   } catch (err) {
     showToast('Erro ao carregar dados iniciais: ' + err.message);
   }
+}
+
+async function onAuthChanged() {
+  try {
+    await refreshUserScopedData();
+    setupAutoSyncTimer();
+    const pv = document.getElementById('portfolioView');
+    const inPortfolio = pv && !pv.classList.contains('hidden');
+    const authed = Boolean(window.ValuationAuth && window.ValuationAuth.isAuthenticated());
+    document.querySelectorAll('.portfolio-only').forEach(node => {
+      node.classList.toggle('hidden', !inPortfolio || !authed);
+    });
+    applyFiltersAndRender();
+    if (state.currentTicker) syncDetailActionButtons();
+  } catch {}
 }
 
 // ===== Event Bindings =====
@@ -1902,7 +1934,8 @@ function switchMainView(viewName) {
     node.classList.toggle('hidden', viewName === 'portfolio');
   });
   document.querySelectorAll('.portfolio-only').forEach(node => {
-    node.classList.toggle('hidden', viewName !== 'portfolio');
+    const authed = !window.ValuationAuth || window.ValuationAuth.isAuthenticated();
+    node.classList.toggle('hidden', viewName !== 'portfolio' || !authed);
   });
 }
 
@@ -1911,6 +1944,7 @@ window.ValuationApp = {
   showToast,
   switchMainView,
   setRealPortfolioTickers,
+  onAuthChanged,
   mdToHtml,
   escapeHtml,
   state

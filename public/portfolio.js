@@ -1229,7 +1229,7 @@
         <strong>Status:</strong> ${vs.locked ? 'Bloqueado' : 'Ativo e Desbloqueado'}<br/>
         <strong>Criptografia:</strong> ${esc(vs.algorithm)}<br/>
         <strong>Proteção da Chave:</strong> ${esc(vs.keyProtection)}<br/>
-        <strong>Arquivo Local:</strong> <code>data/portfolio_vault.enc</code> ${vs.hasVaultFile ? '(criado)' : '(será criado no 1º lançamento)'}
+        <strong>Armazenamento:</strong> ${esc(vs.storageBackend || 'SQLite Local')} ${vs.hasVaultFile ? '(ativo)' : '(será criado no 1º lançamento)'}
       `;
     }
     const lockBtn = el('pfBtnLockVault');
@@ -1349,8 +1349,17 @@
   }
 
   async function loadPortfolioDashboard(refreshQuotes = false) {
+    if (window.ValuationAuth && !window.ValuationAuth.isAuthenticated()) {
+      return;
+    }
     try {
       const resp = await fetch(`/api/portfolio/dashboard${refreshQuotes ? '?refresh_quotes=1' : ''}`);
+      if (resp.status === 401) {
+        if (window.ValuationAuth && typeof window.ValuationAuth.refreshSession === 'function') {
+          await window.ValuationAuth.refreshSession();
+        }
+        return;
+      }
       if (resp.status === 423) {
         el('portfolioContent').classList.add('hidden');
         el('vaultLockCard').classList.remove('hidden');
@@ -1364,6 +1373,30 @@
     } catch (err) {
       toast('Erro ao carregar carteira: ' + err.message);
     }
+  }
+
+  function resetPortfolioUi() {
+    pfState.dashboard = null;
+    pfState.privacy = false;
+    pfState.expandedGroups.clear();
+    pfState.pendingB3File = null;
+    const pv = el('portfolioView');
+    if (pv) pv.classList.remove('privacy-on');
+    const pb = el('pfBtnPrivacy');
+    if (pb) {
+      pb.classList.remove('active');
+      pb.innerHTML = ICON_EYE;
+    }
+    ['pfAssetGroups', 'pfTxTbody', 'pfDivTbody', 'pfUpDivTbody', 'pfInsightsStrip'].forEach(id => {
+      const node = el(id);
+      if (node) node.innerHTML = '';
+    });
+    const secBox = el('pfSecStatusBox');
+    if (secBox) secBox.textContent = 'Faça login para visualizar o status de segurança do cofre.';
+    const content = el('portfolioContent');
+    if (content) content.classList.add('hidden');
+    const lockCard = el('vaultLockCard');
+    if (lockCard) lockCard.classList.add('hidden');
   }
 
   function switchPfTab(tabName) {
@@ -2085,19 +2118,41 @@
   }
 
   async function refreshVaultStatus() {
+    if (window.ValuationAuth && !window.ValuationAuth.isAuthenticated()) {
+      const secBox = el('pfSecStatusBox');
+      if (secBox) secBox.textContent = 'Faça login para visualizar o status de segurança do cofre.';
+      return;
+    }
     try {
       const resp = await fetch('/api/portfolio/vault-status');
       if (resp.ok) renderVaultStatusUI(await resp.json());
     } catch {}
   }
 
+  function onAuthChanged(authSnap) {
+    if (authSnap && authSnap.authenticated) {
+      loadPortfolioDashboard(false);
+    } else {
+      resetPortfolioUi();
+    }
+  }
+
   window.ValuationPortfolio = {
     refreshQuotes: () => loadPortfolioDashboard(true),
-    refreshVaultStatus
+    refreshVaultStatus,
+    onAuthChanged
   };
 
   bindPortfolioEvents();
-  if (!el('portfolioView').classList.contains('hidden')) {
+  if (window.ValuationAuth && window.ValuationAuth.ready) {
+    window.ValuationAuth.ready.then((snap) => {
+      if (snap && snap.authenticated) {
+        loadPortfolioDashboard(false);
+      } else {
+        resetPortfolioUi();
+      }
+    });
+  } else if (!el('portfolioView').classList.contains('hidden')) {
     loadPortfolioDashboard(false);
   }
 })();

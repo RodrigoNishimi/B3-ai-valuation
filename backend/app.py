@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import math
 import mimetypes
+import os
 import time
 import uuid
 from datetime import datetime
@@ -23,7 +24,34 @@ from backend.ai_engine import (
     test_ai_connection,
     test_ai_quota_allowance,
 )
+from backend.auth import (
+    authenticate_user,
+    change_user_password,
+    clear_session_cookie,
+    get_current_user_from_request,
+    get_user_count,
+    get_user_vault_status,
+    has_legacy_local_vault,
+    lock_user_vault,
+    read_user_config,
+    read_user_portfolio,
+    read_user_state,
+    register_user,
+    set_session_cookie,
+    set_user_vault_password,
+    unlock_user_vault,
+    update_user_profile,
+    user_quota_root,
+    write_user_config,
+    write_user_portfolio,
+    write_user_state,
+)
 from backend.b3_importer import parse_b3_file
+from backend.database import (
+    get_storage_backend_label,
+    read_db_market_cache,
+    write_db_market_cache,
+)
 from backend.market_data import (
     get_bcb_selic,
     get_stock_deep_dive,
@@ -48,149 +76,96 @@ from backend.portfolio_engine import (
 from backend.public_intel import get_stock_public_intel
 from backend.storage import (
     ensure_directory,
-    get_default_user_state,
-    load_config,
+    get_default_config,
     mask_api_key,
     read_json_file,
-    save_config,
-    write_json_file,
+    resolve_runtime_root,
     write_server_log,
 )
 from backend.valuation import export_ranking_csv, parse_pt_number
-from backend.vault import (
-    VaultLockedError,
-    get_vault_status,
-    lock_vault,
-    read_vault,
-    set_vault_password,
-    unlock_vault,
-    write_vault,
-)
+from backend.vault import VaultLockedError
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = ensure_directory(ROOT_DIR / "data")
-PUBLIC_DIR = ensure_directory(ROOT_DIR / "public")
+PUBLIC_DIR = ROOT_DIR / "public"
+DATA_DIR = ROOT_DIR / "data"
 CACHE_PATH = DATA_DIR / "stocks_cache.json"
 USER_STATE_PATH = DATA_DIR / "user_state.json"
 
-if not USER_STATE_PATH.exists():
-    write_json_file(USER_STATE_PATH, get_default_user_state())
+app = FastAPI(title="B3 AI Valuation API", version="3.0.0")
 
-app = FastAPI(title="ValuationIA • B3 API", version="2.0.0")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type"],
-)
-
-
-@app.middleware("http")
-async def no_store_headers(request: Request, call_next):
-    try:
-        response = await call_next(request)
-    except Exception as exc:
-        write_server_log(ROOT_DIR, f"HTTP 500 ({request.url.path}): {exc}")
-        return JSONResponse(status_code=500, content={"error": str(exc)})
-    response.headers["Cache-Control"] = "no-store"
-    return response
-
-
-@app.get("/api/health")
-async def api_health() -> dict[str, Any]:
-    cache = read_json_file(CACHE_PATH)
-    selic = cache.get("selic") if isinstance(cache, dict) and cache.get("selic") else (await get_bcb_selic())["rate"]
-    return {
-        "ok": True,
-        "backend": "python-fastapi",
-        "selic": selic,
-        "cachedCount": int(cache.get("count") or 0) if isinstance(cache, dict) else 0,
-        "updatedAt": cache.get("updatedAt") if isinstance(cache, dict) else None,
-    }
-
-
-@app.get("/api/stocks")
-async def api_stocks() -> dict[str, Any]:
-    cache = None
-    if CACHE_PATH.exists():
-        age_hours = (time.time() - CACHE_PATH.stat().st_mtime) / 3600.0
-        if age_hours < 24.0:
-            cache = read_json_file(CACHE_PATH)
-    if not isinstance(cache, dict) or not cache.get("stocks"):
-        cache = await sync_all_market_data(ROOT_DIR)
-    return cache
-
-
-@app.post("/api/sync")
-async def api_sync() -> dict[str, Any]:
-    return await sync_all_market_data(ROOT_DIR)
-
-
-@app.get("/api/validate")
-async def api_validate(live: str = "0") -> dict[str, Any]:
-    return await test_market_data_quality(ROOT_DIR, include_live=(live == "1"))
-
-
-@app.get("/api/stock")
-async def api_stock(ticker: str = "") -> dict[str, Any]:
-    if not ticker or not ticker.strip():
-        raise HTTPException(status_code=400, detail="Parâmetro 'ticker' obrigatório.")
-    tk = ticker.strip().upper()
-    cache = read_json_file(CACHE_PATH)
-    base = None
-    if isinstance(cache, dict):
-        for s in cache.get("stocks") or []:
-            if s.get("ticker") == tk:
-                base = s
-                break
-    deep = await get_stock_deep_dive(ROOT_DIR, tk)
-    return {"ticker": tk, "base": base, "deepDive": deep}
-
-
-@app.get("/api/intel")
-async def api_intel(ticker: str = "", refresh: str = "0") -> dict[str, Any]:
-    if not ticker or not ticker.strip():
-        raise HTTPException(status_code=400, detail="Parâmetro 'ticker' obrigatório.")
-    tk = ticker.strip().upper()
-    company_name = ""
-    cache = read_json_file(CACHE_PATH)
-    if isinstance(cache, dict):
-        for s in cache.get("stocks") or []:
-            if s.get("ticker") == tk and s.get("companyName"):
-                company_name = str(s["companyName"])
-                break
-    return await get_stock_public_intel(
-        root_dir=ROOT_DIR,
-        ticker=tk,
-        company_name=company_name,
-        include_proventos=True,
-        news_limit=7,
-        cvm_limit=8,
-        force_refresh=(refresh == "1"),
+_allowed_origins_env = os.getenv("ALLOWED_ORIGINS", "").strip()
+if _allowed_origins_env:
+    _origins = [o.strip() for o in _allowed_origins_env.split(",") if o.strip()]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type"],
+    )
+else:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type"],
     )
 
 
-@app.get("/api/user-state")
-async def api_user_state_get() -> dict[str, Any]:
-    return read_json_file(USER_STATE_PATH, default=get_default_user_state())
+def _runtime_root() -> Path:
+    return resolve_runtime_root(ROOT_DIR)
 
 
-@app.post("/api/user-state")
-async def api_user_state_post(request: Request) -> dict[str, Any]:
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Corpo JSON inválido.")
-    if body is None:
-        raise HTTPException(status_code=400, detail="Corpo JSON inválido.")
-    write_json_file(USER_STATE_PATH, body)
-    return {"ok": True}
+def _cache_path() -> Path:
+    rt = _runtime_root()
+    if rt == ROOT_DIR:
+        return CACHE_PATH
+    return rt / "data" / "stocks_cache.json"
 
 
-@app.get("/api/config")
-async def api_config_get() -> dict[str, Any]:
-    cfg = load_config(ROOT_DIR)
+def _load_stocks_cache() -> dict[str, Any] | None:
+    cp = _cache_path()
+    if cp.exists():
+        age_hours = (time.time() - cp.stat().st_mtime) / 3600.0
+        if age_hours < 24.0:
+            cached = read_json_file(cp)
+            if isinstance(cached, dict) and cached.get("stocks"):
+                return cached
+    if os.getenv("DATABASE_URL", "").strip():
+        db_cached = read_db_market_cache(_runtime_root(), "stocks_cache", max_age_hours=24.0)
+        if isinstance(db_cached, dict) and db_cached.get("stocks"):
+            return db_cached
+    return None
+
+
+async def _sync_and_store_stocks_cache() -> dict[str, Any]:
+    rt = _runtime_root()
+    ensure_directory(rt / "data")
+    cache = await sync_all_market_data(rt)
+    if os.getenv("DATABASE_URL", "").strip() and isinstance(cache, dict) and cache.get("stocks"):
+        write_db_market_cache(rt, "stocks_cache", cache)
+    return cache
+
+
+def _require_user(request: Request) -> dict[str, Any]:
+    user = get_current_user_from_request(request, _runtime_root())
+    if user is None:
+        raise HTTPException(status_code=401, detail="Faça login para acessar sua carteira e configurações.")
+    return user
+
+
+def _locked_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=423,
+        content={"locked": True, "error": "Cofre bloqueado. Digite sua senha mestra secundária para acessar sua carteira."},
+    )
+
+
+def _empty_user_state() -> dict[str, Any]:
+    return {"favorites": [], "portfolio": [], "projections": {}, "presets": {}}
+
+
+def _public_config_payload(cfg: dict[str, Any], quota: dict[str, Any]) -> dict[str, Any]:
     api_key = str(cfg.get("apiKey") or "").strip()
     has_key = bool(api_key)
     return {
@@ -208,14 +183,264 @@ async def api_config_get() -> dict[str, Any]:
         "tpmLimit": int(cfg.get("tpmLimit") or 250000),
         "rpdLimit": int(cfg.get("rpdLimit") or 20),
         "aiCacheMinutes": int(cfg.get("aiCacheMinutes") or 360),
-        "quota": get_ai_quota_status(root_dir=ROOT_DIR, config=cfg),
+        "quota": quota,
     }
+
+
+@app.middleware("http")
+async def no_store_headers(request: Request, call_next):
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        write_server_log(_runtime_root(), f"HTTP 500 ({request.url.path}): {exc}")
+        return JSONResponse(status_code=500, content={"error": str(exc)})
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+# ===== Public Health & Market Data Endpoints =====
+@app.get("/api/health")
+async def api_health() -> dict[str, Any]:
+    cache = _load_stocks_cache() or read_json_file(_cache_path())
+    selic = cache.get("selic") if isinstance(cache, dict) and cache.get("selic") else (await get_bcb_selic())["rate"]
+    return {
+        "ok": True,
+        "backend": "python-fastapi",
+        "selic": selic,
+        "cachedCount": int(cache.get("count") or 0) if isinstance(cache, dict) else 0,
+        "updatedAt": cache.get("updatedAt") if isinstance(cache, dict) else None,
+        "storageBackend": get_storage_backend_label(_runtime_root()),
+    }
+
+
+@app.get("/api/stocks")
+async def api_stocks() -> dict[str, Any]:
+    cache = _load_stocks_cache()
+    if not isinstance(cache, dict) or not cache.get("stocks"):
+        cache = await _sync_and_store_stocks_cache()
+    return cache
+
+
+@app.post("/api/sync")
+async def api_sync() -> dict[str, Any]:
+    return await _sync_and_store_stocks_cache()
+
+
+@app.get("/api/validate")
+async def api_validate(live: str = "0") -> dict[str, Any]:
+    return await test_market_data_quality(_runtime_root(), include_live=(live == "1"))
+
+
+@app.get("/api/stock")
+async def api_stock(ticker: str = "") -> dict[str, Any]:
+    if not ticker or not ticker.strip():
+        raise HTTPException(status_code=400, detail="Parâmetro 'ticker' obrigatório.")
+    tk = ticker.strip().upper()
+    cache = _load_stocks_cache() or read_json_file(_cache_path())
+    base = None
+    if isinstance(cache, dict):
+        for s in cache.get("stocks") or []:
+            if s.get("ticker") == tk:
+                base = s
+                break
+    deep = await get_stock_deep_dive(_runtime_root(), tk)
+    return {"ticker": tk, "base": base, "deepDive": deep}
+
+
+@app.get("/api/intel")
+async def api_intel(ticker: str = "", refresh: str = "0") -> dict[str, Any]:
+    if not ticker or not ticker.strip():
+        raise HTTPException(status_code=400, detail="Parâmetro 'ticker' obrigatório.")
+    tk = ticker.strip().upper()
+    company_name = ""
+    cache = _load_stocks_cache() or read_json_file(_cache_path())
+    if isinstance(cache, dict):
+        for s in cache.get("stocks") or []:
+            if s.get("ticker") == tk and s.get("companyName"):
+                company_name = str(s["companyName"])
+                break
+    return await get_stock_public_intel(
+        root_dir=_runtime_root(),
+        ticker=tk,
+        company_name=company_name,
+        include_proventos=True,
+        news_limit=7,
+        cvm_limit=8,
+        force_refresh=(refresh == "1"),
+    )
+
+
+@app.get("/api/export.csv")
+async def api_export_csv() -> Response:
+    rt = _runtime_root()
+    cache = _load_stocks_cache()
+    if not isinstance(cache, dict) or not cache.get("stocks"):
+        cache = await _sync_and_store_stocks_cache()
+    data_dir = ensure_directory(rt / "data")
+    csv_path = data_dir / "ranking_valuation.csv"
+    export_ranking_csv(csv_path, cache["stocks"], selic=float(cache.get("selic") or 13.75))
+    return Response(
+        content=csv_path.read_bytes(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="ranking_valuation_b3.csv"'},
+    )
+
+
+# ===== Authentication & User Account Endpoints =====
+@app.get("/api/auth/me")
+async def api_auth_me(request: Request) -> dict[str, Any]:
+    rt = _runtime_root()
+    user = get_current_user_from_request(request, rt)
+    return {
+        "authenticated": user is not None,
+        "user": user,
+        "hasLegacyLocalVault": has_legacy_local_vault(rt, legacy_root_dir=rt),
+        "userCount": get_user_count(rt),
+        "storageBackend": get_storage_backend_label(rt),
+    }
+
+
+@app.post("/api/auth/register")
+async def api_auth_register(request: Request) -> JSONResponse:
+    rt = _runtime_root()
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "Corpo JSON inválido."})
+    name = str(body.get("name") or "")
+    email = str(body.get("email") or "")
+    password = str(body.get("password") or "")
+    import_local = bool(body.get("importLocalData"))
+    try:
+        user, meta = register_user(
+            rt,
+            name=name,
+            email=email,
+            password=password,
+            import_local_data=import_local,
+            legacy_root_dir=rt,
+        )
+    except FileExistsError as exc:
+        return JSONResponse(status_code=409, content={"ok": False, "error": str(exc)})
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+    resp = JSONResponse(
+        content={
+            "ok": True,
+            "user": user,
+            "legacyImported": meta["legacyImported"],
+            "legacyNote": meta["legacyNote"],
+            "storageBackend": get_storage_backend_label(rt),
+        }
+    )
+    set_session_cookie(resp, request, rt, user)
+    return resp
+
+
+@app.post("/api/auth/login")
+async def api_auth_login(request: Request) -> JSONResponse:
+    rt = _runtime_root()
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "Corpo JSON inválido."})
+    email = str(body.get("email") or "")
+    password = str(body.get("password") or "")
+    user = authenticate_user(rt, email=email, password=password)
+    if user is None:
+        return JSONResponse(status_code=401, content={"ok": False, "error": "E-mail ou senha incorretos."})
+    resp = JSONResponse(
+        content={
+            "ok": True,
+            "user": user,
+            "storageBackend": get_storage_backend_label(rt),
+        }
+    )
+    set_session_cookie(resp, request, rt, user)
+    return resp
+
+
+@app.post("/api/auth/logout")
+async def api_auth_logout(request: Request) -> JSONResponse:
+    rt = _runtime_root()
+    user = get_current_user_from_request(request, rt)
+    if user is not None:
+        lock_user_vault(rt, user["id"])
+    resp = JSONResponse(content={"ok": True})
+    clear_session_cookie(resp)
+    return resp
+
+
+@app.post("/api/auth/profile")
+async def api_auth_profile(request: Request) -> JSONResponse:
+    user = _require_user(request)
+    rt = _runtime_root()
+    body = await request.json()
+    try:
+        updated = update_user_profile(rt, user["id"], str(body.get("name") or ""))
+        return JSONResponse(content={"ok": True, "user": updated})
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/auth/password")
+async def api_auth_password(request: Request) -> JSONResponse:
+    user = _require_user(request)
+    rt = _runtime_root()
+    body = await request.json()
+    cur_pw = str(body.get("currentPassword") or "")
+    new_pw = str(body.get("newPassword") or "")
+    try:
+        updated = change_user_password(rt, user["id"], cur_pw, new_pw)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+    resp = JSONResponse(content={"ok": True, "user": updated})
+    set_session_cookie(resp, request, rt, updated)
+    return resp
+
+
+# ===== Per-User State, Settings & AI Endpoints =====
+@app.get("/api/user-state")
+async def api_user_state_get(request: Request) -> dict[str, Any]:
+    rt = _runtime_root()
+    user = get_current_user_from_request(request, rt)
+    if user is None:
+        return {**_empty_user_state(), "guest": True}
+    return read_user_state(rt, user["id"])
+
+
+@app.post("/api/user-state")
+async def api_user_state_post(request: Request) -> dict[str, Any]:
+    user = _require_user(request)
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Corpo JSON inválido.")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Corpo JSON inválido.")
+    write_user_state(_runtime_root(), user["id"], body)
+    return {"ok": True}
+
+
+@app.get("/api/config")
+async def api_config_get(request: Request) -> dict[str, Any]:
+    rt = _runtime_root()
+    user = get_current_user_from_request(request, rt)
+    if user is None:
+        defaults = get_default_config()
+        return _public_config_payload(defaults, get_ai_quota_status(root_dir="", config=defaults))
+    cfg = read_user_config(rt, user["id"])
+    q_root = user_quota_root(rt, user["id"])
+    return _public_config_payload(cfg, get_ai_quota_status(root_dir=q_root, config=cfg))
 
 
 @app.post("/api/config")
 async def api_config_post(request: Request) -> dict[str, Any]:
+    user = _require_user(request)
+    rt = _runtime_root()
     body = await request.json()
-    current = load_config(ROOT_DIR)
+    current = read_user_config(rt, user["id"])
     if "aiProvider" in body and body["aiProvider"] is not None:
         current["aiProvider"] = str(body["aiProvider"])
     if "model" in body and body["model"] is not None:
@@ -244,40 +469,54 @@ async def api_config_post(request: Request) -> dict[str, Any]:
         current["apiKey"] = str(body["apiKey"]).strip()
     elif body.get("clearApiKey") is True:
         current["apiKey"] = ""
-    save_config(ROOT_DIR, current)
+    write_user_config(rt, user["id"], current)
     return {"ok": True}
 
 
 @app.get("/api/ai-quota")
-async def api_ai_quota_get() -> dict[str, Any]:
-    cfg = load_config(ROOT_DIR)
-    return get_ai_quota_status(root_dir=ROOT_DIR, config=cfg)
+async def api_ai_quota_get(request: Request) -> dict[str, Any]:
+    rt = _runtime_root()
+    user = get_current_user_from_request(request, rt)
+    if user is None:
+        return get_ai_quota_status(root_dir="", config=get_default_config())
+    cfg = read_user_config(rt, user["id"])
+    return get_ai_quota_status(root_dir=user_quota_root(rt, user["id"]), config=cfg)
 
 
 @app.post("/api/ai-quota/reset")
-async def api_ai_quota_reset() -> dict[str, Any]:
-    reset_ai_quota(ROOT_DIR)
-    cfg = load_config(ROOT_DIR)
-    return get_ai_quota_status(root_dir=ROOT_DIR, config=cfg)
+async def api_ai_quota_reset(request: Request) -> dict[str, Any]:
+    user = _require_user(request)
+    rt = _runtime_root()
+    q_root = user_quota_root(rt, user["id"])
+    reset_ai_quota(q_root)
+    cfg = read_user_config(rt, user["id"])
+    return get_ai_quota_status(root_dir=q_root, config=cfg)
 
 
 @app.post("/api/ai-analyze")
 async def api_ai_analyze(request: Request) -> dict[str, Any]:
+    rt = _runtime_root()
     body = await request.json()
-    cfg = load_config(ROOT_DIR)
-    res = await invoke_ai_analysis(body, cfg, root_dir=ROOT_DIR)
+    user = get_current_user_from_request(request, rt)
+    if user is None:
+        cfg = {**get_default_config(), "aiProvider": "local", "apiKey": ""}
+        return await invoke_ai_analysis(body, cfg, root_dir=rt)
+    cfg = read_user_config(rt, user["id"])
+    res = await invoke_ai_analysis(body, cfg, root_dir=user_quota_root(rt, user["id"]))
     if res.get("llmError"):
-        write_server_log(ROOT_DIR, f"AI aviso ({res.get('mode')}): {res['llmError']}")
+        write_server_log(rt, f"AI aviso ({user['id'][:8]} / {res.get('mode')}): {res['llmError']}")
     return res
 
 
 @app.post("/api/test-ai")
 async def api_test_ai(request: Request) -> dict[str, Any]:
+    user = _require_user(request)
+    rt = _runtime_root()
     try:
         body = await request.json()
     except Exception:
         body = {}
-    saved = load_config(ROOT_DIR)
+    saved = read_user_config(rt, user["id"])
     merged_cfg = {
         "aiProvider": str(body.get("aiProvider") or saved.get("aiProvider") or "local"),
         "model": str(body.get("model") or saved.get("model") or "gemini-helium"),
@@ -289,71 +528,59 @@ async def api_test_ai(request: Request) -> dict[str, Any]:
         "tpmLimit": int(body.get("tpmLimit") or saved.get("tpmLimit") or 250000),
         "rpdLimit": int(body.get("rpdLimit") or saved.get("rpdLimit") or 20),
     }
-    return await test_ai_connection(merged_cfg, root_dir=ROOT_DIR)
+    return await test_ai_connection(merged_cfg, root_dir=user_quota_root(rt, user["id"]))
 
 
 @app.post("/api/test-webhook")
 async def api_test_webhook(request: Request) -> dict[str, Any]:
+    user = _require_user(request)
+    rt = _runtime_root()
     try:
         body = await request.json()
     except Exception:
         body = {}
-    cfg = load_config(ROOT_DIR)
+    cfg = read_user_config(rt, user["id"])
     url = str(body.get("webhookUrl") or cfg.get("webhookUrl") or "")
     stamp = datetime.now().strftime("%d/%m/%Y %H:%M")
-    return await send_webhook_alert(url, f"ValuationIA B3: Teste de alerta automático concluído com sucesso! ({stamp})")
+    return await send_webhook_alert(url, f"B3 AI Valuation ({user['name']}): Teste de alerta automático concluído! ({stamp})")
 
 
-@app.get("/api/export.csv")
-async def api_export_csv() -> Response:
-    cache = read_json_file(CACHE_PATH)
-    if not isinstance(cache, dict) or not cache.get("stocks"):
-        cache = await sync_all_market_data(ROOT_DIR)
-    csv_path = DATA_DIR / "ranking_valuation.csv"
-    export_ranking_csv(csv_path, cache["stocks"], selic=float(cache.get("selic") or 13.75))
-    return Response(
-        content=csv_path.read_bytes(),
-        media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": 'attachment; filename="ranking_valuation_b3.csv"'},
-    )
-
-
-# ===== Portfolio Consolidator & Encrypted Vault API =====
-def _locked_response() -> JSONResponse:
-    return JSONResponse(
-        status_code=423,
-        content={"locked": True, "error": "Cofre bloqueado. Digite sua senha mestra para acessar sua carteira."},
-    )
-
-
+# ===== Portfolio Consolidator & Per-User Encrypted Vault API =====
 @app.get("/api/portfolio/vault-status")
-async def api_pf_vault_status() -> dict[str, Any]:
-    return get_vault_status(ROOT_DIR)
+async def api_pf_vault_status(request: Request) -> dict[str, Any]:
+    user = _require_user(request)
+    return get_user_vault_status(_runtime_root(), user["id"])
 
 
 @app.post("/api/portfolio/vault/unlock")
 async def api_pf_vault_unlock(request: Request) -> JSONResponse:
+    user = _require_user(request)
+    rt = _runtime_root()
     body = await request.json()
     pw = str(body.get("password") or "")
-    ok = unlock_vault(ROOT_DIR, pw)
+    ok = unlock_user_vault(rt, user["id"], pw)
     if not ok:
-        return JSONResponse(status_code=401, content={"ok": False, "error": "Senha mestra incorreta."})
-    return JSONResponse(content={"ok": True, "vaultStatus": get_vault_status(ROOT_DIR)})
+        return JSONResponse(status_code=401, content={"ok": False, "error": "Senha mestra do cofre incorreta."})
+    return JSONResponse(content={"ok": True, "vaultStatus": get_user_vault_status(rt, user["id"])})
 
 
 @app.post("/api/portfolio/vault/lock")
-async def api_pf_vault_lock() -> dict[str, Any]:
-    lock_vault(ROOT_DIR)
-    return {"ok": True, "vaultStatus": get_vault_status(ROOT_DIR)}
+async def api_pf_vault_lock(request: Request) -> dict[str, Any]:
+    user = _require_user(request)
+    rt = _runtime_root()
+    lock_user_vault(rt, user["id"])
+    return {"ok": True, "vaultStatus": get_user_vault_status(rt, user["id"])}
 
 
 @app.post("/api/portfolio/vault/password")
 async def api_pf_vault_password(request: Request) -> JSONResponse:
+    user = _require_user(request)
+    rt = _runtime_root()
     body = await request.json()
     cur_pw = str(body.get("currentPassword") or "")
     new_pw = str(body.get("newPassword") or "")
     try:
-        status = set_vault_password(ROOT_DIR, cur_pw, new_pw)
+        status = set_user_vault_password(rt, user["id"], cur_pw, new_pw)
         return JSONResponse(content={"ok": True, "vaultStatus": status})
     except VaultLockedError:
         return _locked_response()
@@ -362,38 +589,46 @@ async def api_pf_vault_password(request: Request) -> JSONResponse:
 
 
 @app.get("/api/portfolio/dashboard")
-async def api_pf_dashboard(refresh_quotes: str = "0"):
+async def api_pf_dashboard(request: Request, refresh_quotes: str = "0"):
+    user = _require_user(request)
+    rt = _runtime_root()
     try:
-        vault = read_vault(ROOT_DIR)
+        vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
     return await compute_portfolio_dashboard(
-        ROOT_DIR,
+        rt,
         vault,
-        get_vault_status(ROOT_DIR),
+        get_user_vault_status(rt, user["id"]),
         refresh_quotes=(refresh_quotes == "1"),
     )
 
 
 @app.get("/api/portfolio/tickers")
-async def api_pf_tickers() -> dict[str, Any]:
+async def api_pf_tickers(request: Request) -> dict[str, Any]:
+    rt = _runtime_root()
+    user = get_current_user_from_request(request, rt)
+    if user is None:
+        return {"authenticated": False, "locked": False, "tickers": [], "stockTickers": []}
     try:
-        vault = read_vault(ROOT_DIR)
+        vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
-        return {"locked": True, "tickers": [], "stockTickers": []}
-    return {"locked": False, **get_active_portfolio_tickers(vault.get("transactions") or [])}
+        return {"authenticated": True, "locked": True, "tickers": [], "stockTickers": []}
+    return {"authenticated": True, "locked": False, **get_active_portfolio_tickers(vault.get("transactions") or [])}
 
 
 @app.get("/api/portfolio/asset-lookup")
 async def api_pf_asset_lookup(q: str = "", asset_class: str = "") -> dict[str, Any]:
-    items = await search_assets(ROOT_DIR, q, limit=15, asset_class=(asset_class or None))
+    items = await search_assets(_runtime_root(), q, limit=15, asset_class=(asset_class or None))
     return {"items": items}
 
 
 @app.post("/api/portfolio/transactions")
 async def api_pf_add_tx(request: Request):
+    user = _require_user(request)
+    rt = _runtime_root()
     try:
-        vault = read_vault(ROOT_DIR)
+        vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
     body = await request.json()
@@ -431,14 +666,16 @@ async def api_pf_add_tx(request: Request):
             tx["manualCurrentValue"] = parse_pt_number(body.get("manualCurrentValue"))
 
     vault["transactions"].append(tx)
-    write_vault(ROOT_DIR, vault)
+    write_user_portfolio(rt, user["id"], vault)
     return {"ok": True, "transaction": tx}
 
 
 @app.put("/api/portfolio/transactions/{tx_id}")
 async def api_pf_update_tx(tx_id: str, request: Request):
+    user = _require_user(request)
+    rt = _runtime_root()
     try:
-        vault = read_vault(ROOT_DIR)
+        vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
     body = await request.json()
@@ -453,7 +690,7 @@ async def api_pf_update_tx(tx_id: str, request: Request):
     for field in ("date", "operation", "assetClass", "ticker", "name", "broker", "sector", "notes", "indexer", "maturityDate"):
         if field in body and body[field] is not None:
             val = str(body[field]).strip()
-            if field == "ticker" or field == "indexer":
+            if field in ("ticker", "indexer"):
                 val = val.upper()
             elif field in ("operation", "assetClass"):
                 val = val.lower()
@@ -477,28 +714,32 @@ async def api_pf_update_tx(tx_id: str, request: Request):
     if "isTaxExempt" in body:
         found["isTaxExempt"] = bool(body["isTaxExempt"])
 
-    write_vault(ROOT_DIR, vault)
+    write_user_portfolio(rt, user["id"], vault)
     return {"ok": True, "transaction": found}
 
 
 @app.delete("/api/portfolio/transactions/{tx_id}")
-async def api_pf_delete_tx(tx_id: str):
+async def api_pf_delete_tx(tx_id: str, request: Request):
+    user = _require_user(request)
+    rt = _runtime_root()
     try:
-        vault = read_vault(ROOT_DIR)
+        vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
     before = len(vault["transactions"])
     vault["transactions"] = [t for t in vault["transactions"] if t.get("id") != tx_id]
     if len(vault["transactions"]) == before:
         raise HTTPException(status_code=404, detail="Lançamento não encontrado.")
-    write_vault(ROOT_DIR, vault)
+    write_user_portfolio(rt, user["id"], vault)
     return {"ok": True}
 
 
 @app.post("/api/portfolio/dividends")
 async def api_pf_add_div(request: Request):
+    user = _require_user(request)
+    rt = _runtime_root()
     try:
-        vault = read_vault(ROOT_DIR)
+        vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
     body = await request.json()
@@ -518,28 +759,32 @@ async def api_pf_add_div(request: Request):
         "source": "manual",
     }
     vault["dividends"].append(div)
-    write_vault(ROOT_DIR, vault)
+    write_user_portfolio(rt, user["id"], vault)
     return {"ok": True, "dividend": div}
 
 
 @app.delete("/api/portfolio/dividends/{div_id}")
-async def api_pf_delete_div(div_id: str):
+async def api_pf_delete_div(div_id: str, request: Request):
+    user = _require_user(request)
+    rt = _runtime_root()
     try:
-        vault = read_vault(ROOT_DIR)
+        vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
     before = len(vault["dividends"])
     vault["dividends"] = [d for d in vault["dividends"] if d.get("id") != div_id]
     if len(vault["dividends"]) == before:
         raise HTTPException(status_code=404, detail="Provento não encontrado.")
-    write_vault(ROOT_DIR, vault)
+    write_user_portfolio(rt, user["id"], vault)
     return {"ok": True}
 
 
 @app.get("/api/portfolio/dividends/upcoming")
-async def api_pf_upcoming_divs(refresh: str = "0"):
+async def api_pf_upcoming_divs(request: Request, refresh: str = "0"):
+    user = _require_user(request)
+    rt = _runtime_root()
     try:
-        vault = read_vault(ROOT_DIR)
+        vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
     txs = list(vault.get("transactions") or [])
@@ -549,7 +794,7 @@ async def api_pf_upcoming_divs(refresh: str = "0"):
         for tx in txs
         if str(tx.get("assetClass") or "").lower() in ("acao", "fii", "bdr", "etf") and tx.get("ticker")
     }
-    upcoming_cat = await get_upcoming_dividends_catalog(ROOT_DIR, div_tks, force_refresh=(refresh == "1"))
+    upcoming_cat = await get_upcoming_dividends_catalog(rt, div_tks, force_refresh=(refresh == "1"))
     holdings = compute_holdings_from_ledger(txs, divs, {}, {"selic": 13.75})
     up = compute_upcoming_dividends(holdings, txs, divs, upcoming_cat)
     return {
@@ -560,36 +805,41 @@ async def api_pf_upcoming_divs(refresh: str = "0"):
 
 
 @app.post("/api/portfolio/dividends/sync")
-async def api_pf_sync_divs():
+async def api_pf_sync_divs(request: Request):
+    user = _require_user(request)
+    rt = _runtime_root()
     try:
-        vault = read_vault(ROOT_DIR)
+        vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
-    summary = await sync_portfolio_dividends_from_yahoo(ROOT_DIR, vault)
+    summary = await sync_portfolio_dividends_from_yahoo(rt, vault)
     if summary["addedCount"] > 0 or summary.get("removedLegacy", 0) > 0:
-        write_vault(ROOT_DIR, vault)
+        write_user_portfolio(rt, user["id"], vault)
     return {"ok": True, **summary}
 
 
 @app.post("/api/portfolio/import-b3")
 async def api_pf_import_b3(
+    request: Request,
     file: UploadFile = File(...),
     preview: bool = Form(False),
     skip_liquidacao: bool = Form(False),
 ):
+    user = _require_user(request)
+    rt = _runtime_root()
     try:
-        vault = read_vault(ROOT_DIR)
+        vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
 
     content = await file.read()
     filename = file.filename or "b3_export.xlsx"
 
-    stocks_cache = read_json_file(CACHE_PATH) or {}
+    stocks_cache = _load_stocks_cache() or read_json_file(_cache_path()) or {}
     stock_tks = {s["ticker"] for s in (stocks_cache.get("stocks") or [])}
     fii_cat, brapi_cat = await asyncio.gather(
-        get_fii_catalog(ROOT_DIR),
-        get_brapi_multi_catalog(ROOT_DIR),
+        get_fii_catalog(rt),
+        get_brapi_multi_catalog(rt),
     )
     fii_tks = set(fii_cat.keys())
     etf_tks = {tk for tk, info in brapi_cat.items() if info.get("assetClass") == "etf"}
@@ -638,7 +888,6 @@ async def api_pf_import_b3(
     if not preview and (parsed["transactions"] or parsed["dividends"]):
         vault["transactions"].extend(parsed["transactions"])
         if parsed["dividends"]:
-            # Remove any synced estimates that match the official B3 dividends being imported
             sync_candidates = [d for d in vault["dividends"] if str(d.get("source") or "") in ("div_sync", "yahoo_sync")]
             if sync_candidates:
                 drop_ids: set[str] = set()
@@ -661,7 +910,7 @@ async def api_pf_import_b3(
             },
         )
         vault["b3Imports"] = vault["b3Imports"][:20]
-        write_vault(ROOT_DIR, vault)
+        write_user_portfolio(rt, user["id"], vault)
 
     return {
         "ok": True,
@@ -682,8 +931,10 @@ async def api_pf_import_b3(
 
 @app.post("/api/portfolio/targets")
 async def api_pf_targets(request: Request):
+    user = _require_user(request)
+    rt = _runtime_root()
     try:
-        vault = read_vault(ROOT_DIR)
+        vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
     body = await request.json()
@@ -694,14 +945,16 @@ async def api_pf_targets(request: Request):
     for k in ("acao", "fii", "renda_fixa", "etf", "bdr", "cripto"):
         cleaned[k] = max(0.0, float(parse_pt_number(by_class.get(k)) or 0.0))
     vault["targets"] = {"byClass": cleaned}
-    write_vault(ROOT_DIR, vault)
+    write_user_portfolio(rt, user["id"], vault)
     return {"ok": True, "targets": vault["targets"]}
 
 
 @app.post("/api/portfolio/rebalance")
 async def api_pf_rebalance(request: Request):
+    user = _require_user(request)
+    rt = _runtime_root()
     try:
-        vault = read_vault(ROOT_DIR)
+        vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
     body = await request.json()
@@ -711,19 +964,22 @@ async def api_pf_rebalance(request: Request):
         cleaned = {k: max(0.0, float(parse_pt_number(targets.get(k)) or 0.0)) for k in ("acao", "fii", "renda_fixa", "etf", "bdr", "cripto")}
     else:
         cleaned = None
-    dash = await compute_portfolio_dashboard(ROOT_DIR, vault, get_vault_status(ROOT_DIR), refresh_quotes=False)
+    dash = await compute_portfolio_dashboard(rt, vault, get_user_vault_status(rt, user["id"]), refresh_quotes=False)
     return compute_rebalancing(dash, contribution_amount=contrib, targets_by_class=cleaned)
 
 
 @app.post("/api/portfolio/ai-analyze")
-async def api_pf_ai_analyze():
+async def api_pf_ai_analyze(request: Request):
+    user = _require_user(request)
+    rt = _runtime_root()
     try:
-        vault = read_vault(ROOT_DIR)
+        vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
-    dash = await compute_portfolio_dashboard(ROOT_DIR, vault, get_vault_status(ROOT_DIR), refresh_quotes=False)
+    dash = await compute_portfolio_dashboard(rt, vault, get_user_vault_status(rt, user["id"]), refresh_quotes=False)
     web_prompt = build_portfolio_ai_prompt(dash)
-    cfg = load_config(ROOT_DIR)
+    cfg = read_user_config(rt, user["id"])
+    q_root = user_quota_root(rt, user["id"])
     provider = str(cfg.get("aiProvider") or "local").strip().lower()
 
     if not dash["holdings"]:
@@ -735,7 +991,7 @@ async def api_pf_ai_analyze():
             "markdown": "### Carteira vazia\n\nAdicione ativos em **+ Novo Lançamento** ou importe sua planilha da B3 antes de rodar o diagnóstico da carteira.",
             "webPrompt": web_prompt,
             "analyzedAt": datetime.now().strftime("%d/%m/%Y %H:%M"),
-            "quota": get_ai_quota_status(ROOT_DIR, cfg),
+            "quota": get_ai_quota_status(q_root, cfg),
         }
 
     kpis = dash["kpis"]
@@ -756,7 +1012,7 @@ async def api_pf_ai_analyze():
     llm_error = None
     if provider != "local":
         est_in = int(math.ceil(len(web_prompt) / 3.5))
-        q_check = test_ai_quota_allowance(ROOT_DIR, cfg, estimated_input_tokens=est_in) if provider == "gemini" else {"allowed": True}
+        q_check = test_ai_quota_allowance(q_root, cfg, estimated_input_tokens=est_in) if provider == "gemini" else {"allowed": True}
         if not q_check["allowed"]:
             llm_error = q_check["reason"]
         else:
@@ -767,7 +1023,7 @@ async def api_pf_ai_analyze():
                     if provider == "gemini":
                         u = llm_res.get("usage") or {}
                         record_ai_quota_usage(
-                            ROOT_DIR,
+                            q_root,
                             llm_res["modelUsed"],
                             int(u.get("promptTokens") or est_in),
                             int(u.get("totalTokens") or est_in + 400),
@@ -786,17 +1042,19 @@ async def api_pf_ai_analyze():
         "markdown": llm_res["text"] if llm_used else local_md,
         "webPrompt": web_prompt,
         "analyzedAt": datetime.now().strftime("%d/%m/%Y %H:%M"),
-        "quota": get_ai_quota_status(ROOT_DIR, cfg),
+        "quota": get_ai_quota_status(q_root, cfg),
     }
 
 
 @app.get("/api/portfolio/export.csv")
-async def api_pf_export_csv():
+async def api_pf_export_csv(request: Request):
+    user = _require_user(request)
+    rt = _runtime_root()
     try:
-        vault = read_vault(ROOT_DIR)
+        vault = read_user_portfolio(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
-    dash = await compute_portfolio_dashboard(ROOT_DIR, vault, get_vault_status(ROOT_DIR), refresh_quotes=False)
+    dash = await compute_portfolio_dashboard(rt, vault, get_user_vault_status(rt, user["id"]), refresh_quotes=False)
     content = export_portfolio_csv(dash["holdings"])
     return Response(
         content=content,

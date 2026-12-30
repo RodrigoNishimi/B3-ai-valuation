@@ -41,7 +41,7 @@
       </div>
 
       <div class="topbar-actions">
-        <button type="button" id="pfBtnPrivacy" class="btn btn-secondary btn-icon-only portfolio-only" aria-label="Ocultar valores" title="Ocultar valores monetários">
+        <button type="button" id="pfBtnPrivacy" class="btn btn-secondary btn-icon-only portfolio-only auth-only hidden" aria-label="Ocultar valores" title="Ocultar valores monetários">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
         </button>
         <button type="button" id="btnAiHub" class="btn btn-ai ranking-only hidden" title="Escolher ações e analisar com IA no app (API) ou gerar Prompt para IA Web">
@@ -51,9 +51,25 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
         </button>
         <a href="/api/export.csv" class="btn btn-secondary ranking-only hidden" title="Baixar ranking completo em CSV">Exportar</a>
-        <button id="btnSettings" class="btn btn-secondary btn-icon-only" aria-label="Configurações" title="Configurações — Importar B3, Segurança do Cofre, Automação e IA">
+        <button id="btnSettings" class="btn btn-secondary btn-icon-only" aria-label="Configurações" title="Configurações — Minha Conta, Importar B3, Segurança do Cofre, Automação e IA">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
         </button>
+        <button type="button" id="btnOpenAuth" class="btn btn-primary btn-sm guest-only">Entrar</button>
+        <div id="userMenuWrap" class="user-menu-wrap auth-only hidden">
+          <button type="button" id="userMenuBtn" class="user-pill" aria-haspopup="menu" aria-expanded="false">
+            <span id="userAvatar" class="user-avatar">?</span>
+            <span id="userShortName" class="user-short-name">Conta</span>
+            <span class="user-chev" aria-hidden="true">▾</span>
+          </button>
+          <div id="userDropdownMenu" class="user-dropdown hidden" role="menu">
+            <div class="user-dropdown-hdr">
+              <strong id="userMenuFullName">--</strong>
+              <span id="userMenuEmail">--</span>
+            </div>
+            <button type="button" id="btnMenuSettings" class="user-dropdown-item" role="menuitem">Configurações &amp; Conta</button>
+            <button type="button" id="btnLogout" class="user-dropdown-item danger" role="menuitem">Sair</button>
+          </div>
+        </div>
       </div>
     </header>
 
@@ -535,6 +551,42 @@
           <button type="button" id="closeSettings" class="icon-btn">✕</button>
         </div>
         <div class="modal-body">
+          <div id="cfgGuestNotice" class="cfg-guest-notice hidden">
+            <span>Faça login para importar planilhas da B3, gerenciar sua conta e salvar sua chave gratuita de IA com segurança.</span>
+            <button type="button" id="btnCfgGoLogin" class="btn btn-primary btn-sm">Fazer login / Criar conta</button>
+          </div>
+
+          <div id="cfgAccountSection" class="cfg-account-box auth-only hidden">
+            <div class="cfg-section-hdr">
+              <h4>Minha Conta</h4>
+            </div>
+            <div class="cfg-account-grid">
+              <div class="cfg-account-info">
+                <div class="cfg-account-row">
+                  <span class="muted-note">Nome:</span>
+                  <div class="cfg-inline-edit">
+                    <input id="cfgAccName" type="text" class="inp-full" placeholder="Seu nome" />
+                    <button type="button" id="btnSaveAccName" class="btn btn-secondary btn-sm">Salvar</button>
+                  </div>
+                </div>
+                <div class="cfg-account-meta">
+                  <span><strong>E-mail:</strong> <span id="cfgAccEmail">--</span></span>
+                  <span><strong>Banco:</strong> <span id="cfgAccStorage">--</span></span>
+                </div>
+              </div>
+              <div class="cfg-account-pw">
+                <div class="form-row-2">
+                  <input id="cfgAccCurPw" type="password" class="inp-full" placeholder="Senha atual" />
+                  <input id="cfgAccNewPw" type="password" class="inp-full" placeholder="Nova senha (mín. 6)" />
+                </div>
+                <div class="cfg-account-actions">
+                  <button type="button" id="btnSaveAccPassword" class="btn btn-secondary btn-sm">Alterar Senha da Conta</button>
+                  <span id="cfgAccStatus" class="muted-note"></span>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div class="cfg-section-hdr">
             <h4>Importar B3 &amp; Segurança do Cofre</h4>
           </div>
@@ -754,6 +806,71 @@
 
     <!-- VIEW 3: PORTFOLIO CONSOLIDATOR (Investidor10-style) -->
     <main id="portfolioView" class="view-container">
+      <!-- Auth Gate (shown when logged out) -->
+      <section id="authGateCard" class="auth-gate-wrap hidden" aria-label="Autenticação da conta">
+        <div class="card auth-card">
+          <div class="auth-card-hdr">
+            <div class="brand-icon auth-brand-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/>
+                <polyline points="16 7 22 7 22 13"/>
+              </svg>
+            </div>
+            <h2>Acesse sua Carteira</h2>
+            <p class="muted-note">Cada conta possui sua própria carteira criptografada, proventos, favoritos e configurações de IA.</p>
+          </div>
+
+          <div class="auth-tabs" role="tablist">
+            <button type="button" class="auth-tab active" data-auth-tab="login" role="tab" aria-selected="true">Entrar</button>
+            <button type="button" class="auth-tab" data-auth-tab="register" role="tab" aria-selected="false">Criar Conta</button>
+          </div>
+
+          <form id="authLoginForm" class="auth-form" autocomplete="on">
+            <div class="form-group">
+              <label for="authLoginEmail">E-mail</label>
+              <input id="authLoginEmail" type="email" class="inp-full" placeholder="voce@exemplo.com" required />
+            </div>
+            <div class="form-group">
+              <label for="authLoginPassword">Senha</label>
+              <input id="authLoginPassword" type="password" class="inp-full" placeholder="Sua senha" required />
+            </div>
+            <button type="submit" id="btnAuthLogin" class="btn btn-primary auth-submit-btn">Entrar</button>
+          </form>
+
+          <form id="authRegisterForm" class="auth-form hidden" autocomplete="on">
+            <div class="form-group">
+              <label for="authRegName">Nome</label>
+              <input id="authRegName" type="text" class="inp-full" placeholder="Ex: Rodrigo" minlength="2" required />
+            </div>
+            <div class="form-group">
+              <label for="authRegEmail">E-mail</label>
+              <input id="authRegEmail" type="email" class="inp-full" placeholder="voce@exemplo.com" required />
+            </div>
+            <div class="form-row-2">
+              <div class="form-group">
+                <label for="authRegPassword">Senha</label>
+                <input id="authRegPassword" type="password" class="inp-full" placeholder="Mín. 6 caracteres" minlength="6" required />
+              </div>
+              <div class="form-group">
+                <label for="authRegPasswordConfirm">Confirmar Senha</label>
+                <input id="authRegPasswordConfirm" type="password" class="inp-full" placeholder="Repita a senha" minlength="6" required />
+              </div>
+            </div>
+            <label id="authLegacyImportWrap" class="auth-legacy-box hidden">
+              <input type="checkbox" id="authImportLegacy" checked />
+              <span>Importar minha carteira e configurações locais existentes para esta conta (sem apagar o backup local).</span>
+            </label>
+            <button type="submit" id="btnAuthRegister" class="btn btn-primary auth-submit-btn">Criar Conta</button>
+          </form>
+
+          <div id="authGateStatus" class="ai-test-status hidden"></div>
+
+          <div class="auth-footer">
+            <button type="button" id="btnGuestExploreRanking" class="btn-link">Explorar Ranking &amp; Valuation sem login →</button>
+          </div>
+        </div>
+      </section>
+
       <div class="pf-header">
         <nav class="pf-subtabs pf-header-nav" role="tablist" aria-label="Seções da carteira">
           <button type="button" class="pf-subtab active" data-pf-tab="assets">Resumo &amp; Ativos</button>
@@ -1394,6 +1511,7 @@
   </div>
 
   <script src="/valuation_core.js"></script>
+  <script src="/auth.js"></script>
   <script src="/app.js"></script>
   <script src="/portfolio.js"></script>
 </body>

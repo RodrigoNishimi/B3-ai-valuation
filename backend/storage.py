@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
+import secrets
+import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -85,6 +89,54 @@ def mask_api_key(api_key: str) -> str:
     if len(k) > 8:
         return f"{k[:4]}...{k[-4:]}"
     return "****"
+
+
+def resolve_runtime_root(root_dir: str | Path) -> Path:
+    env_rt = os.getenv("B3_RUNTIME_DIR", "").strip()
+    if env_rt:
+        return Path(env_rt).resolve()
+    if os.getenv("VERCEL") == "1":
+        return Path(tempfile.gettempdir()) / "b3_ai_valuation"
+    return Path(root_dir)
+
+
+def _protect_secret_bytes(raw: bytes) -> bytes:
+    if sys.platform != "win32":
+        return raw
+    try:
+        from backend.vault import _dpapi_protect
+
+        return _dpapi_protect(raw)
+    except Exception:
+        return raw
+
+
+def _unprotect_secret_bytes(protected: bytes) -> bytes:
+    if sys.platform != "win32":
+        return protected
+    try:
+        from backend.vault import _dpapi_unprotect
+
+        return _dpapi_unprotect(protected)
+    except Exception:
+        return protected
+
+
+def get_app_secret(root_dir: str | Path) -> bytes:
+    env_secret = os.getenv("APP_SECRET_KEY", "").strip()
+    if env_secret:
+        return env_secret.encode("utf-8")
+
+    rt_root = resolve_runtime_root(root_dir)
+    secret_path = ensure_directory(rt_root / "data") / "app_secret.key"
+    if secret_path.exists():
+        stored = secret_path.read_bytes()
+        unprot = _unprotect_secret_bytes(stored)
+        if unprot:
+            return unprot
+    new_secret = secrets.token_urlsafe(32).encode("ascii")
+    secret_path.write_bytes(_protect_secret_bytes(new_secret))
+    return new_secret
 
 
 def write_server_log(root_dir: str | Path, message: str) -> None:
