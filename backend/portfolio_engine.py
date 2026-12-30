@@ -24,10 +24,20 @@ from backend.market_data import BRT, create_async_client, get_bcb_selic
 from backend.storage import ensure_directory, read_json_file, write_json_file
 
 
-def _load_shared_stocks_cache(root_dir: str | Path) -> dict[str, Any]:
+def _load_shared_stocks_cache(
+    root_dir: str | Path,
+    max_age_hours: float = 1.0,
+    allow_stale_fallback: bool = False,
+) -> dict[str, Any]:
     cache_path = Path(root_dir) / "data" / "stocks_cache.json"
-    cached = read_tiered_cache(root_dir, cache_path, "stocks_cache", max_age_hours=24.0, expected_type=dict)
-    return cached if isinstance(cached, dict) else {}
+    cached = read_tiered_cache(root_dir, cache_path, "stocks_cache", max_age_hours=max_age_hours, expected_type=dict)
+    if isinstance(cached, dict):
+        return cached
+    if allow_stale_fallback:
+        stale = read_tiered_cache(root_dir, cache_path, "stocks_cache", max_age_hours=168.0, expected_type=dict)
+        if isinstance(stale, dict):
+            return stale
+    return {}
 from backend.valuation import (
     compute_default_stock_valuations,
     format_pt_num,
@@ -286,7 +296,7 @@ async def get_bcb_macro_rates() -> dict[str, Any]:
 async def get_fii_catalog(root_dir: str | Path, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
     cache_path = Path(root_dir) / "data" / "fii_cache.json"
     if not force_refresh:
-        cached = read_tiered_cache(root_dir, cache_path, "fii_cache", max_age_hours=12.0, expected_type=dict)
+        cached = read_tiered_cache(root_dir, cache_path, "fii_cache", max_age_hours=1.0, expected_type=dict)
         if isinstance(cached, dict) and len(cached) > 50:
             return cached
 
@@ -334,7 +344,7 @@ async def get_fii_catalog(root_dir: str | Path, force_refresh: bool = False) -> 
 async def get_brapi_multi_catalog(root_dir: str | Path, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
     cache_path = Path(root_dir) / "data" / "portfolio_quotes_cache.json"
     if not force_refresh:
-        cached = read_tiered_cache(root_dir, cache_path, "portfolio_quotes_cache", max_age_hours=12.0, expected_type=dict)
+        cached = read_tiered_cache(root_dir, cache_path, "portfolio_quotes_cache", max_age_hours=1.0, expected_type=dict)
         if isinstance(cached, dict) and len(cached) > 50:
             # Auto-heal legacy cache poisoned by the old "INVEST" ETF keyword bug
             poisoned = (
@@ -438,7 +448,7 @@ async def get_tesouro_direto_catalog(
 ) -> dict[str, dict[str, Any]]:
     cache_path = Path(root_dir) / "data" / "tesouro_cache.json"
     if not force_refresh:
-        cached = read_tiered_cache(root_dir, cache_path, "tesouro_cache", max_age_hours=6.0, expected_type=dict)
+        cached = read_tiered_cache(root_dir, cache_path, "tesouro_cache", max_age_hours=1.0, expected_type=dict)
         if isinstance(cached, dict) and len(cached) > 10:
             return cached
 
@@ -810,7 +820,7 @@ async def search_assets(
             return list(FIXED_INCOME_TEMPLATES[:limit])
         return []
 
-    stocks_cache = _load_shared_stocks_cache(root_dir)
+    stocks_cache = _load_shared_stocks_cache(root_dir, max_age_hours=1.0, allow_stale_fallback=True)
     fii_cat, brapi_cat, td_cat = await asyncio.gather(
         get_fii_catalog(root_dir),
         get_brapi_multi_catalog(root_dir),
@@ -961,7 +971,7 @@ async def fetch_live_quotes_for_tickers(
     force_refresh: bool = False,
     crypto_tickers: set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    stocks_cache = _load_shared_stocks_cache(root_dir)
+    stocks_cache = _load_shared_stocks_cache(root_dir, max_age_hours=1.0, allow_stale_fallback=False)
     stocks_by_tk = {s["ticker"]: s for s in (stocks_cache.get("stocks") or [])}
     fii_cat, brapi_cat = await asyncio.gather(
         get_fii_catalog(root_dir, force_refresh=force_refresh),
@@ -3583,7 +3593,7 @@ async def compute_portfolio_dashboard(
             if series:
                 price_history[tk] = series
 
-    stocks_cache = _load_shared_stocks_cache(root_dir)
+    stocks_cache = _load_shared_stocks_cache(root_dir, max_age_hours=1.0, allow_stale_fallback=True)
     stocks_by_tk = {s["ticker"]: s for s in (stocks_cache.get("stocks") or [])}
     user_state = read_json_file(Path(root_dir) / "data" / "user_state.json") or {}
     saved_projections = user_state.get("projections") if isinstance(user_state.get("projections"), dict) else {}

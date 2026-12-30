@@ -190,16 +190,19 @@ def _cache_path() -> Path:
     return rt / "data" / "stocks_cache.json"
 
 
-def _load_stocks_cache() -> dict[str, Any] | None:
+STOCKS_CACHE_TTL_HOURS = 1.0
+
+
+def _load_stocks_cache(max_age_hours: float = STOCKS_CACHE_TTL_HOURS) -> dict[str, Any] | None:
     cp = _cache_path()
     if cp.exists():
         age_hours = (time.time() - cp.stat().st_mtime) / 3600.0
-        if age_hours < 24.0:
+        if age_hours < max_age_hours:
             cached = read_json_file(cp)
             if isinstance(cached, dict) and cached.get("stocks"):
                 return cached
     if is_db_cache_enabled():
-        db_cached = read_db_market_cache(_runtime_root(), "stocks_cache", max_age_hours=24.0, expected_type=dict)
+        db_cached = read_db_market_cache(_runtime_root(), "stocks_cache", max_age_hours=max_age_hours, expected_type=dict)
         if isinstance(db_cached, dict) and db_cached.get("stocks"):
             try:
                 write_json_file(cp, db_cached)
@@ -272,7 +275,7 @@ async def no_store_headers(request: Request, call_next):
 # ===== Public Health & Market Data Endpoints =====
 @app.get("/api/health")
 async def api_health() -> dict[str, Any]:
-    cache = _load_stocks_cache() or read_json_file(_cache_path())
+    cache = _load_stocks_cache(max_age_hours=24.0) or read_json_file(_cache_path())
     selic = cache.get("selic") if isinstance(cache, dict) and cache.get("selic") else (await get_bcb_selic())["rate"]
     return {
         "ok": True,

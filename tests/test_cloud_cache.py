@@ -288,3 +288,44 @@ def test_cvm_compaction_and_db_hydration(
     # Reset memory cache for clean state
     public_intel._CVM_INDEX_MEM = None
     public_intel._CVM_INDEX_MEM_AT = 0.0
+
+
+def test_one_hour_ttl_expiration_and_stale_fallback(cloud_db: Path) -> None:
+    stocks_payload = {"stocks": [{"ticker": "ITUB4", "price": 34.5}]}
+    fii_payload = {
+        f"HGLG{i:02d}": {"ticker": f"HGLG{i:02d}", "price": 160.0, "assetClass": "fii"}
+        for i in range(60)
+    }
+    write_db_market_cache(cloud_db, "stocks_cache", stocks_payload)
+    write_db_market_cache(cloud_db, "fii_cache", fii_payload)
+
+    # 30 minutes old: still fresh for 1h TTL
+    ts_30m = datetime.now(timezone.utc) - timedelta(minutes=30)
+    with get_session(cloud_db) as session:
+        for key in ("stocks_cache", "fii_cache"):
+            row = session.get(MarketCache, key)
+            assert row is not None
+            row.updated_at = ts_30m
+        session.commit()
+
+    assert read_tiered_cache(cloud_db, None, "fii_cache", max_age_hours=1.0, expected_type=dict) == fii_payload
+    assert portfolio_engine._load_shared_stocks_cache(cloud_db, max_age_hours=1.0, allow_stale_fallback=False) == stocks_payload
+
+    # Delete local hydrated file and backdate DB rows to 2 hours old: expired for 1h TTL
+    local_stocks = cloud_db / "data" / "stocks_cache.json"
+    if local_stocks.exists():
+        local_stocks.unlink()
+
+    ts_2h = datetime.now(timezone.utc) - timedelta(hours=2)
+    with get_session(cloud_db) as session:
+        for key in ("stocks_cache", "fii_cache"):
+            row = session.get(MarketCache, key)
+            assert row is not None
+            row.updated_at = ts_2h
+        session.commit()
+
+    assert read_tiered_cache(cloud_db, None, "fii_cache", max_age_hours=1.0, expected_type=dict) is None
+    assert portfolio_engine._load_shared_stocks_cache(cloud_db, max_age_hours=1.0, allow_stale_fallback=False) == {}
+    # Stale fallback preserves fundamentals/search while refresh happens
+    assert portfolio_engine._load_shared_stocks_cache(cloud_db, max_age_hours=1.0, allow_stale_fallback=True) == stocks_payload
+

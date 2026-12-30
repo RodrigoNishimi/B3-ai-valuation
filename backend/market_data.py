@@ -456,7 +456,7 @@ async def get_stock_deep_dive(root_dir: str | Path, ticker: str) -> dict[str, An
 
     if cache_path.exists():
         age_hours = (datetime.now().timestamp() - cache_path.stat().st_mtime) / 3600.0
-        if age_hours < 6.0:
+        if age_hours < 1.0:
             cached = read_json_file(cache_path)
             if (
                 isinstance(cached, dict)
