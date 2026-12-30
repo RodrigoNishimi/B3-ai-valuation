@@ -379,6 +379,23 @@ def test_fastapi_endpoints() -> None:
     auth_js = client.get("/auth.js")
     assert auth_js.status_code == 200 and "ValuationAuth" in auth_js.text
     assert client.get("/api/portfolio/dashboard").status_code == 401
+    for removed in (
+        "pfSecStatusBox",
+        "pfCurPw",
+        "pfNewPw",
+        "pfBtnSavePassword",
+        "pfBtnLockVault",
+        "vaultLockCard",
+        "authLegacyImportWrap",
+        "cfgOllamaUrl",
+        "cfgAutoMinutes",
+        "cfgWebhook",
+        "btnTestWebhook",
+        "agendar_tarefa.ps1",
+        "Cofre Local",
+        "Windows DPAPI",
+    ):
+        assert removed not in home.text, f"Local-only element should be removed: {removed}"
 
     core = client.get("/valuation_core.js")
     assert core.status_code == 200 and "buildWebAiRankingPrompt" in core.text

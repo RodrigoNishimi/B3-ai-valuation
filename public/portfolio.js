@@ -1215,27 +1215,6 @@
     `).join('');
   }
 
-  function renderVaultStatusUI(vs) {
-    if (!vs) return;
-    const pill = el('pfVaultBadge');
-    if (pill) {
-      pill.textContent = vs.locked
-        ? `🔐 Cofre Bloqueado • ${vs.keyProtection}`
-        : `🔒 Cofre AES • ${vs.keyProtection}`;
-    }
-    const secBox = el('pfSecStatusBox');
-    if (secBox) {
-      secBox.innerHTML = `
-        <strong>Status:</strong> ${vs.locked ? 'Bloqueado' : 'Ativo e Desbloqueado'}<br/>
-        <strong>Criptografia:</strong> ${esc(vs.algorithm)}<br/>
-        <strong>Proteção da Chave:</strong> ${esc(vs.keyProtection)}<br/>
-        <strong>Armazenamento:</strong> ${esc(vs.storageBackend || 'SQLite Local')} ${vs.hasVaultFile ? '(ativo)' : '(será criado no 1º lançamento)'}
-      `;
-    }
-    const lockBtn = el('pfBtnLockVault');
-    if (lockBtn) lockBtn.classList.toggle('hidden', vs.mode !== 'password');
-  }
-
   function populateTargetsInputs(targets) {
     const bc = (targets && targets.byClass) || {};
     el('tgAcao').value = bc.acao ?? 40;
@@ -1268,7 +1247,6 @@
 
   function renderDashboard(dash) {
     pfState.dashboard = dash;
-    el('vaultLockCard').classList.add('hidden');
     el('portfolioContent').classList.remove('hidden');
 
     const k = dash.kpis || {};
@@ -1277,7 +1255,6 @@
     if (macroEl) {
       macroEl.textContent = `Ações • FIIs • ETFs • BDRs • Renda Fixa • Cripto — BCB: Selic ${fmtPct(m.selic)} | CDI ${fmtPct(m.cdi)} | IPCA 12M ${fmtPct(m.ipca12m)}`;
     }
-    renderVaultStatusUI(dash.vaultStatus);
     if (window.ValuationApp && typeof window.ValuationApp.setRealPortfolioTickers === 'function') {
       window.ValuationApp.setRealPortfolioTickers((dash.holdings || []).map(h => h.ticker));
     }
@@ -1361,10 +1338,7 @@
         return;
       }
       if (resp.status === 423) {
-        el('portfolioContent').classList.add('hidden');
-        el('vaultLockCard').classList.remove('hidden');
-        const vs = await fetch('/api/portfolio/vault-status').then(r => r.json());
-        renderVaultStatusUI(vs);
+        toast('Não foi possível acessar sua carteira no momento.');
         return;
       }
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -1391,12 +1365,8 @@
       const node = el(id);
       if (node) node.innerHTML = '';
     });
-    const secBox = el('pfSecStatusBox');
-    if (secBox) secBox.textContent = 'Faça login para visualizar o status de segurança do cofre.';
     const content = el('portfolioContent');
     if (content) content.classList.add('hidden');
-    const lockCard = el('vaultLockCard');
-    if (lockCard) lockCard.classList.add('hidden');
   }
 
   function switchPfTab(tabName) {
@@ -1819,7 +1789,7 @@
       });
       if (resp.ok) {
         el('txModal').classList.add('hidden');
-        toast(editId ? 'Lançamento atualizado!' : 'Lançamento salvo no cofre criptografado!');
+        toast(editId ? 'Lançamento atualizado!' : 'Lançamento salvo na sua carteira!');
         loadPortfolioDashboard(false);
       } else {
         const err = await resp.json().catch(() => ({}));
@@ -2047,47 +2017,6 @@
     el('pfBtnPreviewB3').addEventListener('click', () => uploadB3(true));
     el('pfBtnConfirmB3').addEventListener('click', () => uploadB3(false));
 
-    // Vault Security Controls
-    el('pfBtnSavePassword').addEventListener('click', async () => {
-      const resp = await fetch('/api/portfolio/vault/password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          currentPassword: el('pfCurPw').value,
-          newPassword: el('pfNewPw').value
-        })
-      });
-      const res = await resp.json();
-      if (resp.ok && res.ok) {
-        el('pfCurPw').value = '';
-        el('pfNewPw').value = '';
-        renderVaultStatusUI(res.vaultStatus);
-        toast('Proteção criptográfica do cofre atualizada!');
-      } else {
-        toast('Erro: ' + (res.error || 'Verifique os campos.'));
-      }
-    });
-    el('pfBtnLockVault').addEventListener('click', async () => {
-      await fetch('/api/portfolio/vault/lock', { method: 'POST' });
-      loadPortfolioDashboard(false);
-    });
-    el('pfBtnUnlock').addEventListener('click', async () => {
-      const errBox = el('pfUnlockError');
-      errBox.classList.add('hidden');
-      const resp = await fetch('/api/portfolio/vault/unlock', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: el('pfUnlockPassword').value })
-      });
-      if (resp.ok) {
-        el('pfUnlockPassword').value = '';
-        loadPortfolioDashboard(false);
-      } else {
-        errBox.textContent = 'Senha mestra incorreta.';
-        errBox.classList.remove('hidden');
-      }
-    });
-
     // Portfolio AI Modal
     el('pfBtnAnalyzeAi').addEventListener('click', async () => {
       const modal = el('pfAiModal');
@@ -2117,18 +2046,6 @@
     });
   }
 
-  async function refreshVaultStatus() {
-    if (window.ValuationAuth && !window.ValuationAuth.isAuthenticated()) {
-      const secBox = el('pfSecStatusBox');
-      if (secBox) secBox.textContent = 'Faça login para visualizar o status de segurança do cofre.';
-      return;
-    }
-    try {
-      const resp = await fetch('/api/portfolio/vault-status');
-      if (resp.ok) renderVaultStatusUI(await resp.json());
-    } catch {}
-  }
-
   function onAuthChanged(authSnap) {
     if (authSnap && authSnap.authenticated) {
       loadPortfolioDashboard(false);
@@ -2139,7 +2056,6 @@
 
   window.ValuationPortfolio = {
     refreshQuotes: () => loadPortfolioDashboard(true),
-    refreshVaultStatus,
     onAuthChanged
   };
 

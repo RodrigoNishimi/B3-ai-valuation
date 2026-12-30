@@ -51,7 +51,7 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
         </button>
         <a href="/api/export.csv" class="btn btn-secondary ranking-only hidden" title="Baixar ranking completo em CSV">Exportar</a>
-        <button id="btnSettings" class="btn btn-secondary btn-icon-only" aria-label="Configurações" title="Configurações — Minha Conta, Importar B3, Segurança do Cofre, Automação e IA">
+        <button id="btnSettings" class="btn btn-secondary btn-icon-only" aria-label="Configurações" title="Configurações — Minha Conta, Importar B3 e IA">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
         </button>
         <button type="button" id="btnOpenAuth" class="btn btn-primary btn-sm guest-only">Entrar</button>
@@ -543,9 +543,9 @@
       </section>
     </main>
 
-    <!-- MODAL: SETTINGS (Importar B3, Segurança do Cofre, Automação & IA) -->
+    <!-- MODAL: SETTINGS (Minha Conta, Importar B3 & IA) -->
     <div id="settingsModal" class="modal-backdrop hidden">
-      <div class="modal-card modal-xl">
+      <div class="modal-card modal-lg">
         <div class="modal-hdr">
           <h3>Configurações</h3>
           <button type="button" id="closeSettings" class="icon-btn">✕</button>
@@ -571,7 +571,6 @@
                 </div>
                 <div class="cfg-account-meta">
                   <span><strong>E-mail:</strong> <span id="cfgAccEmail">--</span></span>
-                  <span><strong>Banco:</strong> <span id="cfgAccStorage">--</span></span>
                   <span id="cfgAccGoogleBadge" class="cfg-google-badge hidden">Conta Google vinculada</span>
                 </div>
               </div>
@@ -589,66 +588,40 @@
           </div>
 
           <div class="cfg-section-hdr">
-            <h4>Importar B3 &amp; Segurança do Cofre</h4>
+            <h4>Importar Planilha da B3</h4>
           </div>
-          <div class="pf-import-sec-grid">
-            <div class="pf-box">
-              <h4>Importar Planilha Oficial da B3 (Área do Investidor)</h4>
-              <ol class="pf-steps-list">
-                <li>Acesse <strong>investidor.b3.com.br</strong> → faça login com seu CPF.</li>
-                <li>Em <strong>Extratos → Movimentação</strong>, selecione o período desejado e baixe o arquivo em <code>.xlsx</code>.</li>
-                <li>Envie o arquivo abaixo — o extrato de <strong>Movimentação</strong> já inclui compras, vendas, Tesouro Direto, proventos e eventos corporativos, com deduplicação automática.</li>
-              </ol>
-              <div class="pf-dropzone" id="pfDropzone">
-                <input type="file" id="pfB3FileInput" accept=".xlsx,.xlsm,.csv" />
-                <p>Arraste ou selecione o arquivo <code>.xlsx</code> / <code>.csv</code> da B3</p>
-                <span id="pfSelectedFileName" class="muted-note">Nenhum arquivo selecionado</span>
-              </div>
-              <div class="pf-inline-actions" style="margin-top:10px;">
-                <button type="button" id="pfBtnPreviewB3" class="btn btn-secondary">Pré-visualizar Importação</button>
-                <button type="button" id="pfBtnConfirmB3" class="btn btn-primary" disabled>Confirmar Importação</button>
-              </div>
-              <div id="pfImportResult" class="pf-import-result hidden"></div>
+          <div class="pf-box">
+            <h4>Importar Planilha Oficial da B3 (Área do Investidor)</h4>
+            <ol class="pf-steps-list">
+              <li>Acesse <strong>investidor.b3.com.br</strong> → faça login com seu CPF.</li>
+              <li>Em <strong>Extratos → Movimentação</strong>, selecione o período desejado e baixe o arquivo em <code>.xlsx</code>.</li>
+              <li>Envie o arquivo abaixo — o extrato de <strong>Movimentação</strong> já inclui compras, vendas, Tesouro Direto, proventos e eventos corporativos, com deduplicação automática.</li>
+            </ol>
+            <div class="pf-dropzone" id="pfDropzone">
+              <input type="file" id="pfB3FileInput" accept=".xlsx,.xlsm,.csv" />
+              <p>Arraste ou selecione o arquivo <code>.xlsx</code> / <code>.csv</code> da B3</p>
+              <span id="pfSelectedFileName" class="muted-note">Nenhum arquivo selecionado</span>
             </div>
-
-            <div class="pf-box">
-              <h4>Segurança &amp; Criptografia do Cofre Local</h4>
-              <div class="pf-sec-status" id="pfSecStatusBox">
-                Carregando status de segurança...
-              </div>
-              <hr class="modal-sep" />
-              <div class="form-group">
-                <label for="pfCurPw">Senha Mestra Atual <span class="muted-note">(deixe vazio se usar DPAPI)</span></label>
-                <input type="password" id="pfCurPw" class="inp-full" placeholder="Somente se já houver senha ativa" />
-              </div>
-              <div class="form-group" style="margin-top:8px;">
-                <label for="pfNewPw">Nova Senha Mestra <span class="muted-note">(vazio = voltar p/ Windows DPAPI automático)</span></label>
-                <input type="password" id="pfNewPw" class="inp-full" placeholder="Mínimo 6 caracteres" />
-              </div>
-              <div class="pf-inline-actions" style="margin-top:10px;">
-                <button type="button" id="pfBtnSavePassword" class="btn btn-primary btn-sm">Atualizar Proteção</button>
-                <button type="button" id="pfBtnLockVault" class="btn btn-secondary btn-sm hidden">Bloquear Cofre Agora</button>
-              </div>
-              <p class="muted-note" style="margin-top:10px;">
-                Seus lançamentos ficam salvos apenas em <code>data/portfolio_vault.enc</code> (criptografados com <strong>AES-128-CBC + HMAC-SHA256 / Fernet</strong>) e ignorados pelo Git.
-              </p>
+            <div class="pf-inline-actions" style="margin-top:10px;">
+              <button type="button" id="pfBtnPreviewB3" class="btn btn-secondary">Pré-visualizar Importação</button>
+              <button type="button" id="pfBtnConfirmB3" class="btn btn-primary" disabled>Confirmar Importação</button>
             </div>
+            <div id="pfImportResult" class="pf-import-result hidden"></div>
           </div>
 
           <hr class="modal-sep" />
 
           <div class="cfg-section-hdr">
-            <h4>Automação, APIs &amp; Inteligência Artificial</h4>
+            <h4>Inteligência Artificial</h4>
           </div>
 
           <div class="form-group">
-            <label>Provedor de IA (Gratuito ou Local)</label>
+            <label>Provedor de IA</label>
             <select id="cfgProvider" class="inp-full">
-              <option value="local">Motor Quantitativo Local (Sem chave de API)</option>
+              <option value="local">Motor Quantitativo Integrado (Sem chave de API)</option>
               <option value="gemini">Google Gemini API (Gratuita via AI Studio)</option>
               <option value="groq">Groq Cloud (Llama 3.3 70B - Plano Gratuito)</option>
               <option value="openrouter">OpenRouter (Modelos :free)</option>
-              <option value="ollama">Ollama Local (http://localhost:11434)</option>
             </select>
           </div>
 
@@ -689,15 +662,10 @@
           <div class="form-group" id="cfgKeyGroup">
             <label>Chave de API <span id="cfgKeyStatus" class="muted-note"></span></label>
             <div class="ai-test-row">
-              <input id="cfgApiKey" type="password" class="inp-full" placeholder="Cole sua chave gratuita aqui (mantida apenas localmente)" />
+              <input id="cfgApiKey" type="password" class="inp-full" placeholder="Cole sua chave gratuita aqui (armazenada com criptografia na sua conta)" />
               <button type="button" id="btnTestAi" class="btn btn-secondary">Testar Conexão IA</button>
             </div>
             <div id="cfgAiTestResult" class="ai-test-status hidden"></div>
-          </div>
-
-          <div class="form-group hidden" id="cfgOllamaGroup">
-            <label>URL do Ollama</label>
-            <input id="cfgOllamaUrl" type="text" class="inp-full" value="http://localhost:11434" />
           </div>
 
           <div class="quota-box" id="cfgQuotaBox">
@@ -712,28 +680,6 @@
               <label>Cache (min)<input id="cfgCacheMinutes" type="number" min="1" max="1440" class="inp-full" value="360" /></label>
             </div>
             <div id="cfgQuotaSummary" class="quota-bar-box">Hoje: 0/20 RPD • Último min: 0/5 RPM • 0 / 250.000 TPM</div>
-          </div>
-
-          <hr class="modal-sep" />
-
-          <div class="form-row-2">
-            <div class="form-group">
-              <label>Auto-atualização no painel (min)</label>
-              <input id="cfgAutoMinutes" type="number" min="0" max="1440" class="inp-full" value="30" />
-            </div>
-            <div class="form-group">
-              <label>Webhook de Alertas (Discord / Telegram / Slack)</label>
-              <div class="webhook-row">
-                <input id="cfgWebhook" type="text" class="inp-full" placeholder="https://discord.com/api/webhooks/..." />
-                <button type="button" id="btnTestWebhook" class="btn btn-secondary">Testar</button>
-              </div>
-            </div>
-          </div>
-
-          <div class="automation-box">
-            <strong>Agendamento Automático no Windows (Seg–Sex 18:30)</strong>
-            <p>Execute o script abaixo no PowerShell para atualizar dados, gerar <code>data/ranking_valuation.csv</code> e enviar alertas automaticamente:</p>
-            <code class="cmd-code">powershell -ExecutionPolicy Bypass -File "automacao\agendar_tarefa.ps1"</code>
           </div>
         </div>
         <div class="modal-ftr">
@@ -869,10 +815,6 @@
                 <input id="authRegPasswordConfirm" type="password" class="inp-full" placeholder="Repita a senha" minlength="6" required />
               </div>
             </div>
-            <label id="authLegacyImportWrap" class="auth-legacy-box hidden">
-              <input type="checkbox" id="authImportLegacy" checked />
-              <span>Importar minha carteira e configurações locais existentes para esta conta (sem apagar o backup local).</span>
-            </label>
             <button type="submit" id="btnAuthRegister" class="btn btn-primary auth-submit-btn">Criar Conta</button>
           </form>
 
@@ -898,20 +840,6 @@
           <button type="button" id="pfBtnAnalyzeAi" class="btn btn-ai">Análise IA</button>
         </div>
       </div>
-
-      <!-- Optional Password Lock Screen -->
-      <section id="vaultLockCard" class="card pf-lock-card hidden">
-        <div class="pf-lock-inner">
-          <div class="pf-lock-icon">🔐</div>
-          <h2>Cofre da Carteira Bloqueado</h2>
-          <p class="muted-note">Seus dados estão criptografados com AES/Fernet + PBKDF2. Digite sua senha mestra para desbloquear.</p>
-          <div class="pf-lock-form">
-            <input type="password" id="pfUnlockPassword" class="inp-full" placeholder="Senha mestra..." />
-            <button type="button" id="pfBtnUnlock" class="btn btn-primary">Desbloquear Cofre</button>
-          </div>
-          <div id="pfUnlockError" class="ai-test-status err hidden"></div>
-        </div>
-      </section>
 
       <div id="portfolioContent">
         <!-- Tab: Resumo & Ativos -->

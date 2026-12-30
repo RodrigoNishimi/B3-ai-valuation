@@ -5,9 +5,7 @@
   const authState = {
     authenticated: false,
     user: null,
-    hasLegacyLocalVault: false,
     userCount: 0,
-    storageBackend: 'SQLite Local',
     googleAuthEnabled: false,
     loaded: false
   };
@@ -92,31 +90,25 @@
       if (el('userMenuEmail')) el('userMenuEmail').textContent = u.email;
       if (el('cfgAccName')) el('cfgAccName').value = u.name;
       if (el('cfgAccEmail')) el('cfgAccEmail').textContent = u.email;
-      if (el('cfgAccStorage')) el('cfgAccStorage').textContent = authState.storageBackend || 'SQLite Local';
       const gBadge = el('cfgAccGoogleBadge');
       if (gBadge) gBadge.classList.toggle('hidden', !u.hasGoogle);
       const curPwInp = el('cfgAccCurPw');
       const savePwBtn = el('btnSaveAccPassword');
       const hasPw = u.hasPassword !== false;
       if (curPwInp) curPwInp.classList.toggle('hidden', !hasPw);
-      if (savePwBtn) savePwBtn.textContent = hasPw ? 'Alterar Senha da Conta' : 'Definir Senha Local';
+      if (savePwBtn) savePwBtn.textContent = hasPw ? 'Alterar Senha da Conta' : 'Definir Senha da Conta';
     }
 
     const gate = el('authGateCard');
     const pfHeader = document.querySelector('#portfolioView .pf-header');
     const pfContent = el('portfolioContent');
-    const lockCard = el('vaultLockCard');
     if (gate) gate.classList.toggle('hidden', authed);
     if (pfHeader) pfHeader.classList.toggle('hidden', !authed);
     if (!authed) {
       if (pfContent) pfContent.classList.add('hidden');
-      if (lockCard) lockCard.classList.add('hidden');
       const dd = el('userDropdownMenu');
       if (dd) dd.classList.add('hidden');
     }
-
-    const legacyWrap = el('authLegacyImportWrap');
-    if (legacyWrap) legacyWrap.classList.toggle('hidden', !authState.hasLegacyLocalVault);
 
     const cfgNotice = el('cfgGuestNotice');
     if (cfgNotice) cfgNotice.classList.toggle('hidden', authed);
@@ -139,9 +131,7 @@
         const data = await resp.json();
         authState.authenticated = Boolean(data.authenticated && data.user);
         authState.user = data.user || null;
-        authState.hasLegacyLocalVault = Boolean(data.hasLegacyLocalVault);
         authState.userCount = Number(data.userCount || 0);
-        authState.storageBackend = data.storageBackend || 'SQLite Local';
         authState.googleAuthEnabled = Boolean(data.googleAuthEnabled);
       }
     } catch {
@@ -175,13 +165,10 @@
     if (googleBtn) {
       googleBtn.addEventListener('click', () => {
         if (!authState.googleAuthEnabled) {
-          setStatus('Login com Google ainda não configurado neste ambiente. Configure GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET nas variáveis de ambiente.');
+          setStatus('Login com Google indisponível no momento. Tente entrar com e-mail e senha.');
           return;
         }
-        const impBox = el('authImportLegacy');
-        const impWrap = el('authLegacyImportWrap');
-        const imp = Boolean(impWrap && !impWrap.classList.contains('hidden') && impBox && impBox.checked);
-        window.location.href = `/api/auth/google/start${imp ? '?import_local=1' : ''}`;
+        window.location.href = '/api/auth/google/start';
       });
     }
 
@@ -260,7 +247,6 @@
           el('authLoginPassword').value = '';
           authState.authenticated = true;
           authState.user = res.user;
-          authState.storageBackend = res.storageBackend || authState.storageBackend;
           applyAuthUi();
           notifyListeners();
           toast(`Bem-vindo(a), ${shortName(res.user.name)}!`);
@@ -288,17 +274,13 @@
         btn.textContent = 'Criando conta...';
         setStatus('');
         try {
-          const importLocal = Boolean(
-            authState.hasLegacyLocalVault && el('authImportLegacy') && el('authImportLegacy').checked
-          );
           const resp = await fetch('/api/auth/register', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               name: el('authRegName').value.trim(),
               email: el('authRegEmail').value.trim(),
-              password: pw,
-              importLocalData: importLocal
+              password: pw
             })
           });
           const res = await resp.json().catch(() => ({}));
@@ -314,15 +296,9 @@
           el('authRegPasswordConfirm').value = '';
           authState.authenticated = true;
           authState.user = res.user;
-          authState.hasLegacyLocalVault = false;
-          authState.storageBackend = res.storageBackend || authState.storageBackend;
           applyAuthUi();
           notifyListeners();
-          if (res.legacyImported) {
-            toast(`Conta criada! Sua carteira local foi importada para ${res.user.email}.`);
-          } else {
-            toast(`Conta criada com sucesso! Bem-vindo(a), ${shortName(res.user.name)}!`);
-          }
+          toast(`Conta criada com sucesso! Bem-vindo(a), ${shortName(res.user.name)}!`);
         } catch (err) {
           setStatus('Erro de conexão: ' + err.message);
         } finally {
@@ -406,16 +382,12 @@
       const qs = new URLSearchParams(window.location.search);
       const ok = qs.get('auth');
       const err = qs.get('auth_error');
-      const leg = qs.get('legacy_imported');
       if (!ok && !err) return;
       if (ok === 'google_ok') {
-        const msg = leg === '1'
-          ? 'Login com Google concluído! Sua carteira local foi importada.'
-          : 'Login com Google concluído com sucesso!';
-        setTimeout(() => toast(msg), 250);
+        setTimeout(() => toast('Login com Google concluído com sucesso!'), 250);
       } else if (err) {
         const map = {
-          google_not_configured: 'Login com Google ainda não configurado neste ambiente. Configure GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET.',
+          google_not_configured: 'Login com Google indisponível no momento. Tente entrar com e-mail e senha.',
           google_cancelled: 'Login com Google cancelado.',
           google_state: 'Sessão de autenticação Google expirada ou inválida. Tente novamente.',
           google_failed: 'Não foi possível concluir o login com Google. Tente novamente em instantes.'

@@ -16,9 +16,6 @@ const state = {
     model: 'gemini-helium',
     thinkingLevel: 'XHIGH',
     hasApiKey: false,
-    ollamaUrl: 'http://localhost:11434',
-    autoSyncMinutes: 30,
-    webhookUrl: '',
     allowFallback: false,
     useWebIntel: true,
     rpmLimit: 5,
@@ -1185,7 +1182,7 @@ async function runSingleStockAi(forceRefresh = false, overrideModel = null) {
     document.getElementById('dAiProviderLabel').textContent = `Analisado via: ${res.provider}${res.modelUsed ? ' (' + res.modelUsed + (res.thinkingLevel ? ' • ' + res.thinkingLevel : '') + ')' : ''} • ${res.analyzedAt}`;
   } catch (err) {
     const friendly = /Failed to fetch/i.test(err.message)
-      ? 'Servidor local indisponível em http://localhost:8787. Execute Iniciar_Valuation.bat (ou Reiniciar_Servidor.bat).'
+      ? 'Não foi possível conectar ao servidor no momento. Tente novamente em instantes.'
       : err.message;
     contentEl.innerHTML = `<div class="ai-warn-box"><strong>Falha na análise IA:</strong> ${escapeHtml(friendly)}</div>`;
     showToast('Erro ao gerar análise IA: ' + friendly);
@@ -1260,7 +1257,7 @@ async function runRankingAi(forceRefresh = false, overrideModel = null) {
     bindAiRecoveryButtons(body, 'ranking');
   } catch (err) {
     const friendly = /Failed to fetch/i.test(err.message)
-      ? 'Servidor local indisponível em http://localhost:8787. Execute Iniciar_Valuation.bat (ou Reiniciar_Servidor.bat).'
+      ? 'Não foi possível conectar ao servidor no momento. Tente novamente em instantes.'
       : err.message;
     body.innerHTML = `<div class="ai-warn-box"><strong>Falha na análise:</strong> ${escapeHtml(friendly)}</div>`;
   } finally {
@@ -1310,15 +1307,7 @@ function setRealPortfolioTickers(tickers) {
   }
 }
 
-// ===== Data Loading & Auto-Sync =====
-function setupAutoSyncTimer() {
-  clearInterval(state.autoSyncTimer);
-  const mins = Number(state.config.autoSyncMinutes) || 0;
-  if (mins > 0) {
-    state.autoSyncTimer = setInterval(() => syncMarketData(true), mins * 60 * 1000);
-  }
-}
-
+// ===== Data Loading =====
 function setSyncBtnState(busy) {
   const btn = document.getElementById('btnSync');
   if (!btn) return;
@@ -1407,7 +1396,6 @@ async function initApp() {
     ]);
     const market = await stocksRes.json();
     hydrateMarketPayload(market);
-    setupAutoSyncTimer();
   } catch (err) {
     showToast('Erro ao carregar dados iniciais: ' + err.message);
   }
@@ -1416,7 +1404,6 @@ async function initApp() {
 async function onAuthChanged() {
   try {
     await refreshUserScopedData();
-    setupAutoSyncTimer();
     const pv = document.getElementById('portfolioView');
     const inPortfolio = pv && !pv.classList.contains('hidden');
     const authed = Boolean(window.ValuationAuth && window.ValuationAuth.isAuthenticated());
@@ -1766,19 +1753,18 @@ function bindEvents() {
   const updateProviderVisibility = () => {
     const p = document.getElementById('cfgProvider').value;
     document.getElementById('cfgModelGroup').classList.toggle('hidden', p === 'local');
-    document.getElementById('cfgKeyGroup').classList.toggle('hidden', p === 'local' || p === 'ollama');
-    document.getElementById('cfgOllamaGroup').classList.toggle('hidden', p !== 'ollama');
+    document.getElementById('cfgKeyGroup').classList.toggle('hidden', p === 'local');
     document.getElementById('cfgModelHint').classList.toggle('hidden', p !== 'gemini');
     document.getElementById('cfgThinkingWrap').classList.toggle('hidden', p !== 'gemini');
     document.getElementById('cfgQuotaBox').classList.toggle('hidden', p === 'local');
-    const defaults = { gemini: 'gemini-helium', groq: 'llama-3.3-70b-versatile', openrouter: 'meta-llama/llama-3.3-70b-instruct:free', ollama: 'llama3.1' };
+    const defaults = { gemini: 'gemini-helium', groq: 'llama-3.3-70b-versatile', openrouter: 'meta-llama/llama-3.3-70b-instruct:free' };
     if (defaults[p] && !document.getElementById('cfgModel').value) {
       document.getElementById('cfgModel').value = defaults[p];
     }
   };
   document.getElementById('cfgProvider').addEventListener('change', () => {
     const p = document.getElementById('cfgProvider').value;
-    const defaults = { gemini: 'gemini-helium', groq: 'llama-3.3-70b-versatile', openrouter: 'meta-llama/llama-3.3-70b-instruct:free', ollama: 'llama3.1', local: '' };
+    const defaults = { gemini: 'gemini-helium', groq: 'llama-3.3-70b-versatile', openrouter: 'meta-llama/llama-3.3-70b-instruct:free', local: '' };
     document.getElementById('cfgModel').value = defaults[p] || '';
     if (p === 'gemini') document.getElementById('cfgThinkingLevel').value = 'XHIGH';
     document.getElementById('cfgAiTestResult').classList.add('hidden');
@@ -1790,16 +1776,13 @@ function bindEvents() {
       const cfgResp = await fetch('/api/config');
       if (cfgResp.ok) state.config = await cfgResp.json();
     } catch {}
-    document.getElementById('cfgProvider').value = state.config.aiProvider || 'local';
+    document.getElementById('cfgProvider').value = state.config.aiProvider === 'ollama' ? 'local' : (state.config.aiProvider || 'local');
     document.getElementById('cfgModel').value = state.config.model || 'gemini-helium';
     document.getElementById('cfgThinkingLevel').value = state.config.thinkingLevel || 'XHIGH';
     document.getElementById('cfgAllowFallback').checked = Boolean(state.config.allowFallback);
     document.getElementById('cfgUseWebIntel').checked = state.config.useWebIntel !== false;
     document.getElementById('cfgApiKey').value = '';
     document.getElementById('cfgKeyStatus').textContent = state.config.hasApiKey ? `(Chave salva: ${state.config.maskedApiKey})` : '(Nenhuma chave salva)';
-    document.getElementById('cfgOllamaUrl').value = state.config.ollamaUrl || 'http://localhost:11434';
-    document.getElementById('cfgAutoMinutes').value = state.config.autoSyncMinutes ?? 30;
-    document.getElementById('cfgWebhook').value = state.config.webhookUrl || '';
     document.getElementById('cfgRpmLimit').value = state.config.rpmLimit ?? 5;
     document.getElementById('cfgTpmLimit').value = state.config.tpmLimit ?? 250000;
     document.getElementById('cfgRpdLimit').value = state.config.rpdLimit ?? 20;
@@ -1807,9 +1790,6 @@ function bindEvents() {
     renderQuotaSummary(state.config.quota);
     document.getElementById('cfgAiTestResult').classList.add('hidden');
     updateProviderVisibility();
-    if (window.ValuationPortfolio && typeof window.ValuationPortfolio.refreshVaultStatus === 'function') {
-      window.ValuationPortfolio.refreshVaultStatus();
-    }
     document.getElementById('settingsModal').classList.remove('hidden');
   });
 
@@ -1837,9 +1817,8 @@ function bindEvents() {
         model: document.getElementById('cfgModel').value.trim(),
         thinkingLevel: document.getElementById('cfgThinkingLevel').value,
         apiKey: document.getElementById('cfgApiKey').value.trim(),
-        ollamaUrl: document.getElementById('cfgOllamaUrl').value.trim(),
         allowFallback: document.getElementById('cfgAllowFallback').checked,
-      useWebIntel: document.getElementById('cfgUseWebIntel').checked,
+        useWebIntel: document.getElementById('cfgUseWebIntel').checked,
         rpmLimit: Number(document.getElementById('cfgRpmLimit').value) || 5,
         tpmLimit: Number(document.getElementById('cfgTpmLimit').value) || 250000,
         rpdLimit: Number(document.getElementById('cfgRpdLimit').value) || 20
@@ -1877,6 +1856,10 @@ function bindEvents() {
   document.getElementById('closeSettings').addEventListener('click', () => document.getElementById('settingsModal').classList.add('hidden'));
 
   document.getElementById('btnSaveSettings').addEventListener('click', async () => {
+    if (window.ValuationAuth && !window.ValuationAuth.isAuthenticated()) {
+      showToast('Faça login para salvar suas configurações.');
+      return;
+    }
     const payload = {
       aiProvider: document.getElementById('cfgProvider').value,
       model: document.getElementById('cfgModel').value.trim(),
@@ -1884,9 +1867,6 @@ function bindEvents() {
       allowFallback: document.getElementById('cfgAllowFallback').checked,
       useWebIntel: document.getElementById('cfgUseWebIntel').checked,
       apiKey: document.getElementById('cfgApiKey').value.trim(),
-      ollamaUrl: document.getElementById('cfgOllamaUrl').value.trim(),
-      autoSyncMinutes: Number(document.getElementById('cfgAutoMinutes').value) || 0,
-      webhookUrl: document.getElementById('cfgWebhook').value.trim(),
       rpmLimit: Number(document.getElementById('cfgRpmLimit').value) || 5,
       tpmLimit: Number(document.getElementById('cfgTpmLimit').value) || 250000,
       rpdLimit: Number(document.getElementById('cfgRpdLimit').value) || 20,
@@ -1900,21 +1880,9 @@ function bindEvents() {
     if (resp.ok) {
       const cfgResp = await fetch('/api/config');
       state.config = await cfgResp.json();
-      setupAutoSyncTimer();
       document.getElementById('settingsModal').classList.add('hidden');
       showToast('Configurações salvas!');
     }
-  });
-
-  document.getElementById('btnTestWebhook').addEventListener('click', async () => {
-    const webhookUrl = document.getElementById('cfgWebhook').value.trim();
-    const resp = await fetch('/api/test-webhook', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ webhookUrl })
-    });
-    const r = await resp.json();
-    showToast(r.sent ? 'Webhook enviado com sucesso!' : `Falha no webhook: ${r.reason}`);
   });
 }
 
