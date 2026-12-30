@@ -17,3 +17,6 @@ __pycache__/
 # Sistema operacional e editores
 .DS_Store
 Thumbs.db
+
+# Documentação detalhada local
+README_detalhado.md
