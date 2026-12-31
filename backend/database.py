@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, create_engine, delete, event, inspect, text
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, create_engine, delete, event, inspect, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
@@ -88,6 +88,35 @@ class RateLimitBucket(Base):
 _ENGINES_LOCK = threading.Lock()
 _ENGINES: dict[str, Engine] = {}
 _SESSIONMAKERS: dict[str, sessionmaker[Session]] = {}
+_RAM_CACHE_LOCK = threading.Lock()
+_FILE_RAM_CACHE: dict[str, tuple[int, int, Any]] = {}
+_MAX_RAM_CACHE_ENTRIES = 32
+
+
+def _read_json_cached(cache_path: Path) -> Any | None:
+    try:
+        st = cache_path.stat()
+    except OSError:
+        return None
+    key = str(cache_path)
+    with _RAM_CACHE_LOCK:
+        ent = _FILE_RAM_CACHE.get(key)
+        if ent is not None and ent[0] == st.st_mtime_ns and ent[1] == st.st_size:
+            return ent[2]
+    data = read_json_file(cache_path)
+    if data is not None:
+        with _RAM_CACHE_LOCK:
+            if len(_FILE_RAM_CACHE) >= _MAX_RAM_CACHE_ENTRIES:
+                _FILE_RAM_CACHE.pop(next(iter(_FILE_RAM_CACHE)), None)
+            _FILE_RAM_CACHE[key] = (st.st_mtime_ns, st.st_size, data)
+    return data
+
+
+def _invalidate_ram_cache(cache_path: Path | None) -> None:
+    if cache_path is None:
+        return
+    with _RAM_CACHE_LOCK:
+        _FILE_RAM_CACHE.pop(str(cache_path), None)
 
 
 def normalize_database_url(url: str) -> str:
@@ -164,10 +193,13 @@ def get_engine(root_dir: str | Path) -> Engine:
                 cursor.close()
         else:
             kwargs: dict[str, Any] = {"future": True}
-            if os.getenv("VERCEL") == "1" or os.getenv("DB_NULL_POOL") == "1":
+            if os.getenv("DB_NULL_POOL") == "1":
                 kwargs["poolclass"] = NullPool
             else:
+                kwargs["pool_size"] = 2
+                kwargs["max_overflow"] = 3
                 kwargs["pool_pre_ping"] = True
+                kwargs["pool_recycle"] = 60
             engine = create_engine(db_url, **kwargs)
 
         Base.metadata.create_all(engine)
@@ -197,6 +229,8 @@ def dispose_all_engines() -> None:
                 pass
         _ENGINES.clear()
         _SESSIONMAKERS.clear()
+    with _RAM_CACHE_LOCK:
+        _FILE_RAM_CACHE.clear()
 
 
 def is_db_cache_enabled() -> bool:
@@ -412,8 +446,59 @@ def _hydrate_local_cache(cache_path: Path, data: Any, updated_ts: float | None =
         write_json_file(cache_path, data)
         if updated_ts is not None and updated_ts > 0:
             os.utime(cache_path, (updated_ts, updated_ts))
+        _invalidate_ram_cache(cache_path)
     except Exception as exc:
         logger.warning("hydrate_local_cache(%s) failed: %s", cache_path.name, exc)
+
+
+def warm_tiered_caches_batch(
+    root_dir: str | Path,
+    specs: list[tuple[Path, str, float]],
+) -> int:
+    """Hydrate multiple missing/stale /tmp caches from DB in ONE SQL query."""
+    if not is_db_cache_enabled() or not specs:
+        return 0
+    now_ts = time.time()
+    needed: dict[str, tuple[Path, float]] = {}
+    for cache_path, cache_key, max_age_hours in specs:
+        try:
+            if cache_path.exists():
+                age_hours = (now_ts - cache_path.stat().st_mtime) / 3600.0
+                if age_hours < max_age_hours:
+                    continue
+        except OSError:
+            pass
+        needed[cache_key] = (cache_path, max_age_hours)
+    if not needed:
+        return 0
+
+    hydrated = 0
+    try:
+        with get_session(root_dir) as session:
+            rows = session.scalars(
+                select(MarketCache).where(MarketCache.cache_key.in_(list(needed.keys())))
+            ).all()
+        now_dt = _utcnow()
+        for row in rows:
+            spec = needed.get(row.cache_key)
+            if spec is None:
+                continue
+            c_path, max_age_h = spec
+            updated = row.updated_at
+            if updated.tzinfo is None:
+                updated = updated.replace(tzinfo=timezone.utc)
+            if (now_dt - updated) > timedelta(hours=max_age_h):
+                continue
+            try:
+                data = json.loads(row.payload_json)
+            except Exception:
+                continue
+            if data:
+                _hydrate_local_cache(c_path, data, updated_ts=updated.timestamp())
+                hydrated += 1
+    except Exception as exc:
+        logger.warning("warm_tiered_caches_batch failed: %s", exc)
+    return hydrated
 
 
 def read_tiered_cache(
@@ -427,7 +512,7 @@ def read_tiered_cache(
         try:
             age_hours = (time.time() - cache_path.stat().st_mtime) / 3600.0
             if age_hours < max_age_hours:
-                cached = read_json_file(cache_path)
+                cached = _read_json_cached(cache_path)
                 if isinstance(cached, expected_type) and bool(cached):
                     return cached
         except Exception:
@@ -458,9 +543,9 @@ def load_tiered_dict_cache(
         try:
             age_hours = (time.time() - cache_path.stat().st_mtime) / 3600.0
             if age_hours < max_age_hours:
-                cached = read_json_file(cache_path)
+                cached = _read_json_cached(cache_path)
                 if isinstance(cached, dict) and bool(cached):
-                    return cached
+                    return dict(cached)
         except Exception:
             pass
     if is_db_cache_enabled():
@@ -474,7 +559,7 @@ def load_tiered_dict_cache(
             db_cached, db_ts = db_entry
             if isinstance(db_cached, dict) and bool(db_cached):
                 _hydrate_local_cache(cache_path, db_cached, updated_ts=db_ts)
-                return db_cached
+                return dict(db_cached)
     return {}
 
 
@@ -487,6 +572,7 @@ def write_tiered_cache(
     if cache_path is not None:
         try:
             write_json_file(cache_path, payload)
+            _invalidate_ram_cache(cache_path)
         except Exception:
             pass
     if is_db_cache_enabled():

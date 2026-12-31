@@ -1471,16 +1471,36 @@ function resetUserScopedStateAndDom() {
   });
 }
 
-async function refreshUserScopedData() {
+let _stocksLoadPromise = null;
+function ensureStocksLoaded() {
+  if (_stocksLoadPromise) return _stocksLoadPromise;
+  _stocksLoadPromise = (async () => {
+    try {
+      const stocksRes = await fetch('/api/stocks');
+      if (!stocksRes.ok) throw new Error(`HTTP ${stocksRes.status}`);
+      const market = await stocksRes.json();
+      hydrateMarketPayload(market);
+    } catch (err) {
+      _stocksLoadPromise = null;
+      showToast('Erro ao carregar dados iniciais: ' + err.message);
+    }
+  })();
+  return _stocksLoadPromise;
+}
+
+async function refreshUserScopedData(skipPortfolioTickers = false) {
   const authed = Boolean(window.ValuationAuth && window.ValuationAuth.isAuthenticated());
   if (!authed) {
     resetUserScopedStateAndDom();
   }
-  const [userRes, cfgRes, pfTksRes] = await Promise.all([
+  const reqs = [
     fetch('/api/user-state'),
     fetch('/api/config'),
-    fetch('/api/portfolio/tickers').catch(() => null)
-  ]);
+  ];
+  if (!skipPortfolioTickers && authed) {
+    reqs.push(fetch('/api/portfolio/tickers').catch(() => null));
+  }
+  const [userRes, cfgRes, pfTksRes] = await Promise.all(reqs);
   if (userRes.ok) {
     const us = await userRes.json().catch(() => null);
     if (us && typeof us === 'object') state.userState = us;
@@ -1489,11 +1509,13 @@ async function refreshUserScopedData() {
     const cf = await cfgRes.json().catch(() => null);
     if (cf && typeof cf === 'object') state.config = cf;
   }
-  state.realPortfolioTickers = new Set();
-  if (pfTksRes && pfTksRes.ok) {
-    const pfData = await pfTksRes.json().catch(() => null);
-    if (pfData && Array.isArray(pfData.tickers)) {
-      state.realPortfolioTickers = new Set(pfData.tickers.map(t => String(t || '').trim().toUpperCase()).filter(Boolean));
+  if (!skipPortfolioTickers) {
+    state.realPortfolioTickers = new Set();
+    if (pfTksRes && pfTksRes.ok) {
+      const pfData = await pfTksRes.json().catch(() => null);
+      if (pfData && Array.isArray(pfData.tickers)) {
+        state.realPortfolioTickers = new Set(pfData.tickers.map(t => String(t || '').trim().toUpperCase()).filter(Boolean));
+      }
     }
   }
 }
@@ -1503,13 +1525,20 @@ async function initApp() {
     if (window.ValuationAuth && window.ValuationAuth.ready) {
       await window.ValuationAuth.ready;
     }
-    const [stocksRes] = await Promise.all([
-      fetch('/api/stocks'),
-      refreshUserScopedData()
-    ]);
-    if (!stocksRes.ok) throw new Error(`HTTP ${stocksRes.status}`);
-    const market = await stocksRes.json();
-    hydrateMarketPayload(market);
+    const authed = Boolean(window.ValuationAuth && window.ValuationAuth.isAuthenticated());
+    const pv = document.getElementById('portfolioView');
+    const inPortfolio = Boolean(pv && !pv.classList.contains('hidden'));
+    if (authed && inPortfolio) {
+      // Prioritize Minha Carteira: skip redundant /api/portfolio/tickers (dashboard sets it)
+      // and slightly defer the 234 KB /api/stocks payload so dashboard paints first.
+      await refreshUserScopedData(true);
+      setTimeout(() => { ensureStocksLoaded(); }, 180);
+    } else {
+      await Promise.all([
+        ensureStocksLoaded(),
+        refreshUserScopedData(false)
+      ]);
+    }
   } catch (err) {
     showToast('Erro ao carregar dados iniciais: ' + err.message);
   }
@@ -2063,6 +2092,9 @@ function switchMainView(viewName) {
     const authed = !window.ValuationAuth || window.ValuationAuth.isAuthenticated();
     node.classList.toggle('hidden', viewName !== 'portfolio' || !authed);
   });
+  if ((viewName === 'ranking' || viewName === 'detail') && state.stocks.length === 0) {
+    ensureStocksLoaded();
+  }
 }
 
 window.ValuationApp = {

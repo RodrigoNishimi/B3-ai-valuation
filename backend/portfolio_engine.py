@@ -8,6 +8,7 @@ import io
 import json as _json
 import logging
 import math
+import os
 import re
 import time
 import uuid
@@ -177,12 +178,13 @@ async def get_fii_classification_map(
     to_fetch: list[str] = []
     for tk in clean_tks:
         ent = cache.get(tk)
+        eff_ttl = 6.0 * 3600.0 if (isinstance(ent, dict) and ent.get("negative")) else ttl_sec
         if (
             force_refresh
             or not isinstance(ent, dict)
             or not ent.get("fiiType")
             or not ent.get("fiiSegment")
-            or (now - float(ent.get("fetchedAt") or 0.0)) >= ttl_sec
+            or (now - float(ent.get("fetchedAt") or 0.0)) >= eff_ttl
         ):
             to_fetch.append(tk)
 
@@ -240,6 +242,10 @@ async def get_fii_classification_map(
         for tk, info in fetched:
             if info:
                 cache[tk] = info
+                dirty = True
+            else:
+                fb = _fallback_fii_classification(tk)
+                cache[tk] = {**fb, "fetchedAt": now, "negative": True}
                 dirty = True
         if dirty:
             write_tiered_cache(root_dir, cache_path, "fii_meta_cache", cache)
@@ -675,8 +681,7 @@ async def get_crypto_quotes_brl(
     force_refresh: bool = False,
 ) -> dict[str, dict[str, Any]]:
     cache_path = Path(root_dir) / "data" / "crypto_quotes_cache.json"
-    raw_cache = read_json_file(cache_path)
-    cache: dict[str, Any] = raw_cache if isinstance(raw_cache, dict) else {}
+    cache = load_tiered_dict_cache(root_dir, cache_path, "crypto_quotes_cache", max_age_hours=24.0)
     now = time.time()
     ttl_sec = 300.0  # 5 min
 
@@ -698,39 +703,41 @@ async def get_crypto_quotes_brl(
         return out
 
     fetched: dict[str, dict[str, Any]] = {}
+    is_vercel = os.getenv("VERCEL") == "1"
     async with create_async_client(timeout=8.0) as client:
-        # 1) Primary: Binance batch BRL pairs (single fast zero-key request)
-        binance_pairs = [f"{s}BRL" for s in missing]
-        if binance_pairs:
-            try:
-                url = "https://api.binance.com/api/v3/ticker/price?symbols=" + _url_quote(
-                    _json.dumps(binance_pairs, separators=(",", ":"))
-                )
-                resp = await client.get(url, timeout=8.0)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    if isinstance(data, list):
-                        for row in data:
-                            pair = str(row.get("symbol") or "").upper()
-                            if not pair.endswith("BRL"):
-                                continue
-                            tk = pair[:-3]
-                            price = parse_pt_number(row.get("price"))
-                            if price is None or price <= 0:
-                                continue
-                            meta = CRYPTO_SYMBOLS.get(tk) or {}
-                            fetched[tk] = {
-                                "ticker": tk,
-                                "name": str(meta.get("name") or tk),
-                                "price": _round_asset_price(price),
-                                "sector": "Criptomoedas",
-                                "dy": None,
-                                "pvp": None,
-                                "logo": "",
-                                "source": "binance_brl",
-                            }
-            except Exception:
-                pass
+        # 1) Primary: Binance batch BRL pairs (skip on Vercel US edge where Binance returns HTTP 451)
+        if not is_vercel:
+            binance_pairs = [f"{s}BRL" for s in missing]
+            if binance_pairs:
+                try:
+                    url = "https://api.binance.com/api/v3/ticker/price?symbols=" + _url_quote(
+                        _json.dumps(binance_pairs, separators=(",", ":"))
+                    )
+                    resp = await client.get(url, timeout=8.0)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        if isinstance(data, list):
+                            for row in data:
+                                pair = str(row.get("symbol") or "").upper()
+                                if not pair.endswith("BRL"):
+                                    continue
+                                tk = pair[:-3]
+                                price = parse_pt_number(row.get("price"))
+                                if price is None or price <= 0:
+                                    continue
+                                meta = CRYPTO_SYMBOLS.get(tk) or {}
+                                fetched[tk] = {
+                                    "ticker": tk,
+                                    "name": str(meta.get("name") or tk),
+                                    "price": _round_asset_price(price),
+                                    "sector": "Criptomoedas",
+                                    "dy": None,
+                                    "pvp": None,
+                                    "logo": "",
+                                    "source": "binance_brl",
+                                }
+                except Exception:
+                    pass
 
         # 2) Fallback per missing symbol: Mercado Bitcoin -> AwesomeAPI
         still_missing = [s for s in missing if s not in fetched]
@@ -789,7 +796,7 @@ async def get_crypto_quotes_brl(
     if fetched:
         merged_items = dict(cached_items)
         merged_items.update(fetched)
-        write_json_file(cache_path, {"fetchedAt": now, "items": merged_items})
+        write_tiered_cache(root_dir, cache_path, "crypto_quotes_cache", {"fetchedAt": now, "items": merged_items})
         out.update(fetched)
 
     # Return stale cached entries if network failed completely for any symbol
@@ -987,11 +994,17 @@ async def fetch_live_quotes_for_tickers(
     crypto_tickers: set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     stocks_cache = _load_shared_stocks_cache(root_dir, max_age_hours=1.0, allow_stale_fallback=False)
+    stale_stocks_cache = stocks_cache if stocks_cache else _load_shared_stocks_cache(root_dir, max_age_hours=168.0, allow_stale_fallback=True)
     stocks_by_tk = {s["ticker"]: s for s in (stocks_cache.get("stocks") or [])}
+    stale_stocks_by_tk = {s["ticker"]: s for s in (stale_stocks_cache.get("stocks") or [])}
     fii_cat, brapi_cat = await asyncio.gather(
         get_fii_catalog(root_dir, force_refresh=force_refresh),
         get_brapi_multi_catalog(root_dir, force_refresh=force_refresh),
     )
+
+    yahoo_cache_path = Path(root_dir) / "data" / "yahoo_quotes_cache.json"
+    yahoo_cache = load_tiered_dict_cache(root_dir, yahoo_cache_path, "yahoo_quotes_cache", max_age_hours=24.0)
+    now_ts = time.time()
 
     crypto_set = {c.strip().upper() for c in (crypto_tickers or set()) if c and c.strip()}
     quotes: dict[str, dict[str, Any]] = {}
@@ -1005,6 +1018,7 @@ async def fetch_live_quotes_for_tickers(
             continue
 
         st = stocks_by_tk.get(raw_tk)
+        st_stale = stale_stocks_by_tk.get(raw_tk)
         fii = fii_cat.get(raw_tk)
         br = brapi_cat.get(raw_tk)
 
@@ -1047,40 +1061,88 @@ async def fetch_live_quotes_for_tickers(
             }
             if force_refresh and is_safe_url_ticker(raw_tk):
                 need_yahoo.append(raw_tk)
-        elif is_safe_url_ticker(raw_tk):
-            need_yahoo.append(raw_tk)
+        else:
+            if st_stale:
+                quotes[raw_tk] = {
+                    "ticker": raw_tk,
+                    "name": st_stale.get("companyName") or raw_tk,
+                    "price": float(st_stale.get("price") or 0.0),
+                    "sector": st_stale.get("segmentoLabel") or "Outros",
+                    "dy": st_stale.get("dy"),
+                    "pvp": st_stale.get("pvp"),
+                    "logo": st_stale.get("logo") or "",
+                    "source": "stocks_cache_stale",
+                }
+            if is_safe_url_ticker(raw_tk):
+                need_yahoo.append(raw_tk)
 
     if need_crypto:
         crypto_res = await get_crypto_quotes_brl(root_dir, symbols=need_crypto, force_refresh=force_refresh)
         quotes.update(crypto_res)
 
     if need_yahoo:
-        y_sem = asyncio.Semaphore(6)
+        to_fetch_y: list[str] = []
+        for tk in need_yahoo:
+            y_ent = yahoo_cache.get(tk) if not force_refresh else None
+            if isinstance(y_ent, dict):
+                eff_ttl = 1800.0 if y_ent.get("negative") else 3600.0
+                if (now_ts - float(y_ent.get("fetchedAt") or 0.0)) < eff_ttl:
+                    if not y_ent.get("negative") and float(y_ent.get("price") or 0.0) > 0:
+                        if tk in quotes:
+                            quotes[tk]["price"] = float(y_ent["price"])
+                            quotes[tk]["source"] = "yahoo_live_cache"
+                        else:
+                            quotes[tk] = {
+                                "ticker": tk,
+                                "name": str(y_ent.get("name") or tk),
+                                "price": float(y_ent["price"]),
+                                "sector": "",
+                                "dy": None,
+                                "pvp": None,
+                                "logo": "",
+                                "source": "yahoo_live_cache",
+                            }
+                    continue
+            to_fetch_y.append(tk)
 
-        async def _fetch_y_limited(client: httpx.AsyncClient, tk: str) -> dict[str, Any] | None:
-            async with y_sem:
-                return await _fetch_yahoo_quote_quick(client, tk)
+        if to_fetch_y:
+            y_sem = asyncio.Semaphore(6)
 
-        async with create_async_client(timeout=8.0) as client:
-            res_list = await asyncio.gather(*[_fetch_y_limited(client, tk) for tk in need_yahoo])
-        for y in res_list:
-            if not y:
-                continue
-            tk = y["ticker"]
-            if tk in quotes:
-                quotes[tk]["price"] = y["price"]
-                quotes[tk]["source"] = "yahoo_live"
-            else:
-                quotes[tk] = {
-                    "ticker": tk,
-                    "name": y["name"],
-                    "price": y["price"],
-                    "sector": "",
-                    "dy": None,
-                    "pvp": None,
-                    "logo": "",
-                    "source": "yahoo_live",
-                }
+            async def _fetch_y_limited(client: httpx.AsyncClient, tk: str) -> tuple[str, dict[str, Any] | None]:
+                async with y_sem:
+                    return tk, await _fetch_yahoo_quote_quick(client, tk)
+
+            async with create_async_client(timeout=8.0) as client:
+                res_list = await asyncio.gather(*[_fetch_y_limited(client, tk) for tk in to_fetch_y])
+            y_dirty = False
+            for tk, y in res_list:
+                if y:
+                    yahoo_cache[tk] = {
+                        "fetchedAt": now_ts,
+                        "price": y["price"],
+                        "name": y["name"],
+                        "negative": False,
+                    }
+                    y_dirty = True
+                    if tk in quotes:
+                        quotes[tk]["price"] = y["price"]
+                        quotes[tk]["source"] = "yahoo_live"
+                    else:
+                        quotes[tk] = {
+                            "ticker": tk,
+                            "name": y["name"],
+                            "price": y["price"],
+                            "sector": "",
+                            "dy": None,
+                            "pvp": None,
+                            "logo": "",
+                            "source": "yahoo_live",
+                        }
+                else:
+                    yahoo_cache[tk] = {"fetchedAt": now_ts, "price": None, "name": tk, "negative": True}
+                    y_dirty = True
+            if y_dirty:
+                write_tiered_cache(root_dir, yahoo_cache_path, "yahoo_quotes_cache", yahoo_cache)
 
     return quotes
 
@@ -1358,17 +1420,19 @@ async def get_portfolio_price_history(
     for tk in clean_tks:
         is_crypto = tk in CRYPTO_SYMBOLS or tk in crypto_set
         entry = cache.get(tk)
+        eff_ttl = 6.0 * 3600.0 if (isinstance(entry, dict) and entry.get("negative")) else ttl_sec
         if (
             force_refresh
             or not isinstance(entry, dict)
-            or (now - float(entry.get("fetchedAt") or 0.0)) >= ttl_sec
+            or (now - float(entry.get("fetchedAt") or 0.0)) >= eff_ttl
             or not isinstance(entry.get("series"), dict)
-            or (not is_crypto and use_10y and entry.get("range") != "10y")
+            or (not is_crypto and use_10y and not entry.get("negative") and entry.get("range") != "10y")
         ):
             to_fetch.append(tk)
 
     if to_fetch:
         hist_sem = asyncio.Semaphore(6)
+        is_vercel = os.getenv("VERCEL") == "1"
 
         async def _fetch_one(client: httpx.AsyncClient, tk: str) -> tuple[str, dict[str, float]]:
             async with hist_sem:
@@ -1376,25 +1440,26 @@ async def get_portfolio_price_history(
                     if not is_safe_url_ticker(tk):
                         return tk, {}
                     safe_tk = _url_quote(tk, safe="")
-                    # 1) Primary: Binance daily klines in BRL
-                    try:
-                        url = "https://api.binance.com/api/v3/klines"
-                        resp = await client.get(url, params={"symbol": f"{tk}BRL", "interval": "1d", "limit": 1000}, timeout=10.0)
-                        if resp.status_code == 200:
-                            rows = resp.json()
-                            if isinstance(rows, list) and rows:
-                                series: dict[str, float] = {}
-                                for row in rows:
-                                    if not isinstance(row, list) or len(row) < 5:
-                                        continue
-                                    fv = parse_pt_number(row[4])
-                                    if fv is not None and fv > 0:
-                                        dt_s = datetime.fromtimestamp(int(row[0]) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
-                                        series[dt_s] = round(fv, 4)
-                                if series:
-                                    return tk, series
-                    except Exception as exc:
-                        logger.warning("Binance klines failed for %s: %s", tk, exc)
+                    # 1) Primary: Binance daily klines in BRL (skip on Vercel US edge where Binance returns HTTP 451)
+                    if not is_vercel:
+                        try:
+                            url = "https://api.binance.com/api/v3/klines"
+                            resp = await client.get(url, params={"symbol": f"{tk}BRL", "interval": "1d", "limit": 1000}, timeout=10.0)
+                            if resp.status_code == 200:
+                                rows = resp.json()
+                                if isinstance(rows, list) and rows:
+                                    series: dict[str, float] = {}
+                                    for row in rows:
+                                        if not isinstance(row, list) or len(row) < 5:
+                                            continue
+                                        fv = parse_pt_number(row[4])
+                                        if fv is not None and fv > 0:
+                                            dt_s = datetime.fromtimestamp(int(row[0]) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+                                            series[dt_s] = round(fv, 4)
+                                    if series:
+                                        return tk, series
+                        except Exception as exc:
+                            logger.warning("Binance klines failed for %s: %s", tk, exc)
                     # 2) Fallback: Yahoo {tk}-USD * BRL=X
                     try:
                         usd_s, fx_s = await asyncio.gather(
@@ -1429,6 +1494,11 @@ async def get_portfolio_price_history(
         for tk, series in fetched:
             if series:
                 cache[tk] = {"fetchedAt": now, "range": rng, "series": series}
+                dirty = True
+            else:
+                prev = cache.get(tk)
+                prev_series = prev.get("series") if (isinstance(prev, dict) and isinstance(prev.get("series"), dict)) else {}
+                cache[tk] = {"fetchedAt": now, "range": rng, "series": prev_series, "negative": True}
                 dirty = True
         if dirty:
             write_tiered_cache(root_dir, cache_path, "portfolio_history_cache", cache)
@@ -1527,19 +1597,25 @@ async def get_benchmarks_history(
         and bool(cached_items[m["key"]]["monthlyReturns"])
         for m in BENCHMARK_META
     )
+    has_core = all(
+        isinstance(cached_items.get(k), dict)
+        and isinstance(cached_items[k].get("monthlyReturns"), dict)
+        and bool(cached_items[k]["monthlyReturns"])
+        for k in ("cdi", "ibov")
+    )
+    cache_age = now - float(cache.get("fetchedAt") or 0.0)
     if (
         not force_refresh
-        and has_all
-        and (now - float(cache.get("fetchedAt") or 0.0)) < ttl_sec
         and str(cache.get("startYm") or "9999-99") <= needed_start_ym
+        and ((has_all and cache_age < ttl_sec) or (has_core and cache_age < 3600.0))
     ):
         return {
             m["key"]: {
                 "key": m["key"],
                 "label": m["label"],
                 "color": m["color"],
-                "source": str(cached_items[m["key"]].get("source") or m["source"]),
-                "monthlyReturns": dict(cached_items[m["key"]]["monthlyReturns"]),
+                "source": str((cached_items.get(m["key"]) or {}).get("source") or m["source"]),
+                "monthlyReturns": dict((cached_items.get(m["key"]) or {}).get("monthlyReturns") or {}),
             }
             for m in BENCHMARK_META
         }
@@ -2241,6 +2317,37 @@ def _normalize_div_type(raw_type: str, asset_class: str) -> str:
     return "dividendo"
 
 
+def read_cached_upcoming_dividends(
+    root_dir: str | Path,
+    tickers_by_class: dict[str, str],
+) -> tuple[dict[str, list[dict[str, Any]]], bool]:
+    """Read upcoming dividends strictly from cache (0 network calls) and report if any active ticker is stale."""
+    eligible = {
+        str(tk).strip().upper(): str(ac).strip().lower()
+        for tk, ac in tickers_by_class.items()
+        if is_safe_url_ticker(tk) and str(ac).strip().lower() in ("acao", "fii", "bdr", "etf")
+    }
+    if not eligible:
+        return {}, False
+    cache_path = Path(root_dir) / "data" / "upcoming_dividends_cache.json"
+    cache: dict[str, Any] = load_tiered_dict_cache(root_dir, cache_path, "upcoming_dividends_cache", max_age_hours=24.0)
+    now = time.time()
+    ttl_sec = 6.0 * 3600.0
+    out: dict[str, list[dict[str, Any]]] = {}
+    is_stale = False
+    for tk in eligible:
+        ent = cache.get(tk)
+        if isinstance(ent, dict) and isinstance(ent.get("events"), list):
+            out[tk] = ent["events"]
+            eff_ttl = 3600.0 if ent.get("negative") else ttl_sec
+            if (now - float(ent.get("fetchedAt") or 0.0)) >= eff_ttl:
+                is_stale = True
+        else:
+            out[tk] = []
+            is_stale = True
+    return out, is_stale
+
+
 async def get_upcoming_dividends_catalog(
     root_dir: str | Path,
     tickers_by_class: dict[str, str],
@@ -2269,11 +2376,12 @@ async def get_upcoming_dividends_catalog(
     to_fetch: list[tuple[str, str]] = []
     for tk, ac in sorted(eligible.items()):
         ent = cache.get(tk)
+        eff_ttl = 3600.0 if (isinstance(ent, dict) and ent.get("negative")) else ttl_sec
         if (
             force_refresh
             or not isinstance(ent, dict)
             or not isinstance(ent.get("events"), list)
-            or (now - float(ent.get("fetchedAt") or 0.0)) >= ttl_sec
+            or (now - float(ent.get("fetchedAt") or 0.0)) >= eff_ttl
         ):
             to_fetch.append((tk, ac))
 
@@ -2332,6 +2440,9 @@ async def get_upcoming_dividends_catalog(
                                         }
                                     )
                                 return tk, evs
+                            # HTTP 200 without dividends table (e.g., ETF/BDR with no earnings): valid empty result
+                            if not si_slug_map.get(ac):
+                                return tk, []
                     except Exception:
                         pass
 
@@ -2380,6 +2491,11 @@ async def get_upcoming_dividends_catalog(
         for tk, evs in fetched:
             if evs is not None:
                 cache[tk] = {"fetchedAt": now, "events": evs}
+                dirty = True
+            else:
+                prev = cache.get(tk)
+                prev_evs = prev.get("events") if (isinstance(prev, dict) and isinstance(prev.get("events"), list)) else []
+                cache[tk] = {"fetchedAt": now, "events": prev_evs, "negative": True}
                 dirty = True
         if dirty:
             write_tiered_cache(root_dir, cache_path, "upcoming_dividends_cache", cache)
@@ -3490,10 +3606,14 @@ async def compute_portfolio_dashboard(
     vault_status: dict[str, Any],
     refresh_quotes: bool = False,
     saved_projections: dict[str, dict[str, Any]] | None = None,
+    include_live_upcoming: bool = False,
 ) -> dict[str, Any]:
     txs = list(vault_data.get("transactions") or [])
     divs = list(vault_data.get("dividends") or [])
     targets = vault_data.get("targets") or {"byClass": {}}
+
+    active_info = get_active_portfolio_tickers(txs)
+    active_tickers = set(active_info.get("tickers") or [])
 
     var_tickers = list(
         {
@@ -3502,6 +3622,7 @@ async def compute_portfolio_dashboard(
             if str(tx.get("assetClass") or "").lower() != "renda_fixa" and tx.get("ticker")
         }
     )
+    active_var_tickers = [tk for tk in var_tickers if tk in active_tickers] if active_tickers else var_tickers
     crypto_tickers = {
         str(tx.get("ticker") or "").strip().upper()
         for tx in txs
@@ -3514,6 +3635,7 @@ async def compute_portfolio_dashboard(
             if str(tx.get("assetClass") or "").lower() == "fii" and tx.get("ticker")
         }
     )
+    active_fii_tickers = [tk for tk in fii_tickers if tk in active_tickers] if active_tickers else fii_tickers
 
     tesouro_bond_aliases: dict[str, set[str]] = {}
     earliest_tesouro_dt: date | None = None
@@ -3548,17 +3670,43 @@ async def compute_portfolio_dashboard(
         for tx in txs
         if str(tx.get("assetClass") or "").lower() in ("acao", "fii", "bdr", "etf") and tx.get("ticker")
     }
+    active_div_tickers_by_class = (
+        {tk: ac for tk, ac in div_tickers_by_class.items() if tk in active_tickers}
+        if active_tickers
+        else div_tickers_by_class
+    )
 
-    macro_rates, quotes_map, tesouro_catalog, tesouro_history, price_history, fii_meta, upcoming_cat, benchmarks_history = await asyncio.gather(
+    upcoming_stale = False
+    if include_live_upcoming or refresh_quotes:
+        upcoming_coro = (
+            get_upcoming_dividends_catalog(root_dir, active_div_tickers_by_class, force_refresh=refresh_quotes)
+            if active_div_tickers_by_class
+            else asyncio.sleep(0, result={})
+        )
+        upcoming_res_is_tuple = False
+    else:
+        upcoming_coro = asyncio.sleep(
+            0,
+            result=read_cached_upcoming_dividends(root_dir, active_div_tickers_by_class)
+            if active_div_tickers_by_class
+            else ({}, False),
+        )
+        upcoming_res_is_tuple = True
+
+    macro_rates, quotes_map, tesouro_catalog, tesouro_history, price_history, fii_meta, upcoming_raw, benchmarks_history = await asyncio.gather(
         get_bcb_macro_rates(root_dir),
-        fetch_live_quotes_for_tickers(root_dir, var_tickers, force_refresh=refresh_quotes, crypto_tickers=crypto_tickers) if var_tickers else asyncio.sleep(0, result={}),
+        fetch_live_quotes_for_tickers(root_dir, active_var_tickers, force_refresh=refresh_quotes, crypto_tickers=crypto_tickers) if active_var_tickers else asyncio.sleep(0, result={}),
         get_tesouro_direto_catalog(root_dir, force_refresh=refresh_quotes) if has_tesouro else asyncio.sleep(0, result={}),
         get_tesouro_direto_history(root_dir, tesouro_bond_aliases, earliest_date=earliest_tesouro_dt, force_refresh=refresh_quotes) if has_tesouro else asyncio.sleep(0, result={}),
         get_portfolio_price_history(root_dir, var_tickers, earliest_date=earliest_dt, force_refresh=refresh_quotes, crypto_tickers=crypto_tickers) if var_tickers else asyncio.sleep(0, result={}),
-        get_fii_classification_map(root_dir, fii_tickers, force_refresh=refresh_quotes) if fii_tickers else asyncio.sleep(0, result={}),
-        get_upcoming_dividends_catalog(root_dir, div_tickers_by_class, force_refresh=refresh_quotes) if div_tickers_by_class else asyncio.sleep(0, result={}),
+        get_fii_classification_map(root_dir, active_fii_tickers, force_refresh=refresh_quotes) if active_fii_tickers else asyncio.sleep(0, result={}),
+        upcoming_coro,
         get_benchmarks_history(root_dir, earliest_date=earliest_dt, force_refresh=refresh_quotes),
     )
+    if upcoming_res_is_tuple and isinstance(upcoming_raw, tuple):
+        upcoming_cat, upcoming_stale = upcoming_raw
+    else:
+        upcoming_cat = upcoming_raw if isinstance(upcoming_raw, dict) else {}
 
     if tesouro_history:
         price_history = dict(price_history)
@@ -3790,6 +3938,7 @@ async def compute_portfolio_dashboard(
         "monthlyDividends12m": monthly_divs_all[-12:],
         "upcomingDividends": upcoming_divs["items"],
         "upcomingDividendsSummary": upcoming_divs["summary"],
+        "upcomingDividendsStale": bool(upcoming_stale),
         "evolutionByGroup": evo_by_group,
         "evolution12m": evo_by_group["all"][-12:],
         "insights": _generate_portfolio_insights(holdings, alloc_sector, kpis),

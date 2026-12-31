@@ -30,8 +30,68 @@
     rentBenchmarks: new Set(['cdi', 'ipca']),
     rentExpandedKpis: new Set(),
     rentChartCtx: null,
-    chartPayloads: { evo: [], div: [] }
+    chartPayloads: { evo: [], div: [] },
+    upcomingBgRefreshed: false
   };
+
+  const PF_CACHE_KEY = 'b3_pf_dash_cache_v1';
+  const PF_CACHE_TTL_MS = 10 * 60 * 1000; // 10 min
+
+  function getCurrentUid() {
+    if (!window.ValuationAuth || typeof window.ValuationAuth.getState !== 'function') return '';
+    const st = window.ValuationAuth.getState();
+    return st && st.authenticated && st.user && st.user.id ? String(st.user.id) : '';
+  }
+
+  function readCachedDash(uid) {
+    if (!uid) return null;
+    try {
+      const raw = window.sessionStorage.getItem(PF_CACHE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || parsed.uid !== uid || !parsed.dash) return null;
+      if ((Date.now() - Number(parsed.ts || 0)) > PF_CACHE_TTL_MS) return null;
+      return parsed.dash;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeCachedDash(uid, dash) {
+    if (!uid || !dash) return;
+    try {
+      window.sessionStorage.setItem(PF_CACHE_KEY, JSON.stringify({ uid, ts: Date.now(), dash }));
+    } catch {}
+  }
+
+  function clearCachedDash() {
+    try {
+      window.sessionStorage.removeItem(PF_CACHE_KEY);
+    } catch {}
+  }
+
+  function setSkeletonVisible(visible) {
+    const sk = el('pfLoadingSkeleton');
+    if (sk) sk.classList.toggle('hidden', !visible);
+  }
+
+  async function refreshUpcomingInBackground(seqSnapshot, uid) {
+    if (pfState.upcomingBgRefreshed) return;
+    pfState.upcomingBgRefreshed = true;
+    try {
+      const resp = await fetch('/api/portfolio/dividends/upcoming');
+      if (!resp.ok || seqSnapshot !== pfState.dashSeq) return;
+      if (getCurrentUid() !== uid) return;
+      const r = await resp.json().catch(() => null);
+      if (r && r.ok && pfState.dashboard) {
+        pfState.dashboard.upcomingDividends = r.upcomingDividends || [];
+        pfState.dashboard.upcomingDividendsSummary = r.upcomingDividendsSummary || {};
+        pfState.dashboard.upcomingDividendsStale = false;
+        renderUpcomingDivTable();
+        writeCachedDash(uid, pfState.dashboard);
+      }
+    } catch {}
+  }
 
   function fmtBrDate(iso) {
     const s = String(iso || '').trim().slice(0, 10);
@@ -1344,19 +1404,35 @@
 
   async function loadPortfolioDashboard(refreshQuotes = false) {
     if (window.ValuationAuth && !window.ValuationAuth.isAuthenticated()) {
+      setSkeletonVisible(false);
       return;
     }
+    const uid = getCurrentUid();
     const seq = ++pfState.dashSeq;
+    let paintedFromCache = false;
+    if (!refreshQuotes && !pfState.dashboard) {
+      const cached = readCachedDash(uid);
+      if (cached) {
+        setSkeletonVisible(false);
+        renderDashboard(cached);
+        paintedFromCache = true;
+      } else {
+        setSkeletonVisible(true);
+      }
+    }
     try {
       const resp = await fetch(`/api/portfolio/dashboard${refreshQuotes ? '?refresh_quotes=1' : ''}`);
       if (seq !== pfState.dashSeq) return;
       if (resp.status === 401) {
+        clearCachedDash();
+        setSkeletonVisible(false);
         if (window.ValuationAuth && typeof window.ValuationAuth.refreshSession === 'function') {
           await window.ValuationAuth.refreshSession();
         }
         return;
       }
       if (resp.status === 423) {
+        setSkeletonVisible(false);
         toast('Não foi possível acessar sua carteira no momento.');
         return;
       }
@@ -1364,19 +1440,30 @@
       const dash = await resp.json();
       if (seq !== pfState.dashSeq) return;
       if (window.ValuationAuth && !window.ValuationAuth.isAuthenticated()) return;
+      setSkeletonVisible(false);
       renderDashboard(dash);
+      writeCachedDash(uid, dash);
+      if (dash && dash.upcomingDividendsStale && !refreshQuotes) {
+        refreshUpcomingInBackground(seq, uid);
+      }
     } catch (err) {
       if (seq !== pfState.dashSeq) return;
-      toast('Erro ao carregar carteira: ' + err.message);
+      setSkeletonVisible(false);
+      if (!paintedFromCache) {
+        toast('Erro ao carregar carteira: ' + err.message);
+      }
     }
   }
 
   function resetPortfolioUi() {
+    clearCachedDash();
+    setSkeletonVisible(false);
     pfState.dashboard = null;
     pfState.privacy = false;
     pfState.lastWebPrompt = '';
     pfState.rentChartCtx = null;
     pfState.chartPayloads = { evo: [], div: [] };
+    pfState.upcomingBgRefreshed = false;
     pfState.expandedGroups.clear();
     pfState.pendingB3File = null;
     document.body.classList.remove('privacy-on');
@@ -1862,6 +1949,7 @@
       });
       if (resp.ok) {
         el('txModal').classList.add('hidden');
+        clearCachedDash();
         toast(editId ? 'Lançamento atualizado!' : 'Lançamento salvo na sua carteira!');
         loadPortfolioDashboard(false);
       } else {
@@ -1887,7 +1975,7 @@
             method: 'DELETE',
             headers: { 'X-Requested-With': 'ValuationIA' }
           });
-          if (resp.ok) { toast('Lançamento removido.'); loadPortfolioDashboard(false); }
+          if (resp.ok) { clearCachedDash(); toast('Lançamento removido.'); loadPortfolioDashboard(false); }
           else toast('Erro ao remover lançamento.');
         } catch (err) {
           toast('Erro ao remover lançamento: ' + err.message);
@@ -1918,6 +2006,7 @@
       });
       if (resp.ok) {
         el('divModal').classList.add('hidden');
+        clearCachedDash();
         toast('Provento registrado!');
         loadPortfolioDashboard(false);
       } else {
@@ -1933,7 +2022,7 @@
             method: 'DELETE',
             headers: { 'X-Requested-With': 'ValuationIA' }
           });
-          if (resp.ok) { toast('Provento excluído.'); loadPortfolioDashboard(false); }
+          if (resp.ok) { clearCachedDash(); toast('Provento excluído.'); loadPortfolioDashboard(false); }
           else toast('Erro ao excluir provento.');
         } catch (err) {
           toast('Erro ao excluir provento: ' + err.message);
@@ -1990,6 +2079,7 @@
           return;
         }
         const extra = Number(r.removedLegacy) > 0 ? ` • ${Number(r.removedLegacy)} duplicados antigos removidos` : '';
+        clearCachedDash();
         toast(`Proventos: +${Number(r.addedCount) || 0} adicionados (${Number(r.skippedDuplicates) || 0} já existentes ignorados${extra}).`);
         loadPortfolioDashboard(false);
       } catch (err) {
@@ -2124,6 +2214,7 @@
       `;
       el('pfBtnConfirmB3').disabled = !preview || (res.txCount + res.divCount === 0);
       if (!preview) {
+        clearCachedDash();
         toast(`Importados ${res.txCount} lançamentos e ${res.divCount} proventos!`);
         loadPortfolioDashboard(false);
       }
@@ -2176,7 +2267,7 @@
   }
 
   window.ValuationPortfolio = {
-    refreshQuotes: () => loadPortfolioDashboard(true),
+    refreshQuotes: () => { clearCachedDash(); return loadPortfolioDashboard(true); },
     onAuthChanged
   };
 

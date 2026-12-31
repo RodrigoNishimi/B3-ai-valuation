@@ -886,6 +886,65 @@ def set_user_vault_password(root_dir: str | Path, user_id: str, current_password
     return get_user_vault_status(root_dir, user_id)
 
 
+def read_user_dashboard_bundle(root_dir: str | Path, user_id: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Load UserPortfolio + vault status + saved projections in ONE DB session."""
+    with get_session(root_dir) as session:
+        pf_row = session.get(UserPortfolio, user_id)
+        st_row = session.get(UserState, user_id)
+
+    mode = str(pf_row.vault_mode or "server") if pf_row else "server"
+    locked = mode == "password" and _get_unlocked_key(root_dir, user_id) is None
+    vault_status = {
+        "encrypted": True,
+        "algorithm": "AES-128-CBC + HMAC-SHA256 (Fernet)",
+        "keyProtection": "Senha Mestra Secundária (PBKDF2)" if mode == "password" else "Chave Criptográfica por Usuário (HKDF + AES/Fernet)",
+        "mode": mode,
+        "locked": locked,
+        "hasVaultFile": pf_row is not None,
+        "storageBackend": get_storage_backend_label(root_dir),
+    }
+
+    if pf_row is None:
+        vault_data = default_vault_data()
+    elif mode == "password":
+        key = _get_unlocked_key(root_dir, user_id)
+        if key is None:
+            raise VaultLockedError("Cofre bloqueado. Digite sua senha mestra secundária.")
+        try:
+            raw = Fernet(key).decrypt(str(pf_row.encrypted_payload).encode("utf-8"))
+            vault_data = _normalize_vault_data(json.loads(raw.decode("utf-8")))
+        except InvalidToken as exc:
+            raise VaultLockedError("Chave do cofre inválida. Desbloqueie novamente.") from exc
+    else:
+        salt_b64 = str(pf_row.vault_salt or "")
+        stored_payload = str(pf_row.encrypted_payload)
+        salt = base64.b64decode(salt_b64) if salt_b64 else b""
+        if stored_payload.startswith("v2:"):
+            key = _derive_server_user_key_v2(root_dir, user_id, salt, purpose="vault")
+            token = stored_payload[3:].encode("utf-8")
+        else:
+            key = _derive_server_user_key_v1(root_dir, user_id, salt, purpose="vault")
+            token = stored_payload.encode("utf-8")
+        try:
+            raw = Fernet(key).decrypt(token)
+            vault_data = _normalize_vault_data(json.loads(raw.decode("utf-8")))
+        except InvalidToken as exc:
+            raise VaultDecryptionError(
+                "Não foi possível descriptografar sua carteira na nuvem. Verifique a configuração de segurança (APP_SECRET_KEY)."
+            ) from exc
+
+    saved_projections: dict[str, Any] = {}
+    if st_row is not None:
+        try:
+            parsed_state = json.loads(st_row.state_json)
+            if isinstance(parsed_state, dict) and isinstance(parsed_state.get("projections"), dict):
+                saved_projections = parsed_state["projections"]
+        except Exception:
+            pass
+
+    return vault_data, vault_status, saved_projections
+
+
 # ===== Per-User State (favorites, projections, presets) =====
 def read_user_state(root_dir: str | Path, user_id: str) -> dict[str, Any]:
     with get_session(root_dir) as session:

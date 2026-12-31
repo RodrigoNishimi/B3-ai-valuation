@@ -17,6 +17,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 
 from backend.ai_engine import (
@@ -48,6 +49,7 @@ from backend.auth import (
     lock_user_vault,
     login_or_register_google_user,
     read_user_config,
+    read_user_dashboard_bundle,
     read_user_portfolio,
     read_user_state,
     register_user,
@@ -73,6 +75,7 @@ from backend.database import (
     read_tiered_cache,
     record_rate_limit_hit,
     reset_rate_limit,
+    warm_tiered_caches_batch,
     write_db_market_cache,
 )
 from backend.market_data import (
@@ -392,6 +395,7 @@ class CsrfProtectionMiddleware:
 # Request -> VercelPathMiddleware -> no_store_headers -> [CORSMiddleware] -> CsrfProtectionMiddleware -> BodySizeLimitMiddleware -> Router
 app.add_middleware(BodySizeLimitMiddleware)
 app.add_middleware(CsrfProtectionMiddleware)
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 if _CONFIGURED_ALLOWED_ORIGINS:
     app.add_middleware(
         CORSMiddleware,
@@ -1198,7 +1202,7 @@ async def api_pf_dashboard(request: Request, refresh_quotes: str = "0"):
     user = _require_user(request)
     rt = _runtime_root()
     try:
-        vault = read_user_portfolio(rt, user["id"])
+        vault, vault_status, saved_projections = read_user_dashboard_bundle(rt, user["id"])
     except VaultLockedError:
         return _locked_response()
     except VaultDecryptionError:
@@ -1210,13 +1214,33 @@ async def api_pf_dashboard(request: Request, refresh_quotes: str = "0"):
         effective_refresh = _get_sync_cooldown_remaining(rt, pq_key) == 0
         if effective_refresh:
             _record_sync_timestamp(rt, pq_key)
-    saved_projections = read_user_state(rt, user["id"]).get("projections")
+    # Pre-hydrate all cold /tmp market caches from Neon in ONE single SQL query
+    if is_db_cache_enabled():
+        d_dir = rt / "data"
+        warm_tiered_caches_batch(
+            rt,
+            [
+                (d_dir / "stocks_cache.json", "stocks_cache", 1.0),
+                (d_dir / "bcb_macro_rates.json", "bcb_macro_rates", 6.0),
+                (d_dir / "fii_cache.json", "fii_cache", 1.0),
+                (d_dir / "portfolio_quotes_cache.json", "portfolio_quotes_cache", 1.0),
+                (d_dir / "tesouro_cache.json", "tesouro_cache", 1.0),
+                (d_dir / "tesouro_history_cache.json", "tesouro_history_cache", 72.0),
+                (d_dir / "portfolio_history_cache.json", "portfolio_history_cache", 72.0),
+                (d_dir / "fii_meta_cache.json", "fii_meta_cache", 720.0),
+                (d_dir / "upcoming_dividends_cache.json", "upcoming_dividends_cache", 24.0),
+                (d_dir / "benchmarks_cache.json", "benchmarks_cache", 72.0),
+                (d_dir / "crypto_quotes_cache.json", "crypto_quotes_cache", 24.0),
+                (d_dir / "yahoo_quotes_cache.json", "yahoo_quotes_cache", 24.0),
+            ],
+        )
     dash = await compute_portfolio_dashboard(
         rt,
         vault,
-        get_user_vault_status(rt, user["id"]),
+        vault_status,
         refresh_quotes=effective_refresh,
         saved_projections=saved_projections if isinstance(saved_projections, dict) else {},
+        include_live_upcoming=effective_refresh,
     )
     return dash
 
@@ -1462,10 +1486,13 @@ async def api_pf_upcoming_divs(request: Request, refresh: str = "0"):
         return _locked_response()
     txs = list(vault.get("transactions") or [])
     divs = list(vault.get("dividends") or [])
+    active_set = set(get_active_portfolio_tickers(txs).get("tickers") or [])
     div_tks = {
         str(tx.get("ticker") or "").strip().upper(): str(tx.get("assetClass") or "acao").lower()
         for tx in txs
-        if str(tx.get("assetClass") or "").lower() in ("acao", "fii", "bdr", "etf") and tx.get("ticker")
+        if str(tx.get("assetClass") or "").lower() in ("acao", "fii", "bdr", "etf")
+        and tx.get("ticker")
+        and (not active_set or str(tx.get("ticker") or "").strip().upper() in active_set)
     }
     force_ref = False
     if refresh == "1":

@@ -401,3 +401,157 @@ def test_manual_sync_cooldown_enforced_across_tmp_and_db(
     app_mod._MANUAL_SYNC_LAST_TS.clear()
 
 
+def test_batch_hydration_dashboard_bundle_and_negative_caches(
+    cloud_db: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend import auth
+    from backend.database import warm_tiered_caches_batch
+    from backend.vault import VaultDecryptionError
+
+    # 1) Batch hydration hydrates multiple cold caches in one call
+    p1 = cloud_db / "data" / "c1.json"
+    p2 = cloud_db / "data" / "c2.json"
+    write_db_market_cache(cloud_db, "c1", {"a": 1})
+    write_db_market_cache(cloud_db, "c2", {"b": 2})
+    assert not p1.exists() and not p2.exists()
+    n_hyd = warm_tiered_caches_batch(cloud_db, [(p1, "c1", 6.0), (p2, "c2", 6.0)])
+    assert n_hyd == 2
+    assert p1.exists() and p2.exists()
+    # Warm call hydrates 0 items
+    assert warm_tiered_caches_batch(cloud_db, [(p1, "c1", 6.0), (p2, "c2", 6.0)]) == 0
+
+    # 2) read_user_dashboard_bundle loads portfolio + status + projections with strict isolation
+    monkeypatch.setenv("APP_SECRET_KEY", "test-bundle-secret-key-with-entropy-123456")
+    u1, _ = auth.register_user(cloud_db, "Perf User 1", "perf1@exemplo.com", "StrongPass123")
+    u2, _ = auth.register_user(cloud_db, "Perf User 2", "perf2@exemplo.com", "StrongPass123")
+    auth.write_user_state(cloud_db, u1["id"], {"favorites": ["PETR4"], "projections": {"PETR4": {"payout": 50}}})
+    vault_u1, st_u1, proj_u1 = auth.read_user_dashboard_bundle(cloud_db, u1["id"])
+    vault_u2, _st_u2, proj_u2 = auth.read_user_dashboard_bundle(cloud_db, u2["id"])
+    assert st_u1["encrypted"] is True and st_u1["locked"] is False
+    assert proj_u1 == {"PETR4": {"payout": 50}}
+    assert proj_u2 == {}
+    assert vault_u1["transactions"] == [] and vault_u2["transactions"] == []
+
+    # Corrupted payload raises VaultDecryptionError
+    with get_session(cloud_db) as session:
+        row = session.get(database.UserPortfolio, u2["id"])
+        assert row is not None
+        row.encrypted_payload = "invalid-token"
+        session.commit()
+    with pytest.raises(VaultDecryptionError):
+        auth.read_user_dashboard_bundle(cloud_db, u2["id"])
+
+    # 3) Negative caching in upcoming dividends, price history & FII classification prevents repeated scraping
+    net_calls = 0
+
+    class _FakeResp:
+        def __init__(self, status_code: int, text: str = ""):
+            self.status_code = status_code
+            self.text = text
+
+        def json(self) -> Any:
+            return {}
+
+    class _FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any):
+            return False
+
+        async def get(self, *_args: Any, **_kwargs: Any) -> _FakeResp:
+            nonlocal net_calls
+            net_calls += 1
+            return _FakeResp(403, "Forbidden")
+
+    monkeypatch.setattr(portfolio_engine, "create_async_client", lambda **_kw: _FakeClient())
+
+    # First call hits network and stores negative cache
+    res_up_1 = asyncio.run(portfolio_engine.get_upcoming_dividends_catalog(cloud_db, {"IVVB11": "etf", "PETR4": "acao"}))
+    assert res_up_1 == {"IVVB11": [], "PETR4": []}
+    calls_after_first = net_calls
+    assert calls_after_first > 0
+    # Second call hits negative cache -> 0 network calls!
+    res_up_2 = asyncio.run(portfolio_engine.get_upcoming_dividends_catalog(cloud_db, {"IVVB11": "etf", "PETR4": "acao"}))
+    assert res_up_2 == {"IVVB11": [], "PETR4": []}
+    assert net_calls == calls_after_first
+
+    # Same for price history negative cache
+    monkeypatch.setattr(portfolio_engine, "_fetch_yahoo_chart", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    # Use async raising helper
+    hist_calls = 0
+
+    async def _fail_chart(*_a: Any, **_kw: Any) -> dict[str, float]:
+        nonlocal hist_calls
+        hist_calls += 1
+        return {}
+
+    monkeypatch.setattr(portfolio_engine, "_fetch_yahoo_chart", _fail_chart)
+    assert asyncio.run(portfolio_engine.get_portfolio_price_history(cloud_db, ["DELI3"])) == {"DELI3": {}}
+    assert hist_calls == 1
+    assert asyncio.run(portfolio_engine.get_portfolio_price_history(cloud_db, ["DELI3"])) == {"DELI3": {}}
+    assert hist_calls == 1
+
+    # Same for FII classification negative cache
+    fii_calls_before = net_calls
+    meta1 = asyncio.run(portfolio_engine.get_fii_classification_map(cloud_db, ["XXXX11"]))
+    assert "XXXX11" in meta1
+    after_fii1 = net_calls
+    assert after_fii1 > fii_calls_before
+    meta2 = asyncio.run(portfolio_engine.get_fii_classification_map(cloud_db, ["XXXX11"]))
+    assert meta2 == meta1
+    assert net_calls == after_fii1
+
+    # 4) compute_portfolio_dashboard(..., include_live_upcoming=False) does zero upcoming scraping and flags stale
+    async def _boom_up(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("get_upcoming_dividends_catalog must NOT run when include_live_upcoming=False")
+
+    async def _noop_macro(_rt=None):
+        return {"selic": 13.75, "cdi": 13.65, "ipca12m": 4.5, "updatedAt": "31/12/2026"}
+
+    async def _fake_q(_rt, _tks, force_refresh=False, crypto_tickers=None):
+        return {"BBSE3": {"ticker": "BBSE3", "name": "BB Seguridade", "price": 36.0, "sector": "Seguradora", "dy": 10.0}}
+
+    async def _noop_b(_rt, earliest_date=None, force_refresh=False):
+        return {}
+
+    monkeypatch.setattr(portfolio_engine, "get_upcoming_dividends_catalog", _boom_up)
+    monkeypatch.setattr(portfolio_engine, "get_bcb_macro_rates", _noop_macro)
+    monkeypatch.setattr(portfolio_engine, "fetch_live_quotes_for_tickers", _fake_q)
+    monkeypatch.setattr(portfolio_engine, "get_benchmarks_history", _noop_b)
+
+    dash = asyncio.run(
+        portfolio_engine.compute_portfolio_dashboard(
+            cloud_db,
+            {
+                "transactions": [{"id": "t1", "date": "2026-01-10", "operation": "compra", "assetClass": "acao", "ticker": "BBSE3", "quantity": 10, "unitPrice": 35.0}],
+                "dividends": [],
+                "targets": {"byClass": {}},
+            },
+            {"mode": "server", "locked": False},
+            refresh_quotes=False,
+            include_live_upcoming=False,
+        )
+    )
+    assert dash["upcomingDividendsStale"] is True
+
+    # 5) Crypto quotes survive /tmp wipe via DB 2-layer cache
+    write_db_market_cache(
+        cloud_db,
+        "crypto_quotes_cache",
+        {"fetchedAt": time.time(), "items": {"BTC": {"ticker": "BTC", "name": "Bitcoin", "price": 500000.0, "sector": "Criptomoedas"}}},
+    )
+    crypto_file = cloud_db / "data" / "crypto_quotes_cache.json"
+    if crypto_file.exists():
+        crypto_file.unlink()
+
+    def _no_net(*_a: Any, **_kw: Any):
+        raise AssertionError("Crypto cache should hit DB without network")
+
+    monkeypatch.setattr(portfolio_engine, "create_async_client", _no_net)
+    c_res = asyncio.run(portfolio_engine.get_crypto_quotes_brl(cloud_db, symbols=["BTC"]))
+    assert c_res["BTC"]["price"] == 500000.0
+    assert crypto_file.exists()
+
+

@@ -2254,6 +2254,33 @@ body.privacy-on .pf-money,
   user-select: none;
 }
 
+@keyframes pfShimmer {
+  0% { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+
+.pf-skeleton-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.pf-skel-card,
+.pf-skel-chart {
+  background: linear-gradient(90deg, rgba(22, 31, 49, 0.9) 25%, rgba(36, 49, 74, 0.95) 50%, rgba(22, 31, 49, 0.9) 75%);
+  background-size: 200% 100%;
+  animation: pfShimmer 1.3s ease-in-out infinite;
+  border-color: rgba(148, 163, 184, 0.08);
+}
+
+.pf-skel-card {
+  height: 112px;
+}
+
+.pf-skel-chart {
+  height: 280px;
+}
+
 .pf-insights-strip {
   display: flex;
   flex-wrap: wrap;
